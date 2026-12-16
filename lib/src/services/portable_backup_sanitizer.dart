@@ -145,9 +145,13 @@ class PortableBackupSanitizer {
       return raw;
     }
 
-    return uri
-        .replace(userInfo: '', queryParameters: cleanQuery, fragment: '')
-        .toString();
+    return Uri(
+      scheme: uri.hasScheme ? uri.scheme : null,
+      host: uri.hasAuthority ? uri.host : null,
+      port: uri.hasPort ? uri.port : null,
+      path: uri.path,
+      queryParameters: cleanQuery.isEmpty ? null : cleanQuery,
+    ).toString();
   }
 
   String _normalizeKey(String key) {
