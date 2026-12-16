@@ -107,12 +107,13 @@ void main() {
       ...sections,
     });
 
-    HistoryRecord record(int position) => HistoryRecord(
-      work: work,
-      lastPlayedTime: now.add(Duration(milliseconds: position)),
-      lastTrack: track,
-      lastPositionMs: position,
-    );
+    HistoryRecord record(int position, {AudioTrack? lastTrack = track}) =>
+        HistoryRecord(
+          work: work,
+          lastPlayedTime: now.add(Duration(milliseconds: position)),
+          lastTrack: lastTrack,
+          lastPositionMs: position,
+        );
 
     LocalCollection collection(String id, String name) =>
         LocalCollection(id: id, name: name, createdAt: now, updatedAt: now);
@@ -161,18 +162,76 @@ void main() {
           position: const Duration(seconds: 5),
         );
         await marks.setFavorite([], work, true);
+        await StorageService.setUser('test-account', {
+          'password': 'fixture-account-password',
+        });
+        await StorageService.setString('test-session', 'fixture-session-token');
 
         final exported = await service.exportJson();
         expect(exported, isNot(contains('fixture-')));
-        expect(exported, contains('日本語'));
-        expect(exported, contains('lang=ja'));
-        expect(service.inspect(exported).markCount, 1);
-        final exportedHistory =
-            (jsonDecode(exported)['history'] as List).single;
-        expect(
-          HistoryRecord.fromMap(exportedHistory).lastTrack?.playbackHeaders,
-          {'Referer': 'https://example.test/work/42'},
+        final data = jsonDecode(exported) as Map<String, dynamic>;
+        expect(data['containsCredentials'], isFalse);
+        final exportedHistory = (data['history'] as List).single;
+        final historyRecord = HistoryRecord.fromMap(exportedHistory);
+        final collectionRecord = LocalCollection.fromJson(
+          (data['localCollections'] as List).single,
         );
+        final momentRecord = ListeningMoment.fromJson(
+          (data['listeningMoments'] as List).single,
+        );
+        final markRecord = LocalWorkMark.fromJson(
+          (data['localWorkMarks'] as List).single,
+        );
+
+        for (final savedWork in [
+          historyRecord.work,
+          collectionRecord.works.single,
+          markRecord.work,
+        ]) {
+          expect(savedWork.title, '日本語');
+          expect(savedWork.sourceUrl, 'https://example.test/work/42?lang=ja');
+          expect(savedWork.children?.single.mediaDownloadUrl, 'download/42');
+        }
+        for (final savedTrack in [
+          historyRecord.lastTrack!,
+          momentRecord.track,
+        ]) {
+          expect(savedTrack.url, 'https://example.test/42');
+          expect(savedTrack.playbackHeaders, {
+            'Referer': 'https://example.test/work/42',
+          });
+        }
+        expect(historyRecord.lastPositionMs, 5000);
+        expect(momentRecord.positionMs, 5000);
+        expect(markRecord.isFavorite, isTrue);
+        expect(
+          data.keys,
+          unorderedEquals([
+            'kind',
+            'schemaVersion',
+            'createdAt',
+            'containsCredentials',
+            'history',
+            'localCollections',
+            'listeningMoments',
+            'localWorkMarks',
+          ]),
+        );
+
+        await history.clear();
+        await collections.save([]);
+        await moments.save([]);
+        await marks.save([]);
+        final roundTrip = await service.applyRestore(
+          await service.previewRestore(exported),
+        );
+        for (final category in PortableBackupCategory.values) {
+          expect(roundTrip[category]?.added, 1);
+        }
+        expect((await history.getAllHistory()).single.lastPositionMs, 5000);
+        expect((await collections.load()).single.works.single.title, '日本語');
+        expect((await moments.load()).single.positionMs, 5000);
+        expect((await marks.load()).single.isFavorite, isTrue);
 
         final oldBackup = backup({
           'history': [record(2000).toMap()],
@@ -221,59 +280,110 @@ void main() {
       },
     );
 
+    test('unreadable destinations block every restore write', () async {
+      final corrupt = jsonEncode([
+        collection('a', 'Keep'),
+        {'id': 3, 'works': 'broken'},
+      ]);
+      await StorageService.setString(
+        LocalCollectionService.storageKey,
+        corrupt,
+      );
+      await StorageService.setString(ListeningMomentService.storageKey, '{');
+      final plan = await service.previewRestore(
+        backup({
+          'history': [record(5000).toMap()],
+          'localCollections': [collection('b', 'Incoming')],
+          'listeningMoments': [
+            ListeningMoment(
+              id: 'incoming-moment',
+              trackIdentity: 'track-42',
+              track: track,
+              positionMs: 5000,
+              createdAt: now,
+            ),
+          ],
+          'localWorkMarks': [
+            LocalWorkMark(
+              key: marks.identityFor(work),
+              work: work,
+              isFavorite: true,
+              updatedAt: now,
+            ),
+          ],
+        }),
+      );
+      expect(plan.hasChanges, isFalse);
+      expect(plan.summary.isBlocked, isTrue);
+      final summary = await service.applyRestore(plan);
+      final skipped = summary[PortableBackupCategory.localCollections]!;
+      expect(skipped.issue, PortableRestoreIssue.unreadableLocal);
+      expect(skipped.skipped, 1);
+      expect(
+        summary[PortableBackupCategory.listeningMoments]?.issue,
+        PortableRestoreIssue.unreadableLocal,
+      );
+      expect(
+        summary[PortableBackupCategory.localWorkMarks]?.issue,
+        PortableRestoreIssue.restoreBlocked,
+      );
+      expect(await marks.load(), isEmpty);
+      expect(
+        StorageService.getString(LocalCollectionService.storageKey),
+        corrupt,
+      );
+      expect(StorageService.getString(ListeningMomentService.storageKey), '{');
+      expect(await history.getAllHistory(), isEmpty);
+    });
+
     test(
-      'corrupt local categories are preserved while healthy categories restore',
+      'a destination that becomes unreadable after preview blocks all writes',
       () async {
-        final corrupt = jsonEncode([
-          collection('a', 'Keep'),
-          {'id': 3, 'works': 'broken'},
-        ]);
-        await StorageService.setString(
-          LocalCollectionService.storageKey,
-          corrupt,
-        );
-        await StorageService.setString(ListeningMomentService.storageKey, '{');
+        await history.addOrUpdate(record(5000));
         final plan = await service.previewRestore(
           backup({
-            'history': [record(5000).toMap()],
-            'localCollections': [collection('b', 'Incoming')],
-            'listeningMoments': [
-              ListeningMoment(
-                id: 'incoming-moment',
-                trackIdentity: 'track-42',
-                track: track,
-                positionMs: 5000,
-                createdAt: now,
-              ),
-            ],
-            'localWorkMarks': [
-              LocalWorkMark(
-                key: marks.identityFor(work),
-                work: work,
-                isFavorite: true,
-                updatedAt: now,
-              ),
-            ],
+            'history': [record(2000).toMap()],
+            'localCollections': [collection('a', 'Incoming')],
           }),
         );
+        expect(plan.hasChanges, isTrue);
+        await StorageService.setString(LocalCollectionService.storageKey, '{');
         final summary = await service.applyRestore(plan);
-        final skipped = summary[PortableBackupCategory.localCollections]!;
-        expect(skipped.issue, PortableRestoreIssue.unreadableLocal);
-        expect(skipped.skipped, 1);
+        expect(summary.isBlocked, isTrue);
         expect(
-          summary[PortableBackupCategory.listeningMoments]?.issue,
-          PortableRestoreIssue.unreadableLocal,
+          summary[PortableBackupCategory.history]?.issue,
+          PortableRestoreIssue.restoreBlocked,
         );
-        expect(summary[PortableBackupCategory.localWorkMarks]?.added, 1);
-        expect((await marks.load()).single.isFavorite, isTrue);
+        expect((await history.getAllHistory()).single.lastPositionMs, 5000);
         expect(
           StorageService.getString(LocalCollectionService.storageKey),
-          corrupt,
-        );
-        expect(
-          StorageService.getString(ListeningMomentService.storageKey),
           '{',
         );
+      },
+    );
+
+    test(
+      'preview distinguishes rewinds and track switches from advancing progress',
+      () async {
+        await history.addOrUpdate(record(5000));
+        for (final (incoming, expectedWarnings) in [
+          (record(1000), (1, 0)),
+          (record(6000), (0, 0)),
+          (record(0, lastTrack: null), (1, 0)),
+          (
+            record(1000, lastTrack: track.copyWith(id: 'another-track')),
+            (0, 1),
+          ),
+        ]) {
+          final plan = await service.previewRestore(
+            backup({
+              'history': [incoming.toMap()],
+            }),
+          );
+          final counts = plan.summary[PortableBackupCategory.history]!;
+          expect(counts.replaced, 1);
+          expect((counts.rewound, counts.changedTrack), expectedWarnings);
+        }
         expect((await history.getAllHistory()).single.lastPositionMs, 5000);
       },
     );

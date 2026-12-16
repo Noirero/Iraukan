@@ -37,6 +37,7 @@ enum PortableBackupCategory {
 enum PortableRestoreIssue {
   invalidSection,
   unreadableLocal,
+  restoreBlocked,
   changedLocal,
   writeFailed,
 }
@@ -46,12 +47,16 @@ class PortableRestoreCounts {
     this.added = 0,
     this.replaced = 0,
     this.skipped = 0,
+    this.rewound = 0,
+    this.changedTrack = 0,
     this.issue,
   });
 
   final int added;
   final int replaced;
   final int skipped;
+  final int rewound;
+  final int changedTrack;
   final PortableRestoreIssue? issue;
 
   bool get hasChanges => added + replaced > 0;
@@ -63,17 +68,34 @@ class PortableRestoreCounts {
 typedef PortableRestoreSummary =
     Map<PortableBackupCategory, PortableRestoreCounts>;
 
-class PortableRestorePlan {
-  PortableRestorePlan._(this._categories);
+extension PortableRestoreSummaryStatus on PortableRestoreSummary {
+  bool get isBlocked => values.any(
+    (counts) => counts.issue == PortableRestoreIssue.unreadableLocal,
+  );
+}
 
+class PortableRestorePlan {
+  PortableRestorePlan._(this._rawJson, this._categories);
+
+  final String _rawJson;
   final Map<PortableBackupCategory, _CategoryPlan> _categories;
 
-  PortableRestoreSummary get summary => {
-    for (final entry in _categories.entries) entry.key: entry.value.counts,
-  };
+  PortableRestoreSummary get summary {
+    final result = {
+      for (final entry in _categories.entries) entry.key: entry.value.counts,
+    };
+    if (!result.isBlocked) return result;
+    return result.map(
+      (category, counts) => MapEntry(
+        category,
+        counts.hasChanges
+            ? counts.skipChanges(PortableRestoreIssue.restoreBlocked)
+            : counts,
+      ),
+    );
+  }
 
-  bool get hasChanges =>
-      _categories.values.any((plan) => plan.counts.hasChanges);
+  bool get hasChanges => summary.values.any((counts) => counts.hasChanges);
 }
 
 class _CategoryPlan {
@@ -82,6 +104,13 @@ class _CategoryPlan {
   final PortableRestoreCounts counts;
   final Future<bool> Function()? write;
 }
+
+typedef _PreparedCategory<K> = ({
+  Set<K> localKeys,
+  Future<bool> Function() write,
+  int rewound,
+  int changedTrack,
+});
 
 class PortableBackupService {
   PortableBackupService._();
@@ -139,7 +168,7 @@ class PortableBackupService {
   Future<PortableRestorePlan> previewRestore(String rawJson) async {
     final root = _decodeRoot(rawJson);
     final prefs = await StorageService.getPrefs();
-    return PortableRestorePlan._({
+    return PortableRestorePlan._(rawJson, {
       PortableBackupCategory.history: await _plan<int, HistoryRecord>(
         root['history'],
         parse: (row) => HistoryRecord.fromMap(_sanitizer.sanitizeHistory(row)),
@@ -147,9 +176,28 @@ class PortableBackupService {
         prepare: (incoming) async {
           final db = HistoryDatabase.instance;
           final before = await db.getAllHistory();
+          var rewound = 0;
+          var changedTrack = 0;
+          for (final local in before) {
+            final replacement = incoming[local.work.id];
+            if (replacement == null ||
+                local.lastTrack == null ||
+                (local.lastPositionMs <= 0 && local.playlistIndex <= 0)) {
+              continue;
+            }
+            if (replacement.lastTrack == null) {
+              rewound++;
+            } else if (replacement.lastTrack!.id != local.lastTrack!.id) {
+              changedTrack++;
+            } else if (replacement.lastPositionMs < local.lastPositionMs) {
+              rewound++;
+            }
+          }
           return (
-            before.map((item) => item.work.id).toSet(),
-            () => db.restoreBackup(incoming.values, before),
+            localKeys: before.map((item) => item.work.id).toSet(),
+            write: () => db.restoreBackup(incoming.values, before),
+            rewound: rewound,
+            changedTrack: changedTrack,
           );
         },
       ),
@@ -188,6 +236,14 @@ class PortableBackupService {
 
   Future<PortableRestoreSummary> applyRestore(PortableRestorePlan plan) async {
     final result = plan.summary;
+    if (result.isBlocked || !plan.hasChanges) return result;
+
+    // Preflight all destinations again before the first write. The original
+    // plan still owns the writes so changes since confirmation aren't accepted
+    // implicitly.
+    final preflight = (await previewRestore(plan._rawJson)).summary;
+    if (preflight.isBlocked) return preflight;
+
     for (final entry in plan._categories.entries) {
       final write = entry.value.write;
       if (write == null) continue;
@@ -235,8 +291,10 @@ class PortableBackupService {
       byKey.addAll(incoming.map((key, item) => MapEntry(key, encode(item))));
       final merged = jsonEncode(byKey.values.toList());
       return (
-        localKeys,
-        () async {
+        localKeys: localKeys,
+        rewound: 0,
+        changedTrack: 0,
+        write: () async {
           if (prefs.getString(storageKey) != before) return false;
           try {
             if (!await prefs.setString(storageKey, merged)) {
@@ -257,8 +315,7 @@ class PortableBackupService {
     Object? raw, {
     required T Function(Map<String, dynamic>) parse,
     required K? Function(T) keyOf,
-    required Future<(Set<K>, Future<bool> Function())> Function(Map<K, T>)
-    prepare,
+    required Future<_PreparedCategory<K>> Function(Map<K, T>) prepare,
   }) async {
     if (raw == null) return const _CategoryPlan(PortableRestoreCounts());
     if (raw is! List) {
@@ -281,15 +338,17 @@ class PortableBackupService {
       return _CategoryPlan(PortableRestoreCounts(skipped: raw.length));
     }
     try {
-      final (localKeys, write) = await prepare(incoming);
-      final replaced = incoming.keys.where(localKeys.contains).length;
+      final prepared = await prepare(incoming);
+      final replaced = incoming.keys.where(prepared.localKeys.contains).length;
       return _CategoryPlan(
         PortableRestoreCounts(
           added: incoming.length - replaced,
           replaced: replaced,
           skipped: raw.length - incoming.length,
+          rewound: prepared.rewound,
+          changedTrack: prepared.changedTrack,
         ),
-        write,
+        prepared.write,
       );
     } catch (_) {
       return _CategoryPlan(

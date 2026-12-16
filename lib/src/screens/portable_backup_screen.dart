@@ -184,13 +184,14 @@ class _PortableBackupScreenState extends ConsumerState<PortableBackupScreen> {
       final service = PortableBackupService.instance;
       final plan = await service.previewRestore(raw);
       if (!mounted) return;
+      final preview = plan.summary;
 
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           scrollable: true,
-          title: Text(copy.confirmTitle),
-          content: Text(copy.confirmMessage(plan.summary)),
+          title: Text(preview.isBlocked ? copy.restoreBlocked : copy.confirmTitle),
+          content: Text(copy.confirmMessage(preview)),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
@@ -347,7 +348,10 @@ class _BackupCopy {
   final String importFailed;
   final bool isIndonesian;
 
+  String get restoreBlocked => isIndonesian ? 'Impor dibatalkan' : 'Import cancelled';
+
   String confirmMessage(PortableRestoreSummary summary) {
+    if (summary.isBlocked) return _blockedDetails(summary);
     final explanation = isIndonesian
         ? 'Jika ID sama, isi backup menggantikan data lokal, meskipun backup lebih lama. Dari entri duplikat, hanya entri valid terakhir yang dipakai.'
         : 'Matching IDs are replaced by the backup, even if it is older. For duplicate IDs in the backup, the last valid entry wins.';
@@ -355,8 +359,16 @@ class _BackupCopy {
   }
 
   String imported(PortableRestoreSummary summary) {
+    if (summary.isBlocked) return '$restoreBlocked\n\n${_blockedDetails(summary)}';
     final title = isIndonesian ? 'Hasil impor' : 'Import results';
     return '$title\n\n${_restoreDetails(summary, preview: false)}';
+  }
+
+  String _blockedDetails(PortableRestoreSummary summary) {
+    final explanation = isIndonesian
+        ? 'Kategori tujuan di bawah tidak bisa dibaca. Tidak ada perubahan yang diterapkan. Periksa data lokal sebelum mencoba lagi.'
+        : 'A destination category below could not be read. No changes were applied. Check your local data before trying again.';
+    return '$explanation\n\n${_restoreDetails(summary, preview: false)}';
   }
 
   String _restoreDetails(
@@ -393,6 +405,10 @@ class _BackupCopy {
               isIndonesian
                   ? 'Data lokal tidak bisa dibaca dan tidak disentuh.'
                   : 'Local data could not be read and was left untouched.',
+            PortableRestoreIssue.restoreBlocked =>
+              isIndonesian
+                  ? 'Dilewati karena seluruh impor dibatalkan.'
+                  : 'Skipped because the entire import was cancelled.',
             PortableRestoreIssue.changedLocal =>
               isIndonesian
                   ? 'Data lokal berubah. Buka kembali preview untuk mencoba lagi.'
@@ -405,7 +421,18 @@ class _BackupCopy {
           };
           final detail =
               '$label: ${counts.added} $added, ${counts.replaced} $replaced, ${counts.skipped} $skipped.';
-          return issue == null ? detail : '$detail\n$issue';
+          return [
+            detail,
+            if (issue != null) issue,
+            if (preview && counts.rewound > 0)
+              isIndonesian
+                  ? 'Peringatan: progres lokal untuk ${counts.rewound} karya akan mundur atau hilang.'
+                  : 'Warning: local progress for ${counts.rewound} works will move back or be lost.',
+            if (preview && counts.changedTrack > 0)
+              isIndonesian
+                  ? 'Posisi lanjut dengar untuk ${counts.changedTrack} karya akan pindah ke track lain dan bisa mundur.'
+                  : 'The resume point for ${counts.changedTrack} works will switch tracks and may move back.',
+          ].join('\n');
         })
         .join('\n\n');
   }
