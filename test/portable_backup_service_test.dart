@@ -222,7 +222,7 @@ void main() {
     );
 
     test(
-      'corrupt local category is preserved while healthy categories restore',
+      'corrupt local categories are preserved while healthy categories restore',
       () async {
         final corrupt = jsonEncode([
           collection('a', 'Keep'),
@@ -237,12 +237,35 @@ void main() {
           backup({
             'history': [record(5000).toMap()],
             'localCollections': [collection('b', 'Incoming')],
+            'listeningMoments': [
+              ListeningMoment(
+                id: 'incoming-moment',
+                trackIdentity: 'track-42',
+                track: track,
+                positionMs: 5000,
+                createdAt: now,
+              ),
+            ],
+            'localWorkMarks': [
+              LocalWorkMark(
+                key: marks.identityFor(work),
+                work: work,
+                isFavorite: true,
+                updatedAt: now,
+              ),
+            ],
           }),
         );
         final summary = await service.applyRestore(plan);
         final skipped = summary[PortableBackupCategory.localCollections]!;
         expect(skipped.issue, PortableRestoreIssue.unreadableLocal);
         expect(skipped.skipped, 1);
+        expect(
+          summary[PortableBackupCategory.listeningMoments]?.issue,
+          PortableRestoreIssue.unreadableLocal,
+        );
+        expect(summary[PortableBackupCategory.localWorkMarks]?.added, 1);
+        expect((await marks.load()).single.isFavorite, isTrue);
         expect(
           StorageService.getString(LocalCollectionService.storageKey),
           corrupt,
