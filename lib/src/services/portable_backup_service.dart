@@ -127,11 +127,7 @@ class PortableBackupService {
     final moments = await ListeningMomentService.instance.load();
     final localWorkMarks = await LocalWorkMarkService.instance.load();
 
-    final payload = <String, dynamic>{
-      'kind': kind,
-      'schemaVersion': schemaVersion,
-      'createdAt': DateTime.now().toUtc().toIso8601String(),
-      'containsCredentials': false,
+    final metadata = <String, dynamic>{
       'history': history
           .map((item) => _sanitizer.sanitizeHistory(item.toMap()))
           .toList(growable: false),
@@ -143,10 +139,14 @@ class PortableBackupService {
     };
     // Generated model maps can contain objects, whose fields only become
     // visible to the sanitizer after JSON serialization.
-    final json = jsonDecode(jsonEncode(payload)) as Map<String, dynamic>;
-    return const JsonEncoder.withIndent(
-      '  ',
-    ).convert(_sanitizer.sanitizeMap(json));
+    final json = jsonDecode(jsonEncode(metadata)) as Map<String, dynamic>;
+    return const JsonEncoder.withIndent('  ').convert({
+      'kind': kind,
+      'schemaVersion': schemaVersion,
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+      'containsCredentials': false,
+      ..._sanitizer.sanitizeMap(json),
+    });
   }
 
   PortableBackupSummary inspect(String rawJson) {
