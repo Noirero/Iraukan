@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 class PortableBackupSanitizer {
   const PortableBackupSanitizer();
 
@@ -6,6 +8,10 @@ class PortableBackupSanitizer {
     'proxyauthorization',
     'cookie',
     'setcookie',
+    'auth',
+    'bearer',
+    'username',
+    'login',
     'token',
     'accesstoken',
     'refreshtoken',
@@ -22,14 +28,47 @@ class PortableBackupSanitizer {
     'credentials',
     'session',
     'sessionid',
+    'sessionkey',
     'sessiontoken',
+    'jwt',
   };
+
+  Map<String, dynamic> sanitizeHistory(Map<String, dynamic> row) {
+    final clean = sanitizeMap(row);
+    // History stores these snapshots as JSON strings in schema v1.
+    for (final key in ['work_json', 'last_track_json']) {
+      final raw = row[key];
+      if (raw == null) continue;
+      final snapshot = jsonDecode(raw as String) as Map<String, dynamic>;
+      clean[key] = jsonEncode(sanitizeMap(snapshot));
+    }
+    return clean;
+  }
 
   Map<String, dynamic> sanitizeMap(Map<String, dynamic> source) {
     final result = <String, dynamic>{};
     for (final entry in source.entries) {
       if (_isSensitiveMapKey(entry.key)) continue;
-      result[entry.key] = sanitizeValue(entry.value);
+      final key = _normalizeKey(entry.key);
+      if (key == 'playbackheaders') {
+        final headers = entry.value;
+        if (headers is Map) {
+          result[entry.key] = <String, dynamic>{
+            for (final header in headers.entries)
+              if (const {
+                    'referer',
+                    'origin',
+                    'useragent',
+                  }.contains(_normalizeKey(header.key.toString())) &&
+                  header.value is String)
+                header.key.toString(): sanitizeValue(header.value),
+          };
+        }
+      } else if (key.endsWith('url') && entry.value is String) {
+        result[entry.key] = _sanitizeUrl(entry.value as String, relative: true);
+      } else {
+        result[entry.key] = sanitizeValue(entry.value);
+      }
     }
     return result;
   }
@@ -68,6 +107,8 @@ class PortableBackupSanitizer {
         normalized == 'key' ||
         normalized == 'auth' ||
         normalized == 'sig' ||
+        normalized == 'policy' ||
+        normalized == 'keypairid' ||
         normalized.contains('token') ||
         normalized.contains('signature') ||
         normalized.contains('credential') ||
@@ -78,9 +119,13 @@ class PortableBackupSanitizer {
         normalized.contains('password');
   }
 
-  String _sanitizeUrl(String raw) {
-    final uri = Uri.tryParse(raw);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+  String _sanitizeUrl(String raw, {bool relative = false}) {
+    final trimmed = raw.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        !(uri.scheme == 'http' ||
+            uri.scheme == 'https' ||
+            (!uri.hasScheme && (relative || trimmed.startsWith('/'))))) {
       return raw;
     }
 
@@ -101,11 +146,7 @@ class PortableBackupSanitizer {
     }
 
     return uri
-        .replace(
-          userInfo: '',
-          queryParameters: cleanQuery,
-          fragment: '',
-        )
+        .replace(userInfo: '', queryParameters: cleanQuery, fragment: '')
         .toString();
   }
 

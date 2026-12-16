@@ -10,10 +10,10 @@ class ListeningMomentService {
   ListeningMomentService._();
 
   static final ListeningMomentService instance = ListeningMomentService._();
-  static const String _storageKey = 'hiraukan_listening_moments_v1';
+  static const String storageKey = 'hiraukan_listening_moments_v1';
 
   Future<List<ListeningMoment>> load() async {
-    final raw = StorageService.getString(_storageKey);
+    final raw = StorageService.getString(storageKey);
     if (raw == null || raw.trim().isEmpty) return const <ListeningMoment>[];
     try {
       final decoded = jsonDecode(raw);
@@ -39,7 +39,7 @@ class ListeningMomentService {
 
   Future<void> save(List<ListeningMoment> moments) async {
     await StorageService.setString(
-      _storageKey,
+      storageKey,
       jsonEncode(moments.map((moment) => moment.toJson()).toList()),
     );
   }
