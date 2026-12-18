@@ -79,6 +79,9 @@ class Sources extends UnifiedSourceService {
 
 class Backend extends Fake implements AudioPlayerService {
   List<AudioTrack> received = [];
+  bool failLoad = false;
+  @override
+  List<AudioTrack> get queue => received;
   @override
   Future<void> updatePrivacySettings({
     required bool enabled,
@@ -95,7 +98,11 @@ class Backend extends Fake implements AudioPlayerService {
   Future<void> updateQueue(
     List<AudioTrack> tracks, {
     int startIndex = 0,
-  }) async => received = tracks;
+  }) async {
+    received = tracks;
+    if (failLoad) throw StateError('private provider error');
+  }
+
   @override
   Future<void> play() async {}
 }
@@ -144,7 +151,7 @@ void main() {
     service = UnifiedSourceService(adapters: [a, b], registry: registry);
   });
 
-  Future<void> show(WidgetTester t, Work w) async {
+  Future<void> show(WidgetTester t, Work w, {Backend? backend}) async {
     t.view.physicalSize = const Size(850, 3300);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.resetPhysicalSize);
@@ -154,6 +161,8 @@ void main() {
         key: UniqueKey(),
         overrides: [
           authProvider.overrideWith((ref) => Auth()),
+          if (backend != null)
+            audioPlayerServiceProvider.overrideWithValue(backend),
           currentTrackProvider.overrideWith((ref) => const Stream.empty()),
           positionProvider.overrideWith((ref) => const Stream.empty()),
           durationProvider.overrideWith((ref) => const Stream.empty()),
@@ -278,6 +287,21 @@ void main() {
     expect(find.text('track ASMR.one'), findsOneWidget);
     expect((manualCalls, a.calls), (0, 1));
   });
+  testWidgets(
+    'IR-007 playback failure shows safe feedback without switching mirrors',
+    (t) async {
+      final backend = Backend()..failLoad = true;
+      await show(t, work, backend: backend);
+      await t.tap(find.text('Putar semua (1)'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 300));
+      expect(backend.received.single.sourceKey, one.id);
+      expect(find.text('Audio gagal diputar. Coba lagi.'), findsOneWidget);
+      expect(find.textContaining('private provider error'), findsNothing);
+      expect(b.calls, 0);
+      expect(t.takeException(), isNull);
+    },
+  );
   testWidgets('IR-007 every source failed or returned no audio', (t) async {
     a.tracks = () async => [
       {'type': 'image'},

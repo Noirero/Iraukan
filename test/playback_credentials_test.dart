@@ -74,6 +74,11 @@ class _Loopback extends HttpOverrides {
 class _Player extends Fake implements AudioPlayer {
   String? received;
   Object? failure;
+  @override
+  Future<void> play() async {
+    if (failure != null) throw failure!;
+  }
+
   final positions = StreamController<Duration>.broadcast();
   @override
   Stream<PlayerState> get playerStateStream => const Stream.empty();
@@ -241,6 +246,40 @@ void main() {
     );
   }
 
+  for (final duringLoad in [true, false]) {
+    test(
+      'playback errors stay private at the app zone: load=$duringLoad',
+      () async {
+        final player = _Player();
+        final service = AudioPlayerService.forTesting(player);
+        addTearDown(service.dispose);
+        final url = '$authOrigin/clip.m3u8?token=$session';
+        final logs = LogService.instance..clear();
+        final failure = StateError(
+          '$url Cookie: $cookie Authorization: Bearer $session',
+        );
+        if (duringLoad) player.failure = failure;
+        final done = Completer<void>();
+        // Match the uncaught error logger in main.dart, without printing secrets.
+        runZonedGuarded(() async {
+          try {
+            await service.updateQueue([
+              AudioTrack(id: 'clip', title: 'clip', url: url),
+            ]);
+            player.failure = failure;
+            await service.play();
+          } finally {
+            done.complete();
+          }
+        }, (error, stack) => logs.error('$error\n$stack', tag: 'Zone'));
+        await done.future;
+        await Future<void>.delayed(Duration.zero);
+        expect(player.received == url, isTrue);
+        expect(logs.logs.any((e) => e.message.contains(session)), isFalse);
+        expect(logs.exportAsText().contains(session), isFalse);
+      },
+    );
+  }
   test(
     'an old external queue entry cannot replay the current app token',
     () async {

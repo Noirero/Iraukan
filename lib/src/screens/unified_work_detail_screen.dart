@@ -312,19 +312,19 @@ class _UnifiedWorkDetailScreenState
 
   Future<void> _playTrack(int index) async {
     if (index < 0 || index >= _tracks.length) return;
-    await ref.read(audioPlayerControllerProvider.notifier).playTracks(
-          _tracks,
-          startIndex: index,
-          work: _detail ?? widget.work,
-        );
-  }
-
-  Future<void> _playAll() async {
-    if (_tracks.isEmpty) return;
-    await ref.read(audioPlayerControllerProvider.notifier).playTracks(
-          _tracks,
-          work: _detail ?? widget.work,
-        );
+    final generation = _generation;
+    try {
+      await ref.read(audioPlayerControllerProvider.notifier).playTracks(
+            _tracks,
+            startIndex: index,
+            work: _detail ?? widget.work,
+          );
+    } catch (_) {
+      if (!mounted || generation != _generation) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Audio gagal diputar. Coba lagi.')),
+      );
+    }
   }
 
   Future<void> _openSource(UnifiedSourceRef source) async {
@@ -549,7 +549,7 @@ class _UnifiedWorkDetailScreenState
                     SizedBox(
                       height: 52,
                       child: FilledButton.icon(
-                        onPressed: _tracks.isEmpty ? null : _playAll,
+                        onPressed: _tracks.isEmpty ? null : () => _playTrack(0),
                         icon: const Icon(Icons.play_arrow_rounded),
                         label: Text('Putar semua (${_tracks.length})'),
                       ),

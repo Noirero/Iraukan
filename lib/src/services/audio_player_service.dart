@@ -601,7 +601,9 @@ class AudioPlayerService {
       }
     } catch (e) {
       _log.captureOutput('Error loading audio source: ${e.runtimeType}');
-      rethrow;
+      // Upstream callers and the app zone also log failures. Never pass
+      // through a backend exception containing the signed request.
+      throw StateError('Audio source failed to load (${e.runtimeType})');
     } finally {
       _isSwitchingTrack = false;
       _trackLoadingController.add(false);
@@ -881,7 +883,19 @@ class AudioPlayerService {
       _startCompletionCheckTimer();
     }
 
-    final playback = _player.play();
+    // just_audio can fail before the position write completes. Observe it
+    // immediately, without awaiting the lifetime of the playing track.
+    final track = currentTrack;
+    unawaited(
+      Future<void>.sync(_player.play).catchError((Object error) {
+        _log.captureOutput('[Audio] Playback failed: ${error.runtimeType}');
+        if (track != null &&
+            identical(track, currentTrack) &&
+            AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
+          unawaited(_recoverHeaderAwarePlayback(track, error));
+        }
+      }),
+    );
     _updatePlaybackState();
     if (_hapticsEnabled) {
       _hapticsService.start();
@@ -898,19 +912,6 @@ class AudioPlayerService {
         }
       });
     }
-    // just_audio completes this Future when playback is paused, stopped, or
-    // reaches the end. Keep observing errors without blocking callers for the
-    // lifetime of the track.
-    unawaited(
-      playback.catchError((Object error, StackTrace stackTrace) {
-        _log.captureOutput('[Audio] Playback failed: ${error.runtimeType}');
-        final track = currentTrack;
-        if (track != null &&
-            AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
-          unawaited(_recoverHeaderAwarePlayback(track, error));
-        }
-      }),
-    );
   }
 
   Future<void> _recoverHeaderAwarePlayback(
