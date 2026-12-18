@@ -27,6 +27,12 @@ jobs:
       - name: Checkout tested ref
         uses: actions/checkout@v6
 
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -43,10 +49,21 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos
 
+      - name: Test Android document save contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          classes="$(mktemp -d)"
+          javac --release 11 -d "$classes" \
+            android/app/src/main/java/com/meteor/kikoeruflutter/DocumentSaveSession.java \
+            test/android/DocumentSaveSessionTest.java
+          java -cp "$classes" com.meteor.kikoeruflutter.DocumentSaveSessionTest
+
       - name: Run Beta regression tests
         run: |
           flutter test \
             test/kikoeru_api_logging_test.dart \
+            test/log_export_test.dart \
             test/source_capabilities_test.dart \
             test/additional_audio_extensions_test.dart \
             test/chapter_audio_engine_test.dart \
@@ -101,3 +118,10 @@ jobs:
           printf 'Running targeted feature tests:\n'
           printf ' - %s\n' "${present[@]}"
           flutter test "${present[@]}"
+
+      - name: Compile Android document picker integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --flavor beta --config-only --no-pub
+          android/gradlew -p android --no-daemon :app:compileBetaDebugKotlin :app:compileBetaDebugJavaWithJavac

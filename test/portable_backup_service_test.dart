@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
@@ -10,6 +12,7 @@ import 'package:kikoeru_flutter/src/models/listening_moment.dart';
 import 'package:kikoeru_flutter/src/models/local_collection.dart';
 import 'package:kikoeru_flutter/src/models/local_work_mark.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
+import 'package:kikoeru_flutter/src/screens/portable_backup_screen.dart';
 import 'package:kikoeru_flutter/src/services/history_database.dart';
 import 'package:kikoeru_flutter/src/services/listening_moment_service.dart';
 import 'package:kikoeru_flutter/src/services/local_collection_service.dart';
@@ -148,6 +151,73 @@ void main() {
       );
       await temp.delete(recursive: true);
     });
+
+    testWidgets(
+      'Android backup sends unchanged UTF-8 JSON through document save',
+      (tester) async {
+        const channel = MethodChannel(
+          'com.meteor.kikoeruflutter/document_export',
+        );
+        late String expected;
+        var calls = 0;
+        var outcome = 'failed';
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls++;
+          expect(call.method, 'save');
+          expect(call.arguments['mimeType'], 'application/json');
+          expect(
+            call.arguments['fileName'],
+            matches(r'^hiraukan-backup-\d{8}-\d{6}\.json$'),
+          );
+          final bytes = call.arguments['bytes'] as Uint8List;
+          final payload = utf8.decode(bytes);
+          // The service stamps a fresh UTC time on every export.
+          final stamp = jsonDecode(payload)['createdAt'] as String;
+          expect(DateTime.parse(stamp).isUtc, isTrue);
+          final expectedStamp = jsonDecode(expected)['createdAt'] as String;
+          expect(
+            bytes,
+            utf8.encode(expected.replaceFirst(expectedStamp, stamp)),
+          );
+          expect(payload, contains('Koleksi 日本語'));
+          return outcome;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        await tester.runAsync(() async {
+          await collections.save([collection('a', 'Koleksi 日本語')]);
+          expected = await service.exportJson();
+        });
+        await tester.pumpWidget(
+          const ProviderScope(child: MaterialApp(home: PortableBackupScreen())),
+        );
+        final button = find.widgetWithText(
+          FilledButton,
+          'Choose location & export',
+        );
+        var attempts = 0;
+        for (final value in ['failed', 'cancelled', 'saved']) {
+          outcome = value;
+          final pressed = tester.widget<FilledButton>(button).onPressed!;
+          await tester.runAsync(() async {
+            await Function.apply(pressed, []);
+          });
+          await tester.pumpAndSettle();
+          expect(calls, ++attempts);
+          expect(
+            find.text('Could not export the backup.'),
+            value == 'failed' ? findsOneWidget : findsNothing,
+          );
+          expect(
+            find.textContaining('Backup saved to the selected location'),
+            value == 'saved' ? findsOneWidget : findsNothing,
+          );
+          expect(find.text('Preparing backup…'), findsNothing);
+        }
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
 
     test(
       'exports all categories without credentials and imports old v1 History safely',
