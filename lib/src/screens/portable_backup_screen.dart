@@ -115,11 +115,12 @@ class _PortableBackupScreenState extends ConsumerState<PortableBackupScreen> {
     try {
       final service = PortableBackupService.instance;
       final content = await service.exportJson();
+      if (!mounted) return;
       final summary = service.inspect(content);
       final fileName = _fileName();
 
       String? result;
-      if (Platform.isIOS) {
+      if (Platform.isAndroid || Platform.isIOS) {
         result = await FilePicker.platform.saveFile(
           dialogTitle: copy.exportTitle,
           fileName: fileName,
@@ -146,74 +147,90 @@ class _PortableBackupScreenState extends ConsumerState<PortableBackupScreen> {
         setState(() => _status = null);
         return;
       }
-      setState(() => _status = copy.exported(result!, summary));
-    } catch (error) {
-      if (mounted) setState(() => _status = copy.failed(error.toString()));
+      // Android's picker returns a guessed Downloads path, even for other destinations.
+      final savedPath = Platform.isAndroid ? null : result;
+      setState(() => _status = copy.exported(savedPath, summary));
+    } catch (_) {
+      if (mounted) setState(() => _status = copy.exportFailed);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _import(_BackupCopy copy) async {
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: const ['json'],
-      allowMultiple: false,
-      withData: true,
-    );
-    final file = picked == null || picked.files.isEmpty
-        ? null
-        : picked.files.first;
-    if (file == null || !mounted) return;
-
     setState(() {
       _busy = true;
       _status = copy.reading;
     });
 
     try {
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['json'],
+        allowMultiple: false,
+        withData: true,
+      );
+      if (!mounted) return;
+      final file = picked?.files.firstOrNull;
+      if (file == null) {
+        setState(() => _status = null);
+        return;
+      }
       final raw = file.bytes != null
           ? utf8.decode(file.bytes!)
           : file.path != null
-              ? await File(file.path!).readAsString()
-              : throw const FormatException('Selected backup has no readable data');
+          ? await File(file.path!).readAsString()
+          : throw const FormatException('Selected backup has no readable data');
       final service = PortableBackupService.instance;
-      final preview = service.inspect(raw);
+      final plan = await service.previewRestore(raw);
       if (!mounted) return;
+      final preview = plan.summary;
 
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: Text(copy.confirmTitle),
+          scrollable: true,
+          title: Text(preview.isBlocked ? copy.restoreBlocked : copy.confirmTitle),
           content: Text(copy.confirmMessage(preview)),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
               child: Text(copy.cancel),
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: Text(copy.importButton),
-            ),
+            if (plan.hasChanges)
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: Text(copy.importButton),
+              ),
           ],
         ),
       );
-      if (confirmed != true || !mounted) {
+      if (!mounted) return;
+      if (confirmed != true) {
         setState(() => _status = null);
         return;
       }
 
-      final imported = await service.importJson(raw);
+      final container = ProviderScope.containerOf(context, listen: false);
+      final imported = await service.applyRestore(plan);
+      bool updated(PortableBackupCategory category) =>
+          imported[category]?.hasChanges == true;
       await Future.wait<void>([
-        ref.read(localCollectionsProvider.notifier).load(),
-        ref.read(localWorkMarksProvider.notifier).load(),
-        ref.read(listeningMomentsProvider.notifier).load(),
-        ref.read(historyProvider.notifier).load(refresh: true, force: true),
+        if (updated(PortableBackupCategory.localCollections))
+          container.read(localCollectionsProvider.notifier).load(),
+        if (updated(PortableBackupCategory.localWorkMarks))
+          container.read(localWorkMarksProvider.notifier).load(),
+        if (updated(PortableBackupCategory.listeningMoments))
+          container.read(listeningMomentsProvider.notifier).load(),
+        if (updated(PortableBackupCategory.history))
+          container
+              .read(historyProvider.notifier)
+              .load(refresh: true, force: true),
       ]);
       if (!mounted) return;
       setState(() => _status = copy.imported(imported));
-    } catch (error) {
-      if (mounted) setState(() => _status = copy.failed(error.toString()));
+    } catch (_) {
+      if (mounted) setState(() => _status = copy.importFailed);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -308,9 +325,9 @@ class _BackupCopy {
     required this.confirmTitle,
     required this.cancel,
     required this.exported,
-    required this.confirmMessage,
-    required this.imported,
-    required this.failed,
+    required this.exportFailed,
+    required this.importFailed,
+    required this.isIndonesian,
   });
 
   final String title;
@@ -326,10 +343,99 @@ class _BackupCopy {
   final String reading;
   final String confirmTitle;
   final String cancel;
-  final String Function(String, PortableBackupSummary) exported;
-  final String Function(PortableBackupSummary) confirmMessage;
-  final String Function(PortableBackupSummary) imported;
-  final String Function(String) failed;
+  final String Function(String?, PortableBackupSummary) exported;
+  final String exportFailed;
+  final String importFailed;
+  final bool isIndonesian;
+
+  String get restoreBlocked => isIndonesian ? 'Impor dibatalkan' : 'Import cancelled';
+
+  String confirmMessage(PortableRestoreSummary summary) {
+    if (summary.isBlocked) return _blockedDetails(summary);
+    final explanation = isIndonesian
+        ? 'Jika ID sama, isi backup menggantikan data lokal, meskipun backup lebih lama. Dari entri duplikat, hanya entri valid terakhir yang dipakai.'
+        : 'Matching IDs are replaced by the backup, even if it is older. For duplicate IDs in the backup, the last valid entry wins.';
+    return '$explanation\n\n${_restoreDetails(summary, preview: true)}';
+  }
+
+  String imported(PortableRestoreSummary summary) {
+    if (summary.isBlocked) return '$restoreBlocked\n\n${_blockedDetails(summary)}';
+    final title = isIndonesian ? 'Hasil impor' : 'Import results';
+    return '$title\n\n${_restoreDetails(summary, preview: false)}';
+  }
+
+  String _blockedDetails(PortableRestoreSummary summary) {
+    final explanation = isIndonesian
+        ? 'Kategori tujuan di bawah tidak bisa dibaca. Tidak ada perubahan yang diterapkan. Periksa data lokal sebelum mencoba lagi.'
+        : 'A destination category below could not be read. No changes were applied. Check your local data before trying again.';
+    return '$explanation\n\n${_restoreDetails(summary, preview: false)}';
+  }
+
+  String _restoreDetails(
+    PortableRestoreSummary summary, {
+    required bool preview,
+  }) {
+    return summary.entries
+        .map((entry) {
+          final label = switch (entry.key) {
+            PortableBackupCategory.history =>
+              isIndonesian ? 'Riwayat' : 'History',
+            PortableBackupCategory.localCollections =>
+              isIndonesian ? 'Koleksi Lokal' : 'Local Collections',
+            PortableBackupCategory.listeningMoments => 'Moments',
+            PortableBackupCategory.localWorkMarks =>
+              isIndonesian ? 'Favorit/rating lokal' : 'Local favorites/ratings',
+          };
+          final counts = entry.value;
+          final added = isIndonesian
+              ? 'ditambah'
+              : (preview ? 'to add' : 'added');
+          final replaced = isIndonesian
+              ? 'diganti'
+              : (preview ? 'to replace' : 'replaced');
+          final skipped = isIndonesian
+              ? 'dilewati'
+              : (preview ? 'to skip' : 'skipped');
+          final issue = switch (counts.issue) {
+            PortableRestoreIssue.invalidSection =>
+              isIndonesian
+                  ? 'Bagian backup tidak valid.'
+                  : 'Invalid backup section.',
+            PortableRestoreIssue.unreadableLocal =>
+              isIndonesian
+                  ? 'Data lokal tidak bisa dibaca dan tidak disentuh.'
+                  : 'Local data could not be read and was left untouched.',
+            PortableRestoreIssue.restoreBlocked =>
+              isIndonesian
+                  ? 'Dilewati karena seluruh impor dibatalkan.'
+                  : 'Skipped because the entire import was cancelled.',
+            PortableRestoreIssue.changedLocal =>
+              isIndonesian
+                  ? 'Data lokal berubah. Buka kembali preview untuk mencoba lagi.'
+                  : 'Local data changed. Preview the backup again to retry.',
+            PortableRestoreIssue.writeFailed =>
+              isIndonesian
+                  ? 'Penyimpanan tidak dapat dikonfirmasi.'
+                  : 'Could not confirm that the changes were saved.',
+            null => null,
+          };
+          final detail =
+              '$label: ${counts.added} $added, ${counts.replaced} $replaced, ${counts.skipped} $skipped.';
+          return [
+            detail,
+            if (issue != null) issue,
+            if (preview && counts.rewound > 0)
+              isIndonesian
+                  ? 'Peringatan: progres lokal untuk ${counts.rewound} karya akan mundur atau hilang.'
+                  : 'Warning: local progress for ${counts.rewound} works will move back or be lost.',
+            if (preview && counts.changedTrack > 0)
+              isIndonesian
+                  ? 'Posisi lanjut dengar untuk ${counts.changedTrack} karya akan pindah ke track lain dan bisa mundur.'
+                  : 'The resume point for ${counts.changedTrack} works will switch tracks and may move back.',
+          ].join('\n');
+        })
+        .join('\n\n');
+  }
 
   static _BackupCopy of(BuildContext context) {
     if (Localizations.localeOf(context).languageCode == 'id') {
@@ -351,12 +457,11 @@ class _BackupCopy {
         confirmTitle: 'Impor data ini?',
         cancel: 'Batal',
         exported: (path, summary) =>
-            'Backup tersimpan: $path\n${summary.historyCount} history · ${summary.collectionCount} koleksi · ${summary.momentCount} moments',
-        confirmMessage: (summary) =>
-            'Akan di-merge: ${summary.historyCount} history, ${summary.collectionCount} koleksi, dan ${summary.momentCount} moments, termasuk metadata favorit/rating lokal bila tersedia. Data lokal lain tetap dipertahankan.',
-        imported: (summary) =>
-            'Import selesai: ${summary.historyCount} history · ${summary.collectionCount} koleksi · ${summary.momentCount} moments.',
-        failed: (error) => 'Backup gagal: $error',
+            'Backup tersimpan${path == null ? ' di lokasi yang dipilih' : ': $path'}.\n${summary.historyCount} riwayat · ${summary.collectionCount} koleksi · ${summary.momentCount} moments · ${summary.markCount} favorit/rating lokal',
+        exportFailed: 'Backup tidak bisa diekspor.',
+        importFailed:
+            'Backup tidak bisa dibuka atau dipulihkan. Gunakan file backup Hiraukan yang valid.',
+        isIndonesian: true,
       );
     }
     return _BackupCopy(
@@ -377,12 +482,11 @@ class _BackupCopy {
       confirmTitle: 'Import this data?',
       cancel: 'Cancel',
       exported: (path, summary) =>
-          'Backup saved: $path\n${summary.historyCount} history · ${summary.collectionCount} collections · ${summary.momentCount} moments',
-      confirmMessage: (summary) =>
-          'Merge ${summary.historyCount} history records, ${summary.collectionCount} collections, and ${summary.momentCount} moments, including local favorite/rating metadata when present? Unrelated local data remains.',
-      imported: (summary) =>
-          'Import complete: ${summary.historyCount} history · ${summary.collectionCount} collections · ${summary.momentCount} moments.',
-      failed: (error) => 'Backup failed: $error',
+          'Backup saved${path == null ? ' to the selected location' : ': $path'}.\n${summary.historyCount} history records · ${summary.collectionCount} collections · ${summary.momentCount} moments · ${summary.markCount} local favorites/ratings',
+      exportFailed: 'Could not export the backup.',
+      importFailed:
+          'Could not open or restore the backup. Choose a valid Hiraukan backup file.',
+      isIndonesian: false,
     );
   }
 }

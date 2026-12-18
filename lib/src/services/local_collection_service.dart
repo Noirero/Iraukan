@@ -9,10 +9,10 @@ class LocalCollectionService {
   LocalCollectionService._();
 
   static final LocalCollectionService instance = LocalCollectionService._();
-  static const String _storageKey = 'hiraukan_local_collections_v1';
+  static const String storageKey = 'hiraukan_local_collections_v1';
 
   Future<List<LocalCollection>> load() async {
-    final raw = StorageService.getString(_storageKey);
+    final raw = StorageService.getString(storageKey);
     if (raw == null || raw.trim().isEmpty) return const <LocalCollection>[];
 
     try {
@@ -37,7 +37,7 @@ class LocalCollectionService {
 
   Future<void> save(List<LocalCollection> collections) async {
     await StorageService.setString(
-      _storageKey,
+      storageKey,
       jsonEncode(collections.map((item) => item.toJson()).toList()),
     );
   }
