@@ -49,6 +49,8 @@ jobs:
             test/source_capabilities_test.dart \
             test/additional_audio_extensions_test.dart \
             test/chapter_audio_engine_test.dart \
+            test/history_resume_test.dart \
+            test/playback_history_service_test.dart \
             test/audio_stream_strategy_test.dart \
             test/subtitle_foundation_test.dart \
             test/unified_source_playback_capability_test.dart \

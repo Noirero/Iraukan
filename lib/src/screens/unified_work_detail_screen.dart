@@ -21,8 +21,13 @@ import '../widgets/unified_work_library_actions.dart';
 
 class UnifiedWorkDetailScreen extends ConsumerStatefulWidget {
   final Work work;
+  final UnifiedSourceKind? historySource;
 
-  const UnifiedWorkDetailScreen({super.key, required this.work});
+  const UnifiedWorkDetailScreen({
+    super.key,
+    required this.work,
+    this.historySource,
+  });
 
   @override
   ConsumerState<UnifiedWorkDetailScreen> createState() =>
@@ -39,6 +44,8 @@ class _UnifiedWorkDetailScreenState
   List<_DownloadEntry> _downloadEntries = const [];
   Map<UnifiedSourceKind, UnifiedSourceHealth> _health = const {};
   UnifiedSourceKind? _preferredSource;
+  bool get _fromHistory =>
+      widget.historySource != null && _preferredSource == widget.historySource;
   bool _loadingDetail = true;
   bool _loadingTracks = true;
   bool _loadingDownloads = false;
@@ -50,7 +57,10 @@ class _UnifiedWorkDetailScreenState
 
   UnifiedWorkBundle? get _bundle => _hydratedBundle ??
       UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
-      UnifiedSourceRegistry.instance.ensureFromWork(widget.work);
+      UnifiedSourceRegistry.instance.ensureFromWork(
+        widget.work,
+        origin: widget.historySource,
+      );
 
   @override
   void initState() {
@@ -75,8 +85,12 @@ class _UnifiedWorkDetailScreenState
 
   Future<void> _restorePreferenceAndLoad() async {
     final service = ref.read(unifiedSourceServiceProvider);
-    final bundle = await service.hydrateWork(widget.work);
-    var preferred = await UnifiedSourcePreferences.loadPreferredSource();
+    final bundle = await service.hydrateWork(
+      widget.work,
+      origin: widget.historySource,
+    );
+    var preferred = widget.historySource ??
+        await UnifiedSourcePreferences.loadPreferredSource();
 
     // Preferences from older builds may contain EroVoice. Playback preference
     // is now capability-aware, so a download-only source can never be selected
@@ -84,7 +98,9 @@ class _UnifiedWorkDetailScreenState
     final preferredIsPlayable = preferred != null &&
         preferred.canPlay &&
         (bundle?.playableSources.any((ref) => ref.source == preferred) ?? false);
-    if (preferred != null && !preferredIsPlayable) {
+    if (widget.historySource == null &&
+        preferred != null &&
+        !preferredIsPlayable) {
       preferred = null;
       await UnifiedSourcePreferences.savePreferredSource(null);
     }
@@ -117,6 +133,7 @@ class _UnifiedWorkDetailScreenState
       final detail = await ref.read(unifiedSourceServiceProvider).resolveDetail(
             widget.work,
             preferredSource: _preferredSource,
+            allowFallback: !_fromHistory,
           );
       if (!mounted) return;
       setState(() {
@@ -162,6 +179,7 @@ class _UnifiedWorkDetailScreenState
       final resolved = await service.resolveTracks(
         widget.work,
         preferredSource: _preferredSource,
+        allowFallback: !_fromHistory,
       );
       final auth = ref.read(authProvider);
       final tracks = service.buildAudioTracks(
@@ -363,7 +381,9 @@ class _UnifiedWorkDetailScreenState
     }
 
     final scheme = Theme.of(context).colorScheme;
-    final showSourcePreference = bundle.playableSources.length > 1;
+    final showSourcePreference = bundle.playableSources.length > 1 ||
+        (_fromHistory &&
+            bundle.playableSources.any((ref) => ref.source != _preferredSource));
     final showPlaybackStatus =
         bundle.hasPlaybackFallback || _resolved?.usedFallback == true;
     final activeTrack = ref.watch(currentTrackProvider).asData?.value;
@@ -857,7 +877,6 @@ class _UnifiedWorkDetailScreenState
 
   Widget _buildSourcePreference(UnifiedWorkBundle bundle) {
     final playable = bundle.playableSources;
-    if (playable.length <= 1) return const SizedBox.shrink();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -887,7 +906,7 @@ class _UnifiedWorkDetailScreenState
             ),
           ],
         ),
-        if (bundle.hasPlaybackFallback) ...[
+        if (bundle.hasPlaybackFallback && !_fromHistory) ...[
           const SizedBox(height: 8),
           Row(
             children: [
@@ -925,7 +944,7 @@ class _UnifiedWorkDetailScreenState
             avatar: Icon(Icons.check_circle_outline, size: 18),
             label: Text('Fallback digunakan'),
           )
-        else if (bundle.hasPlaybackFallback)
+        else if (bundle.hasPlaybackFallback && !_fromHistory)
           const Chip(
             avatar: Icon(Icons.shield_outlined, size: 18),
             label: Text('Fallback siap'),

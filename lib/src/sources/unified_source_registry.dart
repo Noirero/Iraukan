@@ -55,7 +55,11 @@ class UnifiedSourceRegistry {
   /// Recreates enough source metadata for persisted history/library entries to
   /// remain usable after an app restart. A persisted multi-source bundle is
   /// loaded asynchronously by UnifiedSourceService before this fallback is used.
-  UnifiedWorkBundle? ensureFromWork(Work work) {
+  UnifiedWorkBundle? ensureFromWork(
+    Work work, {
+    UnifiedSourceKind? origin,
+    String? sourceWorkId,
+  }) {
     final canonical = SourceHtmlParser.canonicalMatchKey(
       work.sourceId ?? work.title,
     );
@@ -64,10 +68,16 @@ class UnifiedSourceRegistry {
         (canonicalKey == null ? null : _byCanonicalKey[canonicalKey]);
     if (existing != null) {
       _byWorkId[work.id] = existing;
-      return existing;
+      if (origin == null || existing.sources.any((ref) => ref.source == origin)) {
+        return existing;
+      }
     }
 
-    final source = _inferSource(work);
+    // Do not manufacture an ASMR.one mirror for a positive external RJ.
+    final urlSource = sourceForUrl(work.sourceUrl);
+    if (origin != null && origin != urlSource) return existing;
+    final source = urlSource ??
+        (work.id > 0 ? UnifiedSourceKind.asmrOne : null);
     if (source == null) return null;
 
     final detailUrl = work.sourceUrl ?? _defaultDetailUrl(source, work);
@@ -80,7 +90,7 @@ class UnifiedSourceRegistry {
       UnifiedSourceKind.asmr18 ||
       UnifiedSourceKind.eroVoice ||
       UnifiedSourceKind.asmrHentaiNet =>
-        canonical ?? detailUrl,
+        sourceWorkId ?? canonical ?? detailUrl,
     };
     final cover = work.images?.isNotEmpty == true ? work.images!.first : null;
     final ref = UnifiedSourceRef(
@@ -103,29 +113,29 @@ class UnifiedSourceRegistry {
         (canonicalKey == null ? null : _byCanonicalKey[canonicalKey]);
   }
 
-  UnifiedSourceKind? _inferSource(Work work) {
-    final url = work.sourceUrl;
-    final host = url == null ? '' : Uri.tryParse(url)?.host.toLowerCase() ?? '';
-    if (host.contains('hentaiasmr.moe')) {
+  static UnifiedSourceKind? sourceForUrl(String? url) {
+    if (url == null || url.isEmpty) return null;
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    bool matches(String domain) => host == domain || host.endsWith('.$domain');
+    if (matches('hentaiasmr.moe')) {
       return UnifiedSourceKind.hentaiAsmr;
     }
-    if (host.contains('japaneseasmr.com')) {
+    if (matches('japaneseasmr.com')) {
       return UnifiedSourceKind.japaneseAsmr;
     }
-    if (host.contains('asmr18.fans')) {
+    if (matches('asmr18.fans')) {
       return UnifiedSourceKind.asmr18;
     }
-    if (host.contains('asmrhentai.net')) {
+    if (matches('asmrhentai.net')) {
       return UnifiedSourceKind.asmrHentaiNet;
     }
-    if (host.contains('erovoice.us')) {
+    if (matches('erovoice.us')) {
       return UnifiedSourceKind.eroVoice;
     }
-    if (host.contains('asmr.one')) {
+    if (matches('asmr.one')) {
       return UnifiedSourceKind.asmrOne;
     }
 
-    if (work.id > 0) return UnifiedSourceKind.asmrOne;
     return null;
   }
 
