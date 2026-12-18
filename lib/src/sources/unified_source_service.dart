@@ -25,6 +25,7 @@ class UnifiedSourceService {
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
+    bool Function()? shouldRegisterResults,
   }) async {
     final enabled = enabledSources ?? UnifiedSourceKind.values.toSet();
     final selected =
@@ -78,7 +79,8 @@ class UnifiedSourceService {
       final bRelease = b.work.release ?? '';
       return bRelease.compareTo(aRelease);
     });
-    registry.registerAll(bundles);
+    // The registry also supplies the source badges and detail links.
+    if (shouldRegisterResults?.call() ?? true) registry.registerAll(bundles);
 
     final hasMore = pages.any((item) => item.hasMore);
     final totalCount = selected.length == 1 && pages.length == 1

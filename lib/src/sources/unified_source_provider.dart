@@ -27,6 +27,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
+    bool Function()? shouldRegisterResults,
   }) async {
     final result = await super.search(
       keyword: keyword,
@@ -34,6 +35,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
       pageSize: pageSize,
       enabledSources: enabledSources,
       asmr18Category: asmr18Category,
+      shouldRegisterResults: shouldRegisterResults,
     );
 
     final enabled = enabledSources ?? UnifiedSourceKind.values.toSet();
