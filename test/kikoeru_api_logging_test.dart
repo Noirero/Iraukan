@@ -14,6 +14,30 @@ import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+// Exercise HTTPS policy without a test certificate. Only the final socket
+// transport is HTTP; the API client still sees the original schemes.
+class _LoopbackTransport extends Fake implements HttpClient {
+  _LoopbackTransport(this.client);
+
+  final HttpClient client;
+  final schemes = <String>[];
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) {
+    schemes.add(url.scheme);
+    return client.openUrl(method, url.replace(scheme: 'http'));
+  }
+
+  @override
+  set idleTimeout(Duration value) => client.idleTimeout = value;
+
+  @override
+  set connectionTimeout(Duration? value) => client.connectionTimeout = value;
+
+  @override
+  void close({bool force = false}) => client.close(force: force);
+}
+
 void main() {
   final random = Random.secure();
   String marker() => List.generate(24, (_) => random.nextInt(16).toRadixString(16)).join();
@@ -77,7 +101,7 @@ void main() {
       'export': logs.exportAsText(),
     };
     final raw = RegExp(
-      r'authorization|bearer\s|cookie:|password|token=|https?://',
+      r'authorization|bearer\s|cookie:|password|token=|https?://|source\.invalid|other\.invalid',
       caseSensitive: false,
     );
     expect([
@@ -182,6 +206,174 @@ void main() {
       throw SocketException('connection failed: $error');
     };
     await expectLater(api.getWorkTracks(42), throwsA(isA<KikoeruApiException>()));
+  });
+
+  group('API redirect', () {
+    const origin = 'http://source.invalid:8081';
+    const subdomain = 'http://files.source.invalid:8081';
+    const other = 'http://other.invalid:8081';
+    late List<(String, int?, bool, bool)> arrivals;
+    late bool validRequests;
+
+    setUp(() {
+      arrivals = [];
+      validRequests = true;
+      api.init(session, origin);
+      client.connectionFactory = (uri, _, _) async {
+        if (uri.scheme != 'http') throw const SocketException('unexpected TLS');
+        return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+      };
+    });
+
+    tearDown(() => expect(validRequests, isTrue, reason: 'Unexpected method, body or credentials'));
+
+    void serve(List<String?> locations, {int status = 302, bool login = false}) {
+      server.listen((request) async {
+        final headers = request.headers;
+        final index = arrivals.length;
+        arrivals.add((
+          headers.host!,
+          headers.port,
+          headers['authorization'] != null,
+          headers['cookie'] != null,
+        ));
+        // Check values separately so failures only print presence flags.
+        validRequests &= headers['authorization'] == null ||
+            headers.value('authorization') == 'Bearer $session';
+        validRequests &= headers['cookie'] == null || headers.value('cookie') == 'sid=$cookie';
+        if (index == 0 && login) {
+          final body = jsonDecode(await utf8.decoder.bind(request).join());
+          validRequests &= request.method == 'POST' && body['password'] == password;
+        } else {
+          validRequests &= request.method == 'GET' &&
+              await request.isEmpty &&
+              headers['proxy-authorization'] == null &&
+              !request.uri.toString().contains(session) &&
+              !request.uri.toString().contains(cookie);
+        }
+        if (index < locations.length) {
+          final location = locations[index];
+          request.response.statusCode = status;
+          if (location != null) request.response.headers.set('location', location);
+          await request.response.close();
+        } else if (login) {
+          await respond(request, {'token': responseToken});
+        } else {
+          await respond(request, [
+            {'title': 'clip'},
+          ]);
+        }
+      });
+    }
+
+    Future<void> tracks() async {
+      final result = await api.getWorkTracks(42, forceRefresh: true);
+      expect(result.single['title'] == 'clip', isTrue);
+    }
+
+    const initial = ('source.invalid', 8081, true, true);
+    const anonymous = ('files.source.invalid', 8081, false, false);
+    for (final (name, location, expected) in [
+      ('same origin', '../list', initial),
+      ('subdomain', '//files.source.invalid:8081/list', anonymous),
+      ('different domain', '$other/list', ('other.invalid', 8081, false, false)),
+      ('different port', 'http://source.invalid:8082/list', ('source.invalid', 8082, false, false)),
+    ]) {
+      apiTest('to $name checks both credentials at the destination', () async {
+        serve(['$location?token=$query']);
+        await tracks();
+        expect(arrivals, [initial, expected]);
+      });
+    }
+
+    apiTest('drops credentials permanently after leaving the origin', () async {
+      serve(['/next', '$subdomain/list', '/more', '$origin/back'], status: 307);
+      await tracks();
+      expect(arrivals, [initial, initial, anonymous, anonymous, ('source.invalid', 8081, false, false)]);
+    });
+
+    apiTest('HTTP to HTTPS changes origin even with the same port', () async {
+      final transport = _LoopbackTransport(client);
+      client = transport;
+      serve(['https://source.invalid:8081/list'], status: 308);
+      await tracks();
+      expect(transport.schemes, ['http', 'https']);
+      expect(arrivals, [initial, ('source.invalid', 8081, false, false)]);
+    });
+
+    apiTest('rejects HTTPS downgrade before sending a second request', () async {
+      final transport = _LoopbackTransport(client);
+      client = transport;
+      api.init(session, 'https://source.invalid:8081');
+      serve(['$origin/list?token=$query']);
+      await expectLater(tracks(), throwsA(isA<KikoeruApiException>()));
+      expect(transport.schemes, ['https']);
+      expect(arrivals, [initial]);
+    });
+
+    for (final (name, location) in [
+      ('missing Location', null),
+      ('loop', '/api/tracks/42'),
+      ('non-HTTP target', 'file:///list'),
+      ('URL credentials', 'http://user@files.source.invalid:8081/list'),
+      ('invalid port', 'http://source.invalid:99999999999999999999999/list'),
+    ]) {
+      apiTest('rejects $name', () async {
+        serve([location]);
+        await expectLater(tracks(), throwsA(isA<KikoeruApiException>()));
+        expect(arrivals, [initial]);
+      });
+    }
+
+    apiTest('follows five hops but rejects a sixth', () async {
+      serve(List.generate(6, (i) => '/hop/$i'), status: 301);
+      await expectLater(tracks(), throwsA(isA<KikoeruApiException>()));
+      expect(arrivals, List.filled(6, initial));
+    });
+
+    apiTest('retry at a subdomain stays anonymous', () async {
+      var attempts = 0;
+      client.connectionFactory = (uri, _, _) async {
+        if (uri.host == 'files.source.invalid' && ++attempts == 1) {
+          throw SocketException('timed out: $error');
+        }
+        return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+      };
+      serve(['$subdomain/list?token=$query']);
+      await tracks();
+      expect(attempts, 2);
+      expect(arrivals, [initial, anonymous]);
+    });
+
+    apiTest('terminal transport failure after a hop keeps diagnostics private', () async {
+      client.connectionFactory = (uri, _, _) async {
+        if (uri.host == 'files.source.invalid') throw SocketException('connection failed: $error');
+        return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+      };
+      serve(['$subdomain/list?token=$query']);
+      await expectLater(tracks(), throwsA(isA<KikoeruApiException>()));
+      expect(arrivals, [initial]);
+      expect(logs.logs.any((entry) => entry.message == 'GET connectionError'), isTrue);
+    });
+
+    const loginRequest = ('source.invalid', 8081, false, true);
+    for (final (name, location, expected) in [
+      ('same endpoint', '/api/auth/me', loginRequest),
+      ('subdomain', '$subdomain/list', anonymous),
+    ]) {
+      apiTest('login 303 to $name uses GET without replaying the body', () async {
+        serve([location], status: 303, login: true);
+        final result = await api.login(username, password, origin);
+        expect(result['token'] == responseToken, isTrue);
+        expect(arrivals, [loginRequest, expected]);
+      });
+    }
+
+    apiTest('does not replay a POST on 307', () async {
+      serve(['$subdomain/login'], status: 307, login: true);
+      await expectLater(api.login(username, password, origin), throwsA(isA<KikoeruApiException>()));
+      expect(arrivals, [loginRequest]);
+    });
   });
 
   apiTest('session restoration keeps account and host information private', () async {
