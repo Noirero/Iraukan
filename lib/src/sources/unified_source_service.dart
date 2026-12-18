@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../models/audio_track.dart';
 import '../models/work.dart';
+import '../services/audio_file_url_resolver.dart';
 import 'source_adapter.dart';
 import 'asmr18_source_adapter.dart';
 import 'source_html_parser.dart';
@@ -180,10 +181,15 @@ class UnifiedSourceService {
     throw StateError('No source could load work detail: $lastError');
   }
 
+  bool availableForPlayback(UnifiedWorkBundle bundle, UnifiedSourceKind source) =>
+      source.canPlay && bundle.hasSource(source) && _adapterFor(source) != null;
+
   Future<ResolvedSourceTracks> resolveTracks(
     Work work, {
     UnifiedSourceKind? preferredSource,
     bool allowFallback = true,
+    String host = '',
+    String token = '',
   }) async {
     final bundle = await hydrateWork(
       work,
@@ -205,13 +211,14 @@ class UnifiedSourceService {
       );
     }
 
-    final playablePreferred = preferredSource?.canPlay == true
-        ? preferredSource
-        : null;
+    // History pins its exact origin even when missing. A global preference
+    // only falls back when it cannot be selected for this work.
+    final pinned = !allowFallback ||
+        (preferredSource != null && availableForPlayback(bundle, preferredSource));
     Object? lastError;
     var attempted = 0;
-    for (final ref in _orderedRefs(playable, playablePreferred)) {
-      if (!allowFallback && ref.source != preferredSource) continue;
+    for (final ref in _orderedRefs(playable, null)) {
+      if (pinned && ref.source != preferredSource) continue;
       attempted++;
       final adapter = _adapterFor(ref.source);
       if (adapter == null) {
@@ -222,7 +229,15 @@ class UnifiedSourceService {
       }
       try {
         final files = await adapter.loadTracks(ref);
-        if (files.isEmpty) {
+        final usedFallback = attempted > 1 ||
+            (preferredSource != null && ref.source != preferredSource);
+        final tracks = buildAudioTracks(
+          work: work,
+          resolved: ResolvedSourceTracks(source: ref, files: files, usedFallback: usedFallback),
+          host: host,
+          token: token,
+        );
+        if (tracks.isEmpty) {
           lastError = StateError(
             '${ref.source.label} returned no playable tracks',
           );
@@ -231,9 +246,8 @@ class UnifiedSourceService {
         return ResolvedSourceTracks(
           source: ref,
           files: files,
-          usedFallback:
-              (preferredSource != null && ref.source != preferredSource) ||
-                  attempted > 1,
+          usedFallback: usedFallback,
+          tracks: tracks,
         );
       } catch (error) {
         lastError = error;
@@ -307,7 +321,7 @@ class UnifiedSourceService {
         final children = file['children'];
         if (children is List) visit(children);
         final type = file['type']?.toString().toLowerCase();
-        if (type == 'folder') continue;
+        if (type == 'folder' || type == 'image' || type == 'text' || type == 'subtitle') continue;
         final title =
             file['title']?.toString() ?? file['name']?.toString() ?? '';
         final lower = title.toLowerCase();
@@ -326,9 +340,7 @@ class UnifiedSourceService {
     }
 
     visit(resolved.files);
-    final normalizedHost = host.isEmpty || host.startsWith('http')
-        ? host
-        : 'https://$host';
+    final normalizedHost = AudioFileUrlResolver.serverUri(host)?.toString() ?? '';
     final bundle = registry.bundleFor(work.id);
     final artwork = bundle?.coverUrl ??
         (normalizedHost.isEmpty
@@ -342,12 +354,12 @@ class UnifiedSourceService {
       var url = file['mediaStreamUrl']?.toString() ??
           file['mediaDownloadUrl']?.toString() ??
           file['url']?.toString();
-      if ((url == null || url.isEmpty) &&
+      if ((url == null || url.trim().isEmpty) &&
           hash != null &&
           hash.isNotEmpty &&
           normalizedHost.isNotEmpty &&
           resolved.source.source == UnifiedSourceKind.asmrOne) {
-        url = '$normalizedHost/api/media/stream/$hash';
+        url = '/api/media/stream/$hash';
       }
       if (url == null || url.isEmpty) continue;
       url = _resolveTrackUrl(
@@ -457,25 +469,11 @@ class UnifiedSourceService {
     required String normalizedHost,
     required String token,
   }) {
-    var url = rawUrl.trim();
-    if (url.isEmpty) return null;
-
+    final url = rawUrl.trim();
     if (source == UnifiedSourceKind.asmrOne) {
-      if (url.startsWith('/')) {
-        if (normalizedHost.isEmpty) return null;
-        url = '$normalizedHost$url';
-      }
-      if (token.isNotEmpty && !url.contains('token=')) {
-        url = url.contains('?') ? '$url&token=$token' : '$url?token=$token';
-      }
+      return AudioFileUrlResolver.mediaUrl(url, normalizedHost, token);
     }
-
-    final uri = Uri.tryParse(url);
-    if (uri == null || !uri.hasScheme) return null;
-    if (uri.scheme != 'http' && uri.scheme != 'https' && uri.scheme != 'file') {
-      return null;
-    }
-    return url;
+    return AudioFileUrlResolver.httpUri(url) == null ? null : url;
   }
 
   Future<Map<UnifiedSourceKind, UnifiedSourceHealth>> checkHealth() async {

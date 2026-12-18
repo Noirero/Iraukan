@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:just_audio/just_audio.dart';
 
 import 'cache_service.dart';
-import 'storage_service.dart';
+import 'playback_request.dart';
 
 class CachingStreamAudioSource extends StreamAudioSource {
   CachingStreamAudioSource({
@@ -20,44 +20,60 @@ class CachingStreamAudioSource extends StreamAudioSource {
   final Map<String, String> headers;
   final String? contentTypeOverride;
 
+  // just_audio turns request failures into a generic proxy error. Remember
+  // policy rejections so the player cannot bypass them by retrying natively.
+  bool _redirectRejected = false;
+  bool get redirectRejected => _redirectRejected;
+
   @override
   Future<StreamAudioResponse> request([int? start, int? end]) async {
-    final resolvedStart = start ?? 0;
-    final client = HttpClient();
-    final request = await client.getUrl(uri);
-
-    for (final entry in headers.entries) {
-      final name = entry.key.trim();
-      if (name.isEmpty ||
-          name.toLowerCase() == HttpHeaders.rangeHeader ||
-          name.toLowerCase() == HttpHeaders.cookieHeader) {
-        continue;
-      }
-      request.headers.set(name, entry.value);
+    try {
+      return await _request(start, end);
+    } catch (error) {
+      // The proxy prints the thrown exception, including any attached URI.
+      throw HttpException('Audio stream failed (${error.runtimeType})');
     }
+  }
 
+  Future<StreamAudioResponse> _request(int? start, int? end) async {
+    final resolvedStart = start ?? 0;
+    final chain = PlaybackRequest(uri.toString(), headers);
+    chain.headers.removeWhere((name, _) =>
+        name.trim().isEmpty || name.toLowerCase() == HttpHeaders.rangeHeader);
     if (resolvedStart != 0 || end != null) {
       final endInclusive = end != null ? end - 1 : null;
-      final rangeHeader = endInclusive != null
+      chain.headers[HttpHeaders.rangeHeader] = endInclusive != null
           ? 'bytes=$resolvedStart-$endInclusive'
           : 'bytes=$resolvedStart-';
-      request.headers.set(HttpHeaders.rangeHeader, rangeHeader);
     }
 
-    // 如果配置了服务器cookie，则添加Cookie字段
-    final cookieHeaders = StorageService.serverCookieHeaders;
-    if (cookieHeaders.containsKey('Cookie')) {
-      request.headers.add(HttpHeaders.cookieHeader, cookieHeaders['Cookie']!);
-    }
-
-    final response = await request.close();
-
-    if (response.statusCode >= 400) {
+    final client = HttpClient();
+    late final HttpClientResponse response;
+    try {
+      while (true) {
+        final request = await client.getUrl(chain.uri);
+        request.followRedirects = false;
+        chain.headers.forEach(request.headers.set);
+        final result = await request.close();
+        if (PlaybackRequest.redirects.contains(result.statusCode)) {
+          try {
+            chain.redirect(result.headers[HttpHeaders.locationHeader]);
+          } catch (_) {
+            _redirectRejected = true;
+            rethrow;
+          }
+          await result.drain<void>();
+          continue;
+        }
+        if (result.statusCode < 200 || result.statusCode >= 300) {
+          throw HttpException('Audio request failed (${result.statusCode})');
+        }
+        response = result;
+        break;
+      }
+    } catch (_) {
       client.close(force: true);
-      throw HttpException(
-        'Failed to load audio (status: ${response.statusCode})',
-        uri: uri,
-      );
+      rethrow;
     }
 
     final totalLength = _parseSourceLength(response.headers, resolvedStart);
@@ -79,7 +95,10 @@ class CachingStreamAudioSource extends StreamAudioSource {
           }
           await controller.close();
         } catch (error, stackTrace) {
-          controller.addError(error, stackTrace);
+          controller.addError(
+            HttpException('Audio read failed (${error.runtimeType})'),
+            stackTrace,
+          );
           await controller.close();
         } finally {
           client.close();
@@ -120,7 +139,10 @@ class CachingStreamAudioSource extends StreamAudioSource {
       } catch (error, stackTrace) {
         await raf.close();
         await CacheService.resetAudioCachePartial(hash);
-        controller.addError(error, stackTrace);
+        controller.addError(
+          HttpException('Audio read failed (${error.runtimeType})'),
+          stackTrace,
+        );
         await controller.close();
       } finally {
         client.close();

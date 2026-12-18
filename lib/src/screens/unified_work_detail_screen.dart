@@ -40,12 +40,25 @@ class _UnifiedWorkDetailScreenState
   UnifiedWorkBundle? _hydratedBundle;
   ResolvedSourceTracks? _resolved;
   ResolvedSourceDownloads? _resolvedDownloads;
-  List<AudioTrack> _tracks = const [];
+  List<AudioTrack> get _tracks => _resolved?.tracks ?? const [];
   List<_DownloadEntry> _downloadEntries = const [];
   Map<UnifiedSourceKind, UnifiedSourceHealth> _health = const {};
   UnifiedSourceKind? _preferredSource;
-  bool get _fromHistory =>
-      widget.historySource != null && _preferredSource == widget.historySource;
+  bool _fromHistory = false;
+  bool _restoring = true;
+  int _generation = 0;
+  int _progressRequest = 0;
+  int _healthRequest = 0;
+  bool _active(int generation) => mounted && generation == _generation;
+
+  UnifiedSourceKind? _manualSource(UnifiedWorkBundle bundle) {
+    final preferred = _preferredSource;
+    if (preferred == null) return null;
+    return _fromHistory ||
+            ref.read(unifiedSourceServiceProvider).availableForPlayback(bundle, preferred)
+        ? preferred
+        : null;
+  }
   bool _loadingDetail = true;
   bool _loadingTracks = true;
   bool _loadingDownloads = false;
@@ -71,10 +84,21 @@ class _UnifiedWorkDetailScreenState
         (track) =>
             TrackPlaybackProgressStore.instance.identityFor(track) == identity,
       );
-      if (relevant) unawaited(_reloadTrackProgress());
+      if (relevant) unawaited(_reloadTrackProgress(_generation));
     });
     _restorePreferenceAndLoad();
     _refreshHealth();
+  }
+
+  @override
+  void didUpdateWidget(UnifiedWorkDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.work != oldWidget.work || widget.historySource != oldWidget.historySource) {
+      _hydratedBundle = null;
+      _preferredSource = null;
+      _restoring = true;
+      _restorePreferenceAndLoad();
+    }
   }
 
   @override
@@ -84,58 +108,67 @@ class _UnifiedWorkDetailScreenState
   }
 
   Future<void> _restorePreferenceAndLoad() async {
+    final generation = ++_generation;
     final service = ref.read(unifiedSourceServiceProvider);
-    final bundle = await service.hydrateWork(
-      widget.work,
-      origin: widget.historySource,
-    );
-    var preferred = widget.historySource ??
-        await UnifiedSourcePreferences.loadPreferredSource();
-
-    // Preferences from older builds may contain EroVoice. Playback preference
-    // is now capability-aware, so a download-only source can never be selected
-    // as a player or fallback.
-    final preferredIsPlayable = preferred != null &&
-        preferred.canPlay &&
-        (bundle?.playableSources.any((ref) => ref.source == preferred) ?? false);
-    if (widget.historySource == null &&
-        preferred != null &&
-        !preferredIsPlayable) {
-      preferred = null;
-      await UnifiedSourcePreferences.savePreferredSource(null);
-    }
-
-    if (!mounted) return;
-    setState(() {
+    final history = widget.historySource;
+    _resetContent();
+    try {
+      final bundle = await service.hydrateWork(widget.work, origin: history);
+      if (!_active(generation)) return;
+      final preferred = history ?? await UnifiedSourcePreferences.loadPreferredSource();
+      if (!_active(generation)) return;
       _hydratedBundle = bundle;
       _preferredSource = preferred;
-    });
+      _fromHistory = history != null;
+      _restoring = false;
+    } catch (_) {
+      if (!_active(generation)) return;
+      setState(() {
+        _loadingDetail = _loadingTracks = false;
+        _trackError = 'Pilihan sumber belum dapat dimuat.';
+      });
+      return;
+    }
     await _loadContent();
   }
 
-  Future<void> _loadContent() async {
-    final bundle = _bundle;
-    final futures = <Future<void>>[_loadDetail(), _loadTracks()];
-    if (bundle?.downloadOnlySources.isNotEmpty == true) {
-      futures.add(_loadDownloads());
-    }
-    await Future.wait<void>(futures);
+  void _resetContent() {
+    _detail = null;
+    _resolved = null;
+    _trackProgress = const {};
+    _detailError = _trackError = _downloadError = null;
+    _loadingDetail = _loadingTracks = true;
+    _resolvedDownloads = null;
+    _downloadEntries = const [];
+    _loadingDownloads = false;
   }
 
-  Future<void> _loadDetail() async {
-    if (mounted) {
-      setState(() {
-        _loadingDetail = true;
-        _detailError = null;
-      });
-    }
+  Future<void> _refresh() async {
+    await Future.wait([_loadContent(), _refreshHealth()]);
+  }
+
+  Future<void> _loadContent() async {
+    if (_restoring) return _restorePreferenceAndLoad();
+    final generation = ++_generation;
+    final bundle = _bundle;
+    setState(_resetContent);
+    if (bundle == null) return;
+    final manual = _manualSource(bundle);
+    await Future.wait([
+      _loadDetail(generation, manual),
+      if (bundle.canPlay) _loadTracks(generation, manual),
+      if (bundle.downloadOnlySources.isNotEmpty) _loadDownloads(generation),
+    ]);
+  }
+
+  Future<void> _loadDetail(int generation, UnifiedSourceKind? manual) async {
     try {
       final detail = await ref.read(unifiedSourceServiceProvider).resolveDetail(
             widget.work,
-            preferredSource: _preferredSource,
-            allowFallback: !_fromHistory,
+            preferredSource: manual,
+            allowFallback: manual == null,
           );
-      if (!mounted) return;
+      if (!_active(generation)) return;
       setState(() {
         _detail = detail;
         _hydratedBundle =
@@ -143,117 +176,69 @@ class _UnifiedWorkDetailScreenState
                 _hydratedBundle;
         _loadingDetail = false;
       });
-    } catch (error) {
-      if (!mounted) return;
+    } catch (_) {
+      if (!_active(generation)) return;
       setState(() {
-        _detailError = error.toString();
+        _detailError = 'Detail karya belum dapat dimuat.';
         _loadingDetail = false;
       });
     }
   }
 
-  Future<void> _loadTracks() async {
-    final bundle = _bundle;
-    if (bundle?.canPlay != true) {
-      if (!mounted) return;
-      setState(() {
-        _resolved = null;
-        _tracks = const [];
-        _trackProgress = const {};
-        _trackError = null;
-        _loadingTracks = false;
-      });
-      return;
-    }
-
-    if (mounted) {
-      setState(() {
-        _loadingTracks = true;
-        _trackError = null;
-        _tracks = const [];
-        _trackProgress = const {};
-      });
-    }
+  Future<void> _loadTracks(int generation, UnifiedSourceKind? manual) async {
     try {
       final service = ref.read(unifiedSourceServiceProvider);
+      final auth = ref.read(authProvider);
       final resolved = await service.resolveTracks(
         widget.work,
-        preferredSource: _preferredSource,
-        allowFallback: !_fromHistory,
-      );
-      final auth = ref.read(authProvider);
-      final tracks = service.buildAudioTracks(
-        work: _detail ?? widget.work,
-        resolved: resolved,
+        preferredSource: manual,
+        allowFallback: manual == null,
         host: auth.host ?? '',
         token: auth.token ?? '',
       );
-      if (tracks.isEmpty) {
-        throw StateError(
-          '${resolved.source.source.label} returned no playable audio tracks',
-        );
-      }
-      if (!mounted) return;
+      if (!_active(generation)) return;
       setState(() {
         _resolved = resolved;
         _hydratedBundle =
             UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
                 _hydratedBundle;
-        _tracks = tracks;
         _loadingTracks = false;
       });
-      await _reloadTrackProgress(tracks);
-    } catch (error) {
-      if (!mounted) return;
+    } catch (_) {
+      if (!_active(generation)) return;
       setState(() {
-        _trackError = error.toString();
+        _trackError = manual == null
+            ? 'Tidak ada audio yang dapat diputar dari sumber yang dicoba.'
+            : 'Tidak ada audio yang dapat diputar dari ${manual.label}. '
+                'Coba lagi atau pilih sumber lain.';
         _loadingTracks = false;
-      });
-    }
-  }
-
-  Future<void> _reloadTrackProgress([Iterable<AudioTrack>? tracks]) async {
-    final targetTracks = (tracks ?? _tracks).toList(growable: false);
-    if (targetTracks.isEmpty) {
-      if (mounted) setState(() => _trackProgress = const {});
-      return;
-    }
-    final progress =
-        await TrackPlaybackProgressStore.instance.loadForTracks(targetTracks);
-    if (!mounted) return;
-    setState(() => _trackProgress = progress);
-  }
-
-  Future<void> _loadDownloads() async {
-    final bundle = _bundle;
-    final downloadOnly = bundle?.downloadOnlySources ?? const [];
-    if (downloadOnly.isEmpty) {
-      if (!mounted) return;
-      setState(() {
-        _resolvedDownloads = null;
-        _downloadEntries = const [];
-        _downloadError = null;
-        _loadingDownloads = false;
       });
       return;
     }
+    await _reloadTrackProgress(generation);
+  }
 
-    if (mounted) {
-      setState(() {
-        _loadingDownloads = true;
-        _downloadError = null;
-        _downloadEntries = const [];
-      });
-    }
-
+  Future<void> _reloadTrackProgress(int generation) async {
+    final request = ++_progressRequest;
     try {
-      final source = downloadOnly.first.source;
+      final progress = await TrackPlaybackProgressStore.instance.loadForTracks(_tracks);
+      if (!_active(generation) || request != _progressRequest) return;
+      setState(() => _trackProgress = progress);
+    } catch (_) {
+      // Missing local progress must not turn a playable queue into an error.
+    }
+  }
+
+  Future<void> _loadDownloads(int generation) async {
+    _loadingDownloads = true;
+    try {
+      final source = _bundle!.downloadOnlySources.first.source;
       final resolved = await ref.read(unifiedSourceServiceProvider).resolveDownloads(
             widget.work,
             preferredSource: source,
           );
+      if (!_active(generation)) return;
       final entries = _extractDownloadEntries(resolved.files);
-      if (!mounted) return;
       setState(() {
         _resolvedDownloads = resolved;
         _downloadEntries = entries;
@@ -263,7 +248,7 @@ class _UnifiedWorkDetailScreenState
         }
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!_active(generation)) return;
       setState(() {
         _resolvedDownloads = null;
         _downloadEntries = const [];
@@ -304,9 +289,10 @@ class _UnifiedWorkDetailScreenState
   }
 
   Future<void> _refreshHealth() async {
+    final request = ++_healthRequest;
     try {
       final result = await ref.read(unifiedSourceServiceProvider).checkHealth();
-      if (mounted) setState(() => _health = result);
+      if (mounted && request == _healthRequest) setState(() => _health = result);
     } catch (_) {
       // Source health is advisory only; playback fallback remains independent.
     }
@@ -314,27 +300,31 @@ class _UnifiedWorkDetailScreenState
 
   Future<void> _setPreferredSource(UnifiedSourceKind? source) async {
     if (source?.canPlay == false) return;
-    if (_preferredSource == source) return;
-    setState(() => _preferredSource = source);
-    await UnifiedSourcePreferences.savePreferredSource(source);
-    await Future.wait<void>([_loadDetail(), _loadTracks()]);
+    if (!_fromHistory && _preferredSource == source && !_restoring) return;
+    _restoring = false;
+    _fromHistory = false;
+    _preferredSource = source;
+    await Future.wait([
+      _loadContent(),
+      UnifiedSourcePreferences.savePreferredSource(source),
+    ]);
   }
 
   Future<void> _playTrack(int index) async {
     if (index < 0 || index >= _tracks.length) return;
-    await ref.read(audioPlayerControllerProvider.notifier).playTracks(
-          _tracks,
-          startIndex: index,
-          work: _detail ?? widget.work,
-        );
-  }
-
-  Future<void> _playAll() async {
-    if (_tracks.isEmpty) return;
-    await ref.read(audioPlayerControllerProvider.notifier).playTracks(
-          _tracks,
-          work: _detail ?? widget.work,
-        );
+    final generation = _generation;
+    try {
+      await ref.read(audioPlayerControllerProvider.notifier).playTracks(
+            _tracks,
+            startIndex: index,
+            work: _detail ?? widget.work,
+          );
+    } catch (_) {
+      if (!mounted || generation != _generation) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Audio gagal diputar. Coba lagi.')),
+      );
+    }
   }
 
   Future<void> _openSource(UnifiedSourceRef source) async {
@@ -381,18 +371,14 @@ class _UnifiedWorkDetailScreenState
     }
 
     final scheme = Theme.of(context).colorScheme;
-    final showSourcePreference = bundle.playableSources.length > 1 ||
-        (_fromHistory &&
-            bundle.playableSources.any((ref) => ref.source != _preferredSource));
-    final showPlaybackStatus =
-        bundle.hasPlaybackFallback || _resolved?.usedFallback == true;
+    final showSourcePreference = bundle.hasPlaybackFallback || _preferredSource != null;
     final activeTrack = ref.watch(currentTrackProvider).asData?.value;
     final activePosition =
         ref.watch(positionProvider).asData?.value ?? Duration.zero;
     final activeDuration = ref.watch(durationProvider).asData?.value;
     final activeSubtitle = ref.watch(currentTimedSubtitleProvider);
     final primarySource = _resolved?.source.source ??
-        _preferredSource ??
+        _manualSource(bundle) ??
         (bundle.sources.isEmpty ? null : bundle.sources.first.source);
     final hasHls = _tracks.any(
       (track) =>
@@ -408,17 +394,7 @@ class _UnifiedWorkDetailScreenState
           title: const Text('Detail karya'),
           actions: [
             IconButton(
-              onPressed: () async {
-                final futures = <Future<void>>[
-                  _loadDetail(),
-                  _loadTracks(),
-                  _refreshHealth(),
-                ];
-                if (bundle.downloadOnlySources.isNotEmpty) {
-                  futures.add(_loadDownloads());
-                }
-                await Future.wait<void>(futures);
-              },
+              onPressed: _refresh,
               icon: const Icon(Icons.refresh),
               tooltip: 'Refresh semua sumber',
             ),
@@ -437,17 +413,7 @@ class _UnifiedWorkDetailScreenState
             ),
           ),
           child: RefreshIndicator(
-            onRefresh: () async {
-              final futures = <Future<void>>[
-                _loadDetail(),
-                _loadTracks(),
-                _refreshHealth(),
-              ];
-              if (bundle.downloadOnlySources.isNotEmpty) {
-                futures.add(_loadDownloads());
-              }
-              await Future.wait<void>(futures);
-            },
+            onRefresh: _refresh,
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
               children: [
@@ -535,9 +501,9 @@ class _UnifiedWorkDetailScreenState
                   const SizedBox(height: 20),
                   _buildSourcePreference(bundle),
                 ],
-                if (showPlaybackStatus) ...[
+                if (_resolved != null) ...[
                   const SizedBox(height: 12),
-                  _buildPlaybackStatus(bundle),
+                  Text('Sumber audio: ${_resolved!.source.source.label}'),
                 ],
                 const SizedBox(height: 22),
                 if (bundle.canPlay) ...[
@@ -574,7 +540,7 @@ class _UnifiedWorkDetailScreenState
                     _ErrorCard(
                       message: _trackError!,
                       action: TextButton.icon(
-                        onPressed: _loadTracks,
+                        onPressed: _loadContent,
                         icon: const Icon(Icons.refresh),
                         label: const Text('Coba lagi'),
                       ),
@@ -583,7 +549,7 @@ class _UnifiedWorkDetailScreenState
                     SizedBox(
                       height: 52,
                       child: FilledButton.icon(
-                        onPressed: _tracks.isEmpty ? null : _playAll,
+                        onPressed: _tracks.isEmpty ? null : () => _playTrack(0),
                         icon: const Icon(Icons.play_arrow_rounded),
                         label: Text('Putar semua (${_tracks.length})'),
                       ),
@@ -876,8 +842,10 @@ class _UnifiedWorkDetailScreenState
   }
 
   Widget _buildSourcePreference(UnifiedWorkBundle bundle) {
-    final playable = bundle.playableSources;
-
+    final service = ref.read(unifiedSourceServiceProvider);
+    final playable = bundle.playableSources.where(
+        (source) => service.availableForPlayback(bundle, source.source));
+    final preferred = _preferredSource;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -906,49 +874,16 @@ class _UnifiedWorkDetailScreenState
             ),
           ],
         ),
-        if (bundle.hasPlaybackFallback && !_fromHistory) ...[
+        if (preferred != null && _manualSource(bundle) == null) ...[
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Icon(
-                Icons.autorenew,
-                size: 18,
-                color: Theme.of(context).colorScheme.primary,
-              ),
-              const SizedBox(width: 6),
-              const Expanded(
-                child: Text(
-                  'Fallback otomatis hanya berpindah di antara sumber yang memang bisa diputar.',
-                ),
-              ),
-            ],
+          Text(
+            'Pilihan Anda: ${preferred.label}. Sumber ini tidak tersedia untuk karya ini. '
+            'Pilihan Anda tetap tersimpan.',
           ),
+        ] else if (preferred == null && bundle.hasPlaybackFallback) ...[
+          const SizedBox(height: 8),
+          const Text('Otomatis mencoba sumber lain jika audio tidak tersedia.'),
         ],
-      ],
-    );
-  }
-
-  Widget _buildPlaybackStatus(UnifiedWorkBundle bundle) {
-    final resolved = _resolved;
-    if (resolved == null) return const SizedBox.shrink();
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        Chip(
-          avatar: const Icon(Icons.play_circle_outline, size: 18),
-          label: Text('Memutar dari ${resolved.source.source.label}'),
-        ),
-        if (resolved.usedFallback)
-          const Chip(
-            avatar: Icon(Icons.check_circle_outline, size: 18),
-            label: Text('Fallback digunakan'),
-          )
-        else if (bundle.hasPlaybackFallback && !_fromHistory)
-          const Chip(
-            avatar: Icon(Icons.shield_outlined, size: 18),
-            label: Text('Fallback siap'),
-          ),
       ],
     );
   }

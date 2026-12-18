@@ -259,7 +259,7 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
             track: track, positionMs: _service.position.inMilliseconds);
       } catch (e) {
         _log.captureOutput(
-            'Failed to record history for playTrack (id=${track.workId}): $e');
+            'Failed to record playback history: ${e.runtimeType}');
       }
     }
   }
@@ -284,9 +284,6 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     _log.captureOutput(
         '[AudioController] playTracks调用: ${queueTracks.length}个轨道, '
         'startIndex=$queueStartIndex, mode=${effectiveMode.name}');
-    _log.captureOutput(
-        '[AudioController] 第一个轨道: title="${queueTracks.first.title}", '
-        'url="${queueTracks.first.url}"');
 
     final shouldAppend = effectiveMode != AudioTapPlaylistMode.replaceQueue &&
         queue.isNotEmpty;
@@ -335,7 +332,7 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     final clearing = _service.clearQueue();
     final dismissal = Future.wait([historyFlush, clearing]).then<void>((_) {});
     _pendingDismissal = dismissal.catchError((Object error) {
-      _log.captureOutput('[AudioController] Mini Player dismissal failed: $error');
+      _log.captureOutput('[AudioController] Mini Player dismissal failed: ${error.runtimeType}');
     });
     return dismissal;
   }
@@ -575,7 +572,7 @@ class SleepTimerController extends StateNotifier<SleepTimerState> {
     try {
       await pausing;
     } catch (error) {
-      _log.captureOutput('[SleepTimer] Failed to pause playback: $error');
+      _log.captureOutput('[SleepTimer] Failed to pause playback: ${error.runtimeType}');
     }
   }
 

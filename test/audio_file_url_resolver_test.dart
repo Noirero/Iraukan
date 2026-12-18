@@ -16,6 +16,23 @@ Map<String, dynamic> audioFile({
 
 void main() {
   group('AudioFileUrlResolver', () {
+    test('online playback keeps external signed media free of app credentials', () async {
+      final resolver = AudioFileUrlResolver(
+        resolveDownloadedPath: (_, __) async => null,
+        downloadRootPath: () async => '/downloads',
+        resolveCachedAudioPath: (_) async => null,
+      );
+      const media = 'https://cdn.example.test/file.mp3?sig=A%2FB&part=1&part=2';
+      final url = await resolver.resolveOnline(
+        file: audioFile(mediaStreamUrl: media),
+        workId: 123,
+        host: 'example.test',
+        token: 'synthetic',
+        downloadedFiles: const {},
+        fileRelativePaths: const {},
+      );
+      expect(url == media, isTrue);
+    });
     test('online resolver prefers completed downloaded file', () async {
       final resolver = AudioFileUrlResolver(
         resolveDownloadedPath: (_, hash) async =>

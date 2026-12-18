@@ -182,7 +182,7 @@ class PlaybackHistoryService {
       try {
         _currentWork = await onFetchWork!(workId);
       } catch (e) {
-        logOutput('[PlaybackHistoryService] Failed to fetch work $workId: $e');
+        logOutput('[PlaybackHistoryService] Failed to fetch work: ${e.runtimeType}');
         _currentWork = null;
       }
     }
@@ -288,7 +288,7 @@ class PlaybackHistoryService {
       // 通知外部历史已更新
       _historyUpdatedController.add(_currentWorkId);
     } catch (e) {
-      logOutput('[PlaybackHistoryService] Failed to persist ($reason): $e');
+      logOutput('[PlaybackHistoryService] Failed to persist ($reason): ${e.runtimeType}');
     }
   }
 
@@ -297,7 +297,7 @@ class PlaybackHistoryService {
     _operationQueue = result.then<void>(
       (_) {},
       onError: (Object error, StackTrace stackTrace) {
-        logOutput('[PlaybackHistoryService] Queued operation failed: $error');
+        logOutput('[PlaybackHistoryService] Queued operation failed: ${error.runtimeType}');
       },
     );
     return result;
