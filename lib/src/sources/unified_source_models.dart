@@ -247,6 +247,8 @@ class UnifiedWorkBundle {
       sources.any((ref) => ref.source == source);
 }
 
+enum UnifiedSearchStatus { complete, partialFailure, failed, noSources }
+
 class UnifiedSearchPage {
   final List<Work> works;
   final int totalCount;
@@ -259,6 +261,21 @@ class UnifiedSearchPage {
     required this.hasMore,
     required this.health,
   });
+
+  UnifiedSearchStatus get status {
+    final statuses = health.values;
+    final failed = statuses.contains(UnifiedSourceHealth.broken);
+    final succeeded = statuses.contains(UnifiedSourceHealth.healthy) ||
+        statuses.contains(UnifiedSourceHealth.degraded);
+    if (failed) {
+      return succeeded
+          ? UnifiedSearchStatus.partialFailure
+          : UnifiedSearchStatus.failed;
+    }
+    return succeeded
+        ? UnifiedSearchStatus.complete
+        : UnifiedSearchStatus.noSources;
+  }
 }
 
 class ResolvedSourceTracks {

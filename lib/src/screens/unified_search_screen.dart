@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../extensions/audio_extension_provider.dart';
 import '../models/work.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/unified_source_provider.dart';
@@ -35,8 +34,11 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
   bool _loadingMore = false;
   bool _hasMore = false;
   int _page = 1;
-  String? _error;
-  String? _lastKeyword;
+  String _appliedKeyword = '';
+  Set<UnifiedSourceKind> _appliedSources = const {};
+  int _generation = 0;
+  UnifiedSearchStatus? _status;
+  UnifiedSearchStatus? _paginationIssue;
 
   @override
   void dispose() {
@@ -44,92 +46,104 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
     super.dispose();
   }
 
-  Future<void> _search({bool append = false}) async {
-    final keyword = _controller.text.trim();
-    if (keyword.isEmpty) return;
-    if (_loading || _loadingMore) return;
-
-    final nextPage = append ? _page + 1 : 1;
+  Future<void> _startSearch(String keyword) async {
+    final adapters = ref.read(unifiedSourceServiceProvider).adapters;
     setState(() {
-      if (append) {
-        _loadingMore = true;
-      } else {
-        _loading = true;
-        _error = null;
-        _results = const [];
-        _health = const {};
-      }
+      _generation++;
+      _appliedKeyword = keyword;
+      _appliedSources = Set.unmodifiable({
+        for (final adapter in adapters)
+          if (_selectedSources.isEmpty ||
+              _selectedSources.contains(adapter.kind))
+            adapter.kind,
+      });
+      _page = 1;
+      _hasMore = _loading = _loadingMore = false;
+      _status = _paginationIssue = null;
+      _results = const [];
+      _health = const {};
+    });
+    if (keyword.isNotEmpty) await _loadPage(1);
+  }
+
+  Future<void> _loadPage(int nextPage) async {
+    if (_loading || _loadingMore) return;
+    final generation = _generation;
+    bool isCurrent() => mounted && generation == _generation;
+    final append = nextPage > 1;
+    setState(() {
+      _loadingMore = append;
+      _loading = !append;
     });
 
     try {
       final page = await ref.read(unifiedSourceServiceProvider).search(
-            keyword: keyword,
+            keyword: _appliedKeyword,
             page: nextPage,
             pageSize: _pageSize,
-            enabledSources:
-                _selectedSources.isEmpty ? null : Set.of(_selectedSources),
+            enabledSources: _appliedSources,
+            shouldRegisterResults: isCurrent,
           );
-      if (!mounted) return;
+      if (!isCurrent()) return;
 
-      final combined = append
-          ? _deduplicate(<Work>[..._results, ...page.works])
-          : page.works;
+      final status = page.status;
       setState(() {
-        _results = combined;
         _health = page.health;
+        if (append) {
+          final seen = _results.map((work) => work.id).toSet();
+          _results = [
+            ..._results,
+            ...page.works.where((work) => seen.add(work.id)),
+          ];
+          if (status != UnifiedSearchStatus.complete) {
+            // Keep the valid results, but don't advance past an incomplete page.
+            _paginationIssue = status;
+            return;
+          }
+          _paginationIssue = null;
+        } else {
+          _results = page.works;
+          _status = status;
+        }
         _page = nextPage;
         _hasMore = page.hasMore;
-        _lastKeyword = keyword;
-        _error = null;
       });
-    } catch (error) {
-      if (!mounted) return;
-      setState(() => _error = error.toString());
-    } finally {
-      if (!mounted) return;
+    } catch (_) {
+      if (!isCurrent()) return;
       setState(() {
-        _loading = false;
-        _loadingMore = false;
+        if (append) {
+          _paginationIssue = UnifiedSearchStatus.failed;
+        } else {
+          _status = UnifiedSearchStatus.failed;
+        }
       });
+    } finally {
+      if (isCurrent()) {
+        setState(() => _loading = _loadingMore = false);
+      }
     }
-  }
-
-  List<Work> _deduplicate(List<Work> works) {
-    final seen = <String>{};
-    final result = <Work>[];
-    for (final work in works) {
-      final sourceId = work.sourceId?.trim().toUpperCase();
-      final identity =
-          sourceId != null && sourceId.isNotEmpty ? sourceId : '${work.id}';
-      if (seen.add(identity)) result.add(work);
-    }
-    return result;
   }
 
   void _toggleSource(UnifiedSourceKind source) {
-    setState(() {
-      if (!_selectedSources.add(source)) {
-        _selectedSources.remove(source);
-      }
-    });
-    if (_lastKeyword != null) {
-      _search();
+    if (!_selectedSources.add(source)) {
+      _selectedSources.remove(source);
     }
+    _startSearch(_appliedKeyword);
   }
 
   void _clearSourceFilters() {
-    if (_selectedSources.isEmpty) return;
-    setState(_selectedSources.clear);
-    if (_lastKeyword != null) _search();
+    _selectedSources.clear();
+    _startSearch(_appliedKeyword);
   }
 
   @override
   Widget build(BuildContext context) {
     final copy = _SearchCopy.of(context);
-    final installState = ref.watch(audioExtensionInstallProvider);
-    final availableSources = UnifiedSourceKind.values
-        .where((source) => installState.installedIds.contains(source.extensionId))
-        .toList(growable: false);
+    final availableSources = ref
+        .watch(unifiedSourceServiceProvider)
+        .adapters
+        .map((adapter) => adapter.kind)
+        .toSet();
     final scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
@@ -162,13 +176,13 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
                     controller: _controller,
                     textInputAction: TextInputAction.search,
                     autofocus: false,
-                    onSubmitted: (_) => _search(),
+                    onSubmitted: (text) => _startSearch(text.trim()),
                     decoration: InputDecoration(
                       hintText: copy.hint,
                       prefixIcon: const Icon(Icons.search_rounded),
                       suffixIcon: IconButton(
                         tooltip: copy.search,
-                        onPressed: _loading ? null : _search,
+                        onPressed: () => _startSearch(_controller.text.trim()),
                         icon: const Icon(Icons.arrow_forward_rounded),
                       ),
                       filled: true,
@@ -197,31 +211,22 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
                         ),
                     ],
                   ),
-                  if (availableSources.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        copy.noSources,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                      ),
-                    )
-                  else
+                  if (availableSources.isNotEmpty)
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         children: [
-                          for (final source in availableSources)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: FilterChip(
-                                selected: _selectedSources.contains(source),
-                                label: Text(source.label),
-                                avatar: _healthDot(source),
-                                onSelected: (_) => _toggleSource(source),
+                          for (final source in UnifiedSourceKind.values)
+                            if (availableSources.contains(source))
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: FilterChip(
+                                  selected: _selectedSources.contains(source),
+                                  label: Text(source.label),
+                                  avatar: _healthDot(source),
+                                  onSelected: (_) => _toggleSource(source),
+                                ),
                               ),
-                            ),
                         ],
                       ),
                     ),
@@ -233,7 +238,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
             height: 1,
             color: scheme.outlineVariant.withValues(alpha: 0.4),
           ),
-          Expanded(child: _buildBody(copy)),
+          Expanded(child: _buildBody(copy, availableSources.isEmpty)),
         ],
       ),
     );
@@ -252,22 +257,27 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
     return Icon(Icons.circle, size: 9, color: color);
   }
 
-  Widget _buildBody(_SearchCopy copy) {
+  Widget _buildBody(_SearchCopy copy, bool noActiveSources) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
 
-    if (_error != null && _results.isEmpty) {
+    if (_status == UnifiedSearchStatus.noSources ||
+        (_appliedKeyword.isEmpty && noActiveSources)) {
+      return Center(child: Text(copy.noSources, textAlign: TextAlign.center));
+    }
+
+    if (_status == UnifiedSearchStatus.failed) {
       return _MessageState(
         icon: Icons.cloud_off_rounded,
         title: copy.failed,
-        message: _error!,
+        message: copy.failedMessage,
         actionLabel: copy.retry,
-        onAction: _search,
+        onAction: () => _loadPage(1),
       );
     }
 
-    if (_lastKeyword == null) {
+    if (_appliedKeyword.isEmpty) {
       return _MessageState(
         icon: Icons.travel_explore_rounded,
         title: copy.emptyTitle,
@@ -275,35 +285,64 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
       );
     }
 
-    if (_results.isEmpty) {
+    final partial = _status == UnifiedSearchStatus.partialFailure ||
+        _paginationIssue == UnifiedSearchStatus.partialFailure;
+    if (_results.isEmpty && !_hasMore) {
       return _MessageState(
         icon: Icons.search_off_rounded,
-        title: copy.noResults,
-        message: copy.noResultsMessage,
+        title: partial ? copy.partialFailure : copy.noResults,
+        message: partial ? copy.partialEmptyMessage : copy.noResultsMessage,
+        actionLabel: partial ? copy.retry : null,
+        onAction: partial ? () => _loadPage(1) : null,
       );
     }
 
-    return ListView.separated(
+    final results = ListView.separated(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-      itemCount: _results.length + (_hasMore || _loadingMore ? 1 : 0),
+      itemCount: _results.length + (_hasMore ? 1 : 0),
       separatorBuilder: (_, __) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
         if (index >= _results.length) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Center(
-              child: _loadingMore
-                  ? const CircularProgressIndicator()
-                  : FilledButton.tonalIcon(
-                      onPressed: () => _search(append: true),
-                      icon: const Icon(Icons.expand_more_rounded),
-                      label: Text(copy.loadMore),
+            child: Column(
+              children: [
+                if (_paginationIssue != null &&
+                    _paginationIssue != UnifiedSearchStatus.partialFailure)
+                  Text(copy.pageFailed),
+                if (_loadingMore)
+                  const CircularProgressIndicator()
+                else
+                  FilledButton.tonalIcon(
+                    onPressed: () => _loadPage(_page + 1),
+                    icon: Icon(_paginationIssue == null
+                        ? Icons.expand_more_rounded
+                        : Icons.refresh_rounded),
+                    label: Text(
+                      _paginationIssue == null ? copy.loadMore : copy.retry,
                     ),
+                  ),
+              ],
             ),
           );
         }
         return _UnifiedSearchResultTile(work: _results[index]);
       },
+    );
+    return Column(
+      children: [
+        if (partial)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: Text(copy.partialFailure),
+          ),
+        if (_results.isEmpty && _paginationIssue == null && !_loadingMore)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: Text(partial ? copy.partialEmptyMessage : copy.noResults),
+          ),
+        Expanded(child: results),
+      ],
     );
   }
 }
@@ -547,6 +586,10 @@ class _SearchCopy {
     required this.allSources,
     required this.noSources,
     required this.failed,
+    required this.failedMessage,
+    required this.partialFailure,
+    required this.partialEmptyMessage,
+    required this.pageFailed,
     required this.retry,
     required this.emptyTitle,
     required this.emptyMessage,
@@ -563,6 +606,10 @@ class _SearchCopy {
   final String allSources;
   final String noSources;
   final String failed;
+  final String failedMessage;
+  final String partialFailure;
+  final String partialEmptyMessage;
+  final String pageFailed;
   final String retry;
   final String emptyTitle;
   final String emptyMessage;
@@ -581,6 +628,11 @@ class _SearchCopy {
         allSources: 'Semua sumber',
         noSources: 'Belum ada sumber audio yang aktif.',
         failed: 'Pencarian gagal',
+        failedMessage: 'Sumber tidak dapat dimuat. Coba lagi.',
+        partialFailure: 'Sebagian sumber gagal',
+        partialEmptyMessage:
+            'Sumber yang berhasil dimuat tidak menemukan karya pada halaman ini.',
+        pageFailed: 'Tidak dapat memuat hasil berikutnya',
         retry: 'Coba lagi',
         emptyTitle: 'Cari di semua sumber Hiraukan',
         emptyMessage:
@@ -600,6 +652,11 @@ class _SearchCopy {
       allSources: 'All sources',
       noSources: 'No audio sources are enabled yet.',
       failed: 'Search failed',
+      failedMessage: 'Could not load the sources. Try again.',
+      partialFailure: 'Some sources failed',
+      partialEmptyMessage:
+          'The sources that responded found no works on this page.',
+      pageFailed: 'Could not load more results',
       retry: 'Retry',
       emptyTitle: 'Search across Hiraukan',
       emptyMessage:

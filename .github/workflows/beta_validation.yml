@@ -57,6 +57,7 @@ jobs:
             test/playback_credentials_test.dart \
             test/sleep_timer_playback_test.dart \
             test/unified_source_selection_test.dart \
+            test/unified_search_screen_test.dart \
             test/subtitle_foundation_test.dart \
             test/unified_source_playback_capability_test.dart \
             test/locale_default_indonesian_test.dart \
