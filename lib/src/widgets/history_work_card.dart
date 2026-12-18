@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../models/history_record.dart';
+import '../models/audio_track.dart';
+import '../models/work.dart';
 import '../models/download_task.dart';
 import '../models/audio_tap_playlist_mode.dart';
 import '../providers/auth_provider.dart';
@@ -16,6 +18,7 @@ import '../services/audio_track_queue_builder.dart';
 import '../screens/work_detail_screen.dart';
 import '../screens/unified_work_detail_screen.dart';
 import '../services/storage_service.dart';
+import '../sources/unified_source_models.dart';
 import '../sources/unified_source_preferences.dart';
 import '../sources/unified_source_provider.dart';
 import '../sources/unified_source_registry.dart';
@@ -46,12 +49,27 @@ class HistoryWorkCard extends ConsumerWidget {
     final authState = ref.watch(authProvider);
     final host = authState.host ?? '';
     final token = authState.token ?? '';
-    final work = record.work;
+    final track = record.lastTrack;
+    final pathSource = UnifiedSourceRegistry.sourceForUrl(track?.sourcePath);
+    final source = UnifiedSourceKind.values
+            .where((kind) => kind.id == track?.sourceKey)
+            .firstOrNull ??
+        pathSource ??
+        UnifiedSourceRegistry.sourceForUrl(record.work.sourceUrl);
+    final isUnifiedExternal = record.work.id < 0 ||
+        (source != null && source != UnifiedSourceKind.asmrOne);
+    final hasSourcePath =
+        isUnifiedExternal && pathSource != null && pathSource == source;
+    final work = hasSourcePath
+        ? record.work.copyWith(sourceUrl: track!.sourcePath)
+        : record.work;
     final showAgeRating = ref.watch(workCardDisplayProvider).showAgeRating;
-    final isUnifiedExternal = _isUnifiedExternalWork(work);
     final unifiedBundle = isUnifiedExternal
-        ? (UnifiedSourceRegistry.instance.bundleFor(work.id) ??
-            UnifiedSourceRegistry.instance.ensureFromWork(work))
+        ? UnifiedSourceRegistry.instance.ensureFromWork(
+            work,
+            origin: source,
+            sourceWorkId: hasSourcePath ? track?.sourceWorkId : null,
+          )
         : null;
 
     final httpHeaders = isUnifiedExternal
@@ -81,7 +99,7 @@ class HistoryWorkCard extends ConsumerWidget {
             context,
             MaterialPageRoute(
               builder: (context) => isUnifiedExternal
-                  ? UnifiedWorkDetailScreen(work: work)
+                  ? UnifiedWorkDetailScreen(work: work, historySource: source)
                   : WorkDetailScreen(
                       work: work,
                       initialCoverImageProvider: initialCoverImageProvider,
@@ -159,7 +177,9 @@ class HistoryWorkCard extends ConsumerWidget {
                         elevation: 4,
                         child: InkWell(
                           customBorder: const CircleBorder(),
-                          onTap: () => _resumePlayback(context, ref),
+                          onTap: () => isUnifiedExternal
+                              ? _resumeUnifiedPlayback(context, ref, work, source)
+                              : _resumePlayback(context, ref),
                           child: Padding(
                             padding: const EdgeInsets.all(10.0),
                             child: Icon(
@@ -269,21 +289,8 @@ class HistoryWorkCard extends ConsumerWidget {
     );
   }
 
-  bool _isUnifiedExternalWork(dynamic work) {
-    if (work.id < 0) return true;
-    final rawUrl = work.sourceUrl?.toString();
-    if (rawUrl == null || rawUrl.isEmpty) return false;
-    final host = Uri.tryParse(rawUrl)?.host.toLowerCase() ?? '';
-    return host.contains('hentaiasmr.moe') || host.contains('erovoice.us');
-  }
-
   Future<void> _resumePlayback(BuildContext context, WidgetRef ref) async {
     final work = record.work;
-    if (_isUnifiedExternalWork(work)) {
-      await _resumeUnifiedPlayback(context, ref);
-      return;
-    }
-
     final l10n = S.of(context);
     final authState = ref.read(authProvider);
     final host = authState.host ?? '';
@@ -484,21 +491,22 @@ class HistoryWorkCard extends ConsumerWidget {
   Future<void> _resumeUnifiedPlayback(
     BuildContext context,
     WidgetRef ref,
+    Work work,
+    UnifiedSourceKind? source,
   ) async {
-    final work = record.work;
+    final lastTrack = record.lastTrack!;
     final authState = ref.read(authProvider);
     final host = authState.host ?? '';
     final token = authState.token ?? '';
     final l10n = S.of(context);
 
     try {
-      final registry = UnifiedSourceRegistry.instance;
-      registry.ensureFromWork(work);
-      final preferred = await UnifiedSourcePreferences.loadPreferredSource();
       final service = ref.read(unifiedSourceServiceProvider);
       final resolved = await service.resolveTracks(
         work,
-        preferredSource: preferred,
+        preferredSource:
+            source ?? await UnifiedSourcePreferences.loadPreferredSource(),
+        allowFallback: source == null,
       );
       final tracks = service.buildAudioTracks(
         work: work,
@@ -506,22 +514,12 @@ class HistoryWorkCard extends ConsumerWidget {
         host: host,
         token: token,
       );
-      if (tracks.isEmpty) {
-        throw StateError('No playable tracks are available');
+      final index = _resumeIndex(tracks, lastTrack);
+      if (index == null) {
+        throw StateError('The saved track could not be identified');
       }
 
-      var index = 0;
-      final lastTrack = record.lastTrack;
-      if (lastTrack != null) {
-        final found = tracks.indexWhere((track) {
-          if (lastTrack.hash != null && track.hash == lastTrack.hash) {
-            return true;
-          }
-          return track.title == lastTrack.title;
-        });
-        if (found >= 0) index = found;
-      }
-
+      if (!context.mounted) return;
       final controller = ref.read(audioPlayerControllerProvider.notifier);
       await controller.playTracks(
         tracks,
@@ -538,20 +536,20 @@ class HistoryWorkCard extends ConsumerWidget {
       // Last-known URL is still a useful final fallback if the provider parser
       // is temporarily unavailable but the previously resolved media remains
       // reachable.
-      final lastTrack = record.lastTrack;
-      if (lastTrack != null) {
-        try {
-          await AudioPlayerService.instance.updateQueue([lastTrack]);
-          await AudioPlayerService.instance
-              .seek(Duration(milliseconds: record.lastPositionMs));
-          await AudioPlayerService.instance.play();
+      if (!context.mounted) return;
+      try {
+        final player = ref.read(audioPlayerServiceProvider);
+        await player.updateQueue([lastTrack]);
+        await player.seek(Duration(milliseconds: record.lastPositionMs));
+        await player.play();
+        if (context.mounted) {
           ref.read(miniPlayerVisibilityProvider.notifier).show();
-          return;
-        } catch (fallbackError) {
-          _log.captureOutput(
-            'Failed to resume unified last-known track: $fallbackError',
-          );
         }
+        return;
+      } catch (fallbackError) {
+        _log.captureOutput(
+          'Failed to resume unified last-known track: $fallbackError',
+        );
       }
 
       if (context.mounted) {
@@ -560,6 +558,44 @@ class HistoryWorkCard extends ConsumerWidget {
         );
       }
     }
+  }
+
+  // A media hash can cover many chapters. Never use a matching title or hash
+  // to override an explicit chapter identity or cross a source/work boundary.
+  int? _resumeIndex(List<AudioTrack> tracks, AudioTrack saved) {
+    var candidates = tracks.asMap().keys.where((i) {
+      final track = tracks[i];
+      return (saved.sourceKey?.isNotEmpty != true ||
+              track.sourceKey == saved.sourceKey) &&
+          (saved.sourceWorkId?.isNotEmpty != true ||
+              track.sourceWorkId == saved.sourceWorkId);
+    });
+    // The Unified builder also stores the media hash as a missing track ID.
+    if (saved.sourceTrackId?.isNotEmpty == true &&
+        saved.sourceTrackId != saved.hash) {
+      candidates = candidates.where(
+        (i) => tracks[i].sourceTrackId == saved.sourceTrackId,
+      );
+      if (candidates.length <= 1) return candidates.singleOrNull;
+    } else if (saved.id.isNotEmpty && saved.id != saved.hash) {
+      final byId =
+          candidates.where((i) => tracks[i].id == saved.id).singleOrNull;
+      if (byId != null) return byId;
+    }
+    // For older records, narrow the media matches before using weaker hints.
+    if (saved.hash?.isNotEmpty == true) {
+      final byHash = candidates.where((i) => tracks[i].hash == saved.hash);
+      if (byHash.length == 1 && saved.startOffset == null) return byHash.single;
+      if (byHash.isNotEmpty) candidates = byHash;
+    }
+    if (saved.startOffset != null) {
+      candidates = candidates.where(
+        (i) => tracks[i].startOffset == saved.startOffset,
+      );
+      if (candidates.length <= 1) return candidates.singleOrNull;
+    }
+    if (saved.title.trim().isEmpty) return null;
+    return candidates.where((i) => tracks[i].title == saved.title).singleOrNull;
   }
 }
 

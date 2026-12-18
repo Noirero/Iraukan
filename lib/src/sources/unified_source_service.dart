@@ -95,7 +95,10 @@ class UnifiedSourceService {
 
   /// Restores persisted mirrors for a work and remembers the richest bundle
   /// when the user actually opens/plays it.
-  Future<UnifiedWorkBundle?> hydrateWork(Work work) async {
+  Future<UnifiedWorkBundle?> hydrateWork(
+    Work work, {
+    UnifiedSourceKind? origin,
+  }) async {
     final existing = registry.bundleFor(work.id);
     final cached = await UnifiedSourcePreferences.loadBundle(work);
     if (cached != null) registry.register(cached);
@@ -114,7 +117,7 @@ class UnifiedSourceService {
       return existing;
     }
 
-    final reconstructed = registry.ensureFromWork(work);
+    final reconstructed = registry.ensureFromWork(work, origin: origin);
     if (reconstructed != null) {
       await UnifiedSourcePreferences.saveBundle(reconstructed);
     }
@@ -124,14 +127,19 @@ class UnifiedSourceService {
   Future<Work> resolveDetail(
     Work work, {
     UnifiedSourceKind? preferredSource,
+    bool allowFallback = true,
   }) async {
-    final bundle = await hydrateWork(work);
+    final bundle = await hydrateWork(
+      work,
+      origin: allowFallback ? null : preferredSource,
+    );
     if (bundle == null) return work;
 
     Object? lastError;
     final preferredMetadata =
         preferredSource?.canLoadMetadata == true ? preferredSource : null;
     for (final ref in _orderedRefs(bundle.sources, preferredMetadata)) {
+      if (!allowFallback && ref.source != preferredSource) continue;
       if (!ref.source.canLoadMetadata) continue;
       final adapter = _adapterFor(ref.source);
       if (adapter == null) continue;
@@ -165,6 +173,7 @@ class UnifiedSourceService {
     // A catalog result is still useful even when a provider's detail page is
     // blocked by an interstitial. Download-only providers such as EroVoice
     // must not turn the whole detail screen into a fatal error.
+    if (!allowFallback) return work;
     if (bundle.sources.isNotEmpty) {
       return _catalogFallbackDetail(work, bundle);
     }
@@ -174,8 +183,12 @@ class UnifiedSourceService {
   Future<ResolvedSourceTracks> resolveTracks(
     Work work, {
     UnifiedSourceKind? preferredSource,
+    bool allowFallback = true,
   }) async {
-    final bundle = await hydrateWork(work);
+    final bundle = await hydrateWork(
+      work,
+      origin: allowFallback ? null : preferredSource,
+    );
     if (bundle == null) {
       throw StateError(
         'Unified source metadata is missing for ${work.displayId}',
@@ -198,6 +211,7 @@ class UnifiedSourceService {
     Object? lastError;
     var attempted = 0;
     for (final ref in _orderedRefs(playable, playablePreferred)) {
+      if (!allowFallback && ref.source != preferredSource) continue;
       attempted++;
       final adapter = _adapterFor(ref.source);
       if (adapter == null) {
