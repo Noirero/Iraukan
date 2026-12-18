@@ -167,7 +167,7 @@ class CacheService {
     try {
       return jsonDecode(cachedData) as Map<String, dynamic>;
     } catch (e) {
-      _log.captureOutput('[Cache] 解码作品详情缓存失败: $e');
+      _log.captureOutput('[Cache] 解码作品详情缓存失败: ${e.runtimeType}');
       // 数据损坏，删除缓存
       await prefs.remove(cacheKey);
       await prefs.remove(cacheTimeKey);
@@ -315,7 +315,7 @@ class CacheService {
       await checkAndCleanCache();
       return (await _audioFinalFile(hash)).path;
     } catch (e) {
-      _log.captureOutput('[Cache] 缓存音频文件失败: $e');
+      _log.captureOutput('[Cache] 缓存音频文件失败: ${e.runtimeType}');
       await resetAudioCachePartial(hash);
       return null;
     }
@@ -449,7 +449,7 @@ class CacheService {
 
       return filePath;
     } catch (e) {
-      _log.captureOutput('[Cache] 缓存文件失败: $e');
+      _log.captureOutput('[Cache] 缓存文件失败: ${e.runtimeType}');
       return null;
     }
   }

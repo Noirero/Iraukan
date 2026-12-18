@@ -1,4 +1,27 @@
 import 'package:flutter/material.dart';
+import '../../services/offline_package_service.dart';
+import '../../utils/snackbar_util.dart';
+
+void showDownloadFeedback(BuildContext context, OfflinePackageResult result) {
+  final id = Localizations.localeOf(context).languageCode == 'id';
+  final parts = [
+    if (result.queued > 0)
+      id ? 'Ditambahkan ke antrean: ${result.queued}' : 'Added to queue: ${result.queued}',
+    if (result.active > 0)
+      id ? 'Sudah mengantre atau sedang diunduh: ${result.active}' : 'Already queued or downloading: ${result.active}',
+    if (result.alreadyAvailable > 0)
+      id ? 'Tersedia offline: ${result.alreadyAvailable}' : 'Available offline: ${result.alreadyAvailable}',
+    if (result.paused > 0)
+      id ? 'Dijeda: ${result.paused}. Lanjutkan di Unduhan' : 'Paused: ${result.paused}. Resume in Downloads',
+    if (result.unavailable > 0)
+      id ? 'Tidak tersedia: ${result.unavailable}' : 'Unavailable: ${result.unavailable}',
+  ];
+  if (parts.isEmpty || result.unavailable == result.results.length) {
+    SnackBarUtil.showWarning(context, id ? 'Tidak ada file yang dapat diunduh.' : 'No files available to download.');
+  } else {
+    SnackBarUtil.showInfo(context, parts.join('\n'), duration: const Duration(seconds: 5));
+  }
+}
 
 enum WorkDownloadAction {
   makeAvailableOffline,

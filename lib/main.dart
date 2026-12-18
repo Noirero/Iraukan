@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -374,11 +375,48 @@ class KikoeruApp extends ConsumerStatefulWidget {
 class _KikoeruAppState extends ConsumerState<KikoeruApp>
     with WindowListener, WidgetsBindingObserver {
   final _appearanceService = PlatformAppearanceService.instance;
+  StreamSubscription<ConnectivityResult>? _connectivity;
+  bool _online = false;
+  int _networkRevision = 0;
+
+  void _syncDownloads(AuthState auth) {
+    final host = _online ? auth.readyHost : null;
+    DownloadService.instance.updateSession(
+      host: host,
+      token: host != null ? auth.token : null,
+    );
+  }
+
+  void _networkChanged(ConnectivityResult result) {
+    if (!mounted) return;
+    _networkRevision++;
+    _online = result != ConnectivityResult.none;
+    _syncDownloads(ref.read(authProvider));
+  }
+
+  Future<void> _checkNetwork() async {
+    final revision = ++_networkRevision;
+    ConnectivityResult result;
+    try {
+      result = await Connectivity().checkConnectivity();
+    } catch (_) {
+      // Platforms without a connectivity plugin can still use Dio. A failed
+      // connection stays pending until foreground, session change or Resume.
+      result = ConnectivityResult.other;
+    }
+    if (revision == _networkRevision) _networkChanged(result);
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ref.listenManual(authProvider, (_, auth) => _syncDownloads(auth));
+    _connectivity = Connectivity().onConnectivityChanged.listen(
+      _networkChanged,
+      onError: (Object _) => unawaited(_checkNetwork()),
+    );
+    unawaited(_checkNetwork());
     if (Platform.isMacOS) {
       _appearanceService.addListener(_handleAppearanceChanged);
       unawaited(_initializeMacOSAppearance());
@@ -423,6 +461,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
 
   @override
   void dispose() {
+    _connectivity?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isMacOS) {
       _appearanceService.removeListener(_handleAppearanceChanged);
@@ -437,6 +476,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     final isForegroundActive = state == AppLifecycleState.resumed;
+    if (isForegroundActive) unawaited(_checkNetwork());
     AudioHapticsService.instance.setForegroundActive(isForegroundActive);
 
     // 应用进入后台时立即 flush 播放历史

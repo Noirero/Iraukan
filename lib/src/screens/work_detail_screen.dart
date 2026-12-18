@@ -103,7 +103,13 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
     final imageProvider = NetworkImage(imageUrl);
 
     try {
-      await precacheImage(imageProvider, context);
+      await precacheImage(
+        imageProvider,
+        context,
+        // Flutter's default error report can include the signed cover URL.
+        onError: (error, _) =>
+            debugPrint('HD image preload failed: ${error.runtimeType}'),
+      );
       if (mounted) {
         setState(() {
           _hdImageProvider = imageProvider;
@@ -111,7 +117,7 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
         });
       }
     } catch (e) {
-      debugPrint('HD image preload failed: $e');
+      debugPrint('HD image preload failed: ${e.runtimeType}');
     }
   }
 
@@ -332,32 +338,15 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
       );
       if (!mounted) return;
 
-      final isIndonesian = Localizations.localeOf(context).languageCode == 'id';
-      if (result.queued > 0) {
-        SnackBarUtil.showSuccess(
-          context,
-          isIndonesian
-              ? '${result.queued} file ditambahkan ke antrean offline.'
-              : '${result.queued} files added to the offline queue.',
-          duration: const Duration(seconds: 3),
-        );
-      } else {
-        SnackBarUtil.showInfo(
-          context,
-          isIndonesian
-              ? 'Karya ini sudah tersedia atau sedang disiapkan untuk offline.'
-              : 'This work is already available or being prepared for offline use.',
-          duration: const Duration(seconds: 3),
-        );
-      }
-    } catch (e) {
+      showDownloadFeedback(context, result);
+    } catch (_) {
       if (!mounted) return;
       final isIndonesian = Localizations.localeOf(context).languageCode == 'id';
       SnackBarUtil.showError(
         context,
         isIndonesian
-            ? 'Gagal menyiapkan offline: $e'
-            : 'Could not prepare offline files: $e',
+            ? 'Gagal menyiapkan file offline.'
+            : 'Could not prepare offline files.',
         duration: const Duration(seconds: 3),
       );
     } finally {
