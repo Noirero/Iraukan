@@ -1,5 +1,6 @@
 import 'package:equatable/equatable.dart';
 
+import '../models/audio_track.dart';
 import '../models/work.dart';
 
 enum UnifiedSourceKind {
@@ -264,11 +265,13 @@ class ResolvedSourceTracks {
   final UnifiedSourceRef source;
   final List<dynamic> files;
   final bool usedFallback;
+  final List<AudioTrack> tracks;
 
   const ResolvedSourceTracks({
     required this.source,
     required this.files,
     required this.usedFallback,
+    this.tracks = const [],
   });
 }
 

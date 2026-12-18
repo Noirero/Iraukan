@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import 'storage_service.dart';
+import 'playback_request.dart';
 import 'download_service.dart';
 import 'log_service.dart';
 import '../models/download_task.dart';
@@ -90,9 +91,7 @@ class CacheService {
 
     final currentSize = await tempFile.length();
     if (currentSize != expectedSize) {
-      _log.captureOutput(
-        '[Cache] 音频缓存大小校验失败: $hash, expected=$expectedSize, actual=$currentSize',
-      );
+      _log.captureOutput('[Cache] Audio size mismatch');
       return false;
     }
 
@@ -225,7 +224,7 @@ class CacheService {
   static Future<String?> cacheAudioFile({
     required String hash,
     required String url,
-    required Dio dio,
+    required Map<String, String> headers,
   }) {
     final key = _safeAudioHash(hash);
     final existing = _audioCacheDownloads[key];
@@ -236,7 +235,7 @@ class CacheService {
     final future = _cacheAudioFile(
       hash: hash,
       url: url,
-      dio: dio,
+      headers: headers,
       cancelToken: cancelToken,
     ).whenComplete(() {
       if (identical(_audioCacheDownloads[key], operation)) {
@@ -251,7 +250,7 @@ class CacheService {
   static Future<String?> _cacheAudioFile({
     required String hash,
     required String url,
-    required Dio dio,
+    required Map<String, String> headers,
     required CancelToken cancelToken,
   }) async {
     try {
@@ -260,11 +259,11 @@ class CacheService {
       if (await file.exists()) {
         final lastModified = await file.lastModified();
         if (DateTime.now().difference(lastModified) < audioCacheDuration) {
-          _log.captureOutput('[Cache] 音频缓存命中: $hash');
+          _log.captureOutput('[Cache] Audio cache hit');
           return file.path; // 未过期，直接返回
         }
         // 过期，删除旧文件
-        _log.captureOutput('[Cache] 音频缓存过期，重新下载: $hash');
+        _log.captureOutput('[Cache] Refreshing expired audio');
         await file.delete();
         await _removeAudioCacheMeta(hash);
       }
@@ -274,29 +273,44 @@ class CacheService {
       final tempFile = await prepareAudioCacheTempFile(hash);
 
       // 下载文件（先至临时文件）
-      _log.captureOutput('[Cache] 下载音频文件: $hash');
-
-      // 配置服务器Cookie（如果存在）
-      dio.options.headers.addAll(StorageService.serverCookieHeaders);
-      final response = await dio.download(
-        url,
-        tempFile.path,
-        cancelToken: cancelToken,
-      );
+      final chain = PlaybackRequest(url, headers);
+      final dio = Dio(BaseOptions(
+        followRedirects: false,
+        connectTimeout: const Duration(seconds: 15),
+        receiveTimeout: const Duration(seconds: 60),
+        receiveDataWhenStatusError: false,
+      ));
+      late final Response response;
+      try {
+        while (true) {
+          try {
+            response = await dio.download(
+              chain.uri.toString(),
+              tempFile.path,
+              options: Options(headers: chain.headers),
+              cancelToken: cancelToken,
+            );
+            break;
+          } on DioException catch (error) {
+            if (!PlaybackRequest.redirects.contains(error.response?.statusCode)) rethrow;
+            chain.redirect(error.response?.headers['location']);
+          }
+        }
+      } finally {
+        dio.close(force: true);
+      }
 
       final responseLength = int.tryParse(
         response.headers.value('content-length') ?? '',
       );
       final actualSize = await tempFile.length();
       if (responseLength == null || responseLength <= 0) {
-        _log.captureOutput('[Cache] 音频响应缺少有效长度，放弃缓存: $hash');
+        _log.captureOutput('[Cache] Missing audio length');
         await resetAudioCachePartial(hash);
         return null;
       }
       if (actualSize != responseLength) {
-        _log.captureOutput(
-          '[Cache] 音频下载不完整，放弃缓存: $hash, expected=$responseLength, actual=$actualSize',
-        );
+        _log.captureOutput('[Cache] Incomplete audio download');
         await resetAudioCachePartial(hash);
         return null;
       }
@@ -348,7 +362,7 @@ class CacheService {
       // 1. 先检查下载文件（优先级最高，因为是用户主动下载的）
       final downloadedFile = await _getDownloadedAudioFile(hash);
       if (downloadedFile != null) {
-        _log.captureOutput('[Cache] 使用已下载的音频文件: $hash');
+        _log.captureOutput('[Cache] Using downloaded audio');
         return downloadedFile;
       }
 
@@ -378,13 +392,13 @@ class CacheService {
         if (cacheTime != null) {
           final cacheDateTime = DateTime.fromMillisecondsSinceEpoch(cacheTime);
           if (DateTime.now().difference(cacheDateTime) < audioCacheDuration) {
-            _log.captureOutput('[Cache] 使用缓存的音频文件: $hash');
+            _log.captureOutput('[Cache] Using cached audio');
             return file.path; // 未过期
           }
         }
 
         // 过期，删除
-        _log.captureOutput('[Cache] 音频缓存过期: $hash');
+        _log.captureOutput('[Cache] Audio cache expired');
         await file.delete();
         await prefs.remove(metaKey);
         if (await tempFile.exists()) {
@@ -394,7 +408,7 @@ class CacheService {
 
       return null;
     } catch (e) {
-      _log.captureOutput('[Cache] 获取缓存音频文件失败: $e');
+      _log.captureOutput('[Cache] Audio cache lookup failed: ${e.runtimeType}');
       return null;
     }
   }

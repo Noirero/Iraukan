@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
-import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:smtc_windows/smtc_windows.dart';
 
@@ -14,9 +13,11 @@ import '../models/audio_gain_settings.dart';
 import 'cache_service.dart';
 import 'caching_stream_audio_source.dart';
 import 'audio_stream_strategy.dart';
+import 'audio_file_url_resolver.dart';
 import 'audio_haptics_service.dart';
 import 'log_service.dart';
 import 'playback_history_service.dart';
+import 'playback_request.dart';
 import 'playback_session_store.dart';
 import 'track_playback_progress_store.dart';
 import 'download_path_service.dart';
@@ -198,7 +199,7 @@ class AudioPlayerService {
                 unawaited(
                   skipToNext().catchError((error) {
                     _log.captureOutput(
-                      '[AudioPlayerService] SMTC next failed: $error',
+                      '[AudioPlayerService] SMTC next failed: ${error.runtimeType}',
                     );
                   }),
                 );
@@ -209,7 +210,7 @@ class AudioPlayerService {
                 unawaited(
                   skipToPrevious().catchError((error) {
                     _log.captureOutput(
-                      '[AudioPlayerService] SMTC previous failed: $error',
+                      '[AudioPlayerService] SMTC previous failed: ${error.runtimeType}',
                     );
                   }),
                 );
@@ -227,7 +228,7 @@ class AudioPlayerService {
         _smtc!.enableSmtc();
       } catch (e) {
         _log.captureOutput(
-          '[AudioPlayerService] Failed to initialize SMTC: $e',
+          '[AudioPlayerService] Failed to initialize SMTC: ${e.runtimeType}',
         );
       }
     }
@@ -281,7 +282,7 @@ class AudioPlayerService {
       );
     } catch (e) {
       _log.captureOutput(
-        '[AudioPlayerService] Error updating AudioSession: $e',
+        '[AudioPlayerService] Error updating AudioSession: ${e.runtimeType}',
       );
     }
   }
@@ -450,17 +451,8 @@ class AudioPlayerService {
     bool emitCurrentTrack = true,
   }) async {
     final localPath = LocalFileUrl.pathFromUrl(track.url);
-    final sourceUri = Uri.tryParse(track.url);
-    final sourceKind = localPath != null
-        ? 'local'
-        : (sourceUri?.scheme.isNotEmpty ?? false)
-        ? sourceUri!.scheme
-        : 'unknown';
     final useStreamingCache = AudioStreamStrategy.shouldUseCachingStream(track);
-    _log.captureOutput(
-      '[Audio] _loadTrack: id="${track.id}", title="${track.title}", '
-      'source=$sourceKind',
-    );
+    _log.captureOutput('[Audio] Loading index=$_currentIndex');
 
     // 换曲目后清空预加载标记，让新的"下一首"可重新触发预取
     _prefetchedNextHash = null;
@@ -491,13 +483,8 @@ class AudioPlayerService {
       // 优先检查是否是本地文件（file:// 协议）
       if (localPath != null) {
         final localFile = File(localPath);
-        _log.captureOutput('[Audio] 检查本地文件: $localPath');
 
         if (await localFile.exists()) {
-          final fileStat = await localFile.stat();
-          _log.captureOutput(
-            '[Audio] 本地文件存在: size=${fileStat.size} bytes, modified=${fileStat.modified}',
-          );
           final isCachedAudio =
               track.hash != null &&
               localPath.toLowerCase().endsWith('.audio') &&
@@ -516,11 +503,11 @@ class AudioPlayerService {
               downloadPath: localPath,
               analysisPath: playbackPath,
             );
-            _log.captureOutput('[Audio] 使用本地文件播放: ${track.title}');
+            _log.captureOutput('[Audio] Local playback');
             loaded = true;
           }
         } else {
-          _log.captureOutput('[Audio] 本地文件不存在: $localPath');
+          _log.captureOutput('[Audio] Local file missing');
         }
       }
 
@@ -548,16 +535,20 @@ class AudioPlayerService {
             );
             await _player.setAudioSource(source);
             unawaited(_hapticsService.prepareForTrack(track));
-            _log.captureOutput('[Audio] 流式播放并写入缓存: ${track.title}');
+            _log.captureOutput('[Audio] Streaming with cache');
             loaded = true;
           } catch (error) {
-            _log.captureOutput('[Audio] 构建缓存流失败，回退到直接流式: $error');
+            _log.captureOutput('[Audio] Cache stream failed: ${error.runtimeType}');
           }
         }
       }
 
       if (!loaded) {
-        final streamUrl = fallbackStreamUrl ?? track.url;
+        var streamUrl = fallbackStreamUrl ?? track.url;
+        if (localPath == null &&
+            (streamUrl.contains('?') || track.playbackHeaders.isNotEmpty)) {
+          streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
+        }
         try {
           await _player.setUrl(
             streamUrl,
@@ -565,7 +556,7 @@ class AudioPlayerService {
                 ? null
                 : track.playbackHeaders,
           );
-          _log.captureOutput('[Audio] 流式播放: $streamUrl');
+          _log.captureOutput('[Audio] Direct stream ready');
         } catch (error) {
           if (!AudioStreamStrategy.shouldTryHeaderAwareFallback(track) ||
               track.hash == null ||
@@ -575,7 +566,7 @@ class AudioPlayerService {
 
           _log.captureOutput(
             '[Audio] Native external stream failed, trying header-aware '
-            'range fallback: $error',
+            'range fallback: ${error.runtimeType}',
           );
           await CacheService.resetAudioCachePartial(track.hash!);
           final source = CachingStreamAudioSource(
@@ -587,7 +578,7 @@ class AudioPlayerService {
           await _player.setAudioSource(source);
           _headerAwareFallbackTrackId = track.id;
           _log.captureOutput(
-            '[Audio] Header-aware fallback stream: $streamUrl',
+            '[Audio] Header-aware fallback ready',
           );
         }
         unawaited(_hapticsService.prepareForTrack(track));
@@ -606,10 +597,10 @@ class AudioPlayerService {
           customTitle: _privacyCustomTitle,
         );
       } catch (error) {
-        _log.captureOutput('[Audio] Failed to update media item: $error');
+        _log.captureOutput('[Audio] Failed to update media item: ${error.runtimeType}');
       }
     } catch (e) {
-      _log.captureOutput('Error loading audio source: $e');
+      _log.captureOutput('Error loading audio source: ${e.runtimeType}');
       rethrow;
     } finally {
       _isSwitchingTrack = false;
@@ -698,7 +689,7 @@ class AudioPlayerService {
             displayArtworkUrl = null;
           }
         } catch (e) {
-          _log.captureOutput('模糊封面失败: $e');
+          _log.captureOutput('模糊封面失败: ${e.runtimeType}');
           displayArtworkUrl = null;
         }
       }
@@ -772,7 +763,7 @@ class AudioPlayerService {
         await _clearPlaybackSession();
       }
     } catch (e) {
-      _log.captureOutput('[Audio] Failed to advance playback queue: $e');
+      _log.captureOutput('[Audio] Failed to advance playback queue: ${e.runtimeType}');
     } finally {
       _handlingTrackCompletion = false;
     }
@@ -810,7 +801,7 @@ class AudioPlayerService {
   Future<void> _preloadNextTrackToCache(AudioTrack track) async {
     if (!AudioStreamStrategy.shouldUseCachingStream(track)) {
       _log.captureOutput(
-        '[Audio] Lewati preload cache untuk external/adaptive stream: ${track.title}',
+        '[Audio] Lewati preload cache untuk external/adaptive stream',
       );
       return;
     }
@@ -824,32 +815,26 @@ class AudioPlayerService {
       // 若已命中缓存（含已下载文件），直接跳过
       final cached = await CacheService.getCachedAudioFile(hash);
       if (cached != null) {
-        _log.captureOutput('[Audio] 下一首已缓存，无需预加载: ${track.title}');
+        _log.captureOutput('[Audio] Next track already cached');
         succeeded = true;
         return;
       }
 
       // 复用 CacheService 的下载 + finalize 流程，把整首流式音频写到本地缓存
-      final dio = Dio();
-      dio.options.headers.addAll(StorageService.serverCookieHeaders);
-      dio.options.headers.addAll(track.playbackHeaders);
-      dio.options.connectTimeout = const Duration(seconds: 15);
-      dio.options.receiveTimeout = const Duration(seconds: 60);
-
-      _log.captureOutput('[Audio] 开始预加载下一首: ${track.title}');
+      _log.captureOutput('[Audio] Preloading next track');
       final cachedPath = await CacheService.cacheAudioFile(
         hash: hash,
         url: url,
-        dio: dio,
+        headers: track.playbackHeaders,
       );
       if (cachedPath == null) {
-        _log.captureOutput('[Audio] 预加载下一首未完成: ${track.title}');
+        _log.captureOutput('[Audio] Preload incomplete');
         return;
       }
       succeeded = true;
-      _log.captureOutput('[Audio] 预加载下一首完成: ${track.title}');
+      _log.captureOutput('[Audio] Preload complete');
     } catch (e) {
-      _log.captureOutput('[Audio] 预加载下一首失败: ${track.title} - $e');
+      _log.captureOutput('[Audio] Preload failed: ${e.runtimeType}');
     } finally {
       if (!succeeded && _prefetchedNextHash == hash) {
         _prefetchedNextHash = null;
@@ -918,7 +903,7 @@ class AudioPlayerService {
     // lifetime of the track.
     unawaited(
       playback.catchError((Object error, StackTrace stackTrace) {
-        _log.captureOutput('[Audio] Playback failed: $error');
+        _log.captureOutput('[Audio] Playback failed: ${error.runtimeType}');
         final track = currentTrack;
         if (track != null &&
             AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
@@ -945,7 +930,7 @@ class AudioPlayerService {
     try {
       _log.captureOutput(
         '[Audio] Retrying protected Opus through header-aware range source '
-        'after runtime playback error: $originalError',
+        'after runtime playback error: ${originalError.runtimeType}',
       );
       await _player.stop();
       await CacheService.resetAudioCachePartial(hash);
@@ -970,14 +955,14 @@ class AudioPlayerService {
       unawaited(
         retryPlayback.catchError((Object error, StackTrace stackTrace) {
           _log.captureOutput(
-            '[Audio] Header-aware runtime retry failed: $error',
+            '[Audio] Header-aware runtime retry failed: ${error.runtimeType}',
           );
         }),
       );
     } catch (error) {
       _headerAwareFallbackTrackId = null;
       _log.captureOutput(
-        '[Audio] Header-aware runtime recovery failed: $error',
+        '[Audio] Header-aware runtime recovery failed: ${error.runtimeType}',
       );
     } finally {
       _headerAwareRecoveryInProgress = false;
@@ -1239,7 +1224,7 @@ class AudioPlayerService {
 
   Future<void> _enqueueSessionWrite(Future<void> Function() operation) {
     _sessionWrite = _sessionWrite.then((_) => operation()).catchError((error) {
-      _log.captureOutput('[AudioSession] Failed to persist session: $error');
+      _log.captureOutput('[AudioSession] Failed to persist session: ${error.runtimeType}');
     });
     return _sessionWrite;
   }
@@ -1285,7 +1270,7 @@ class AudioPlayerService {
         'index=$_currentIndex position=${restoredPosition.inMilliseconds}ms',
       );
     } catch (error) {
-      _log.captureOutput('[AudioSession] Failed to restore session: $error');
+      _log.captureOutput('[AudioSession] Failed to restore session: ${error.runtimeType}');
       await clearQueue();
     } finally {
       _isRestoringSession = false;
@@ -1318,14 +1303,17 @@ class AudioPlayerService {
     final token = StorageService.getString('auth_token');
     if (token == null || token.isEmpty) return value;
 
-    final uri = Uri.tryParse(value);
-    if (uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
-        !uri.queryParameters.containsKey('token')) {
+    final uri = AudioFileUrlResolver.httpUri(value);
+    final server = AudioFileUrlResolver.serverUri(StorageService.getString('server_host'));
+    if (uri == null) return value;
+    if (uri.origin != server?.origin) {
+      return AudioFileUrlResolver.withoutSessionToken(value, token);
+    }
+    if (!uri.queryParameters.containsKey('token')) {
       return value;
     }
     return uri
-        .replace(queryParameters: {...uri.queryParameters, 'token': token})
+        .replace(queryParameters: {...uri.queryParametersAll, 'token': token})
         .toString();
   }
 
@@ -1483,7 +1471,7 @@ class AudioPlayerService {
     String? analysisPath,
   }) async {
     if (!await _isInDownloadDirectory(downloadPath)) {
-      _log.captureOutput('[Audio] 跳过触感分析，非下载目录文件: ${track.title}');
+      _log.captureOutput('[Audio] Haptics analysis skipped');
       await _hapticsService.skipForTrack(track);
       return;
     }
@@ -1493,7 +1481,7 @@ class AudioPlayerService {
       p.normalize(resolvedAnalysisPath),
       p.normalize(downloadPath),
     )) {
-      _log.captureOutput('[Audio] 使用播放副本进行触感分析: $resolvedAnalysisPath');
+      _log.captureOutput('[Audio] Analyzing playback copy');
     }
 
     await _hapticsService.prepareForTrack(
@@ -1510,7 +1498,7 @@ class AudioPlayerService {
       if (p.equals(path, root)) return true;
       return p.isWithin(root, path);
     } catch (e) {
-      _log.captureOutput('[Audio] 检查下载目录失败: $e');
+      _log.captureOutput('[Audio] 检查下载目录失败: ${e.runtimeType}');
       return false;
     }
   }
@@ -1521,10 +1509,10 @@ class AudioPlayerService {
       final tempFile = File(_tempPlaybackFilePath!);
       if (await tempFile.exists()) {
         await tempFile.delete();
-        _log.captureOutput('[Audio] 已删除临时音频文件: $_tempPlaybackFilePath');
+        _log.captureOutput('[Audio] Removed temporary audio');
       }
     } catch (e) {
-      _log.captureOutput('[Audio] 删除临时音频文件失败: $e');
+      _log.captureOutput('[Audio] 删除临时音频文件失败: ${e.runtimeType}');
     } finally {
       _tempPlaybackFilePath = null;
     }
@@ -1560,7 +1548,7 @@ class AudioPlayerService {
       final lyricFile = File(lyricPath);
       if (await lyricFile.exists()) {
         hasLyricFile = true;
-        _log.captureOutput('[Audio] 检测到同名字幕文件: $lyricPath');
+        _log.captureOutput('[Audio] Matching subtitle detected');
         break;
       }
     }
@@ -1580,10 +1568,10 @@ class AudioPlayerService {
       try {
         await file.copy(tempPath);
         _tempPlaybackFilePath = tempPath;
-        _log.captureOutput('[Audio] 已复制音频到临时路径: $tempPath');
+        _log.captureOutput('[Audio] Created temporary audio');
         return tempPath;
       } catch (e) {
-        _log.captureOutput('[Audio] 复制文件失败: $e');
+        _log.captureOutput('[Audio] 复制文件失败: ${e.runtimeType}');
         return null;
       }
     }
@@ -1618,10 +1606,10 @@ class AudioPlayerService {
     try {
       await file.copy(tempPath);
       _tempPlaybackFilePath = tempPath;
-      _log.captureOutput('[Audio] 使用带扩展名的缓存播放副本: $tempPath');
+      _log.captureOutput('[Audio] Created cache playback copy');
       return tempPath;
     } catch (error) {
-      _log.captureOutput('[Audio] 创建缓存播放副本失败: $error');
+      _log.captureOutput('[Audio] 创建缓存播放副本失败: ${error.runtimeType}');
       return null;
     }
   }
@@ -1635,17 +1623,17 @@ class AudioPlayerService {
         downloadPath: cachePath,
         analysisPath: playbackPath,
       );
-      _log.captureOutput('[Audio] 使用缓存文件播放: ${track.title}');
+      _log.captureOutput('[Audio] Playing cached audio');
       return true;
     } catch (error) {
-      _log.captureOutput('[Audio] 缓存文件无法播放，清除后回退到远程流: $error');
+      _log.captureOutput('[Audio] 缓存文件无法播放，清除后回退到远程流: ${error.runtimeType}');
       try {
         final hash = track.hash;
         if (hash != null && hash.isNotEmpty) {
           await CacheService.invalidateAudioCache(hash);
         }
       } catch (invalidateError) {
-        _log.captureOutput('[Audio] 清除失效音频缓存失败: $invalidateError');
+        _log.captureOutput('[Audio] 清除失效音频缓存失败: ${invalidateError.runtimeType}');
       }
       await _cleanupTempPlaybackFile();
       return false;
@@ -1672,15 +1660,11 @@ class AudioPlayerService {
         .replaceFirst(RegExp(r'/+$'), '');
     if (host == null || host.isEmpty) return null;
 
-    final normalizedHost = host.startsWith('http://') ||
-            host.startsWith('https://')
-        ? host
-        : 'https://$host';
-    final token = StorageService.getString('auth_token');
-    final uri = Uri.parse('$normalizedHost/api/media/stream/$hash');
-    return token == null || token.isEmpty
-        ? uri.toString()
-        : uri.replace(queryParameters: {'token': token}).toString();
+    return AudioFileUrlResolver.mediaUrl(
+      '/api/media/stream/$hash',
+      host,
+      StorageService.getString('auth_token') ?? '',
+    );
   }
 
   Future<Directory> _getTempAudioDirectory() async {

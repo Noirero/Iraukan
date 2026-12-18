@@ -32,9 +32,13 @@ Source priority in Auto mode:
 
 1. ASMR.one
 2. HentaiASMR
-3. EroVoice
+3. JapaneseASMR
+4. ASMR+18
+5. ASMR Hentai
 
-A user can choose a preferred source. If that source cannot return playable tracks, resolution falls back to the next available source. The existing player, queue, speed controls, sleep timer and background playback are reused instead of introducing a second player.
+EroVoice is download-only and never participates in audio resolution.
+
+Automatic mode tries playable mirrors until one produces a usable audio track. An available manual choice stays selected even when it fails or returns no audio. If a work lacks that choice, automatic resolution applies only to that work; only an explicit selection changes the saved preference. History resumes its recorded source. The existing player, queue, speed controls, sleep timer and background playback are reused instead of introducing a second player.
 
 Fallback currently happens while resolving/loading a work. Mid-track network failure does not silently switch to a different provider because track alignment and playback-position equivalence cannot be guaranteed safely without additional validation.
 

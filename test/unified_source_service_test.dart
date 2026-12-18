@@ -250,7 +250,7 @@ void main() {
     expect(result.health[UnifiedSourceKind.eroVoice], UnifiedSourceHealth.broken);
   });
 
-  test('preferred source failure falls back to next source', () async {
+  test('automatic mode falls back when the first source fails', () async {
     final registry = UnifiedSourceRegistry.instance;
     final primary = _candidate(
       source: UnifiedSourceKind.asmrOne,
@@ -290,10 +290,11 @@ void main() {
 
     final search = await service.search(keyword: 'fallback', page: 1, pageSize: 20);
     final work = search.works.single;
-    final resolved = await service.resolveTracks(
-      work,
-      preferredSource: UnifiedSourceKind.asmrOne,
+    await expectLater(
+      service.resolveTracks(work, preferredSource: UnifiedSourceKind.asmrOne),
+      throwsA(isA<SourcePlaybackUnavailableException>()),
     );
+    final resolved = await service.resolveTracks(work);
 
     expect(resolved.source.source, UnifiedSourceKind.hentaiAsmr);
     expect(resolved.usedFallback, isTrue);
@@ -401,10 +402,7 @@ void main() {
       registry: registry,
     );
 
-    final resolved = await secondService.resolveTracks(
-      work,
-      preferredSource: UnifiedSourceKind.asmrOne,
-    );
+    final resolved = await secondService.resolveTracks(work);
     expect(resolved.source.source, UnifiedSourceKind.hentaiAsmr);
     expect(registry.bundleFor(work.id)!.sources, hasLength(2));
   });

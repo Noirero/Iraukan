@@ -1,0 +1,410 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:kikoeru_flutter/src/models/audio_track.dart';
+import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
+import 'package:kikoeru_flutter/src/services/audio_stream_strategy.dart';
+import 'package:kikoeru_flutter/src/services/cache_service.dart';
+import 'package:kikoeru_flutter/src/services/caching_stream_audio_source.dart';
+import 'package:kikoeru_flutter/src/services/log_service.dart';
+import 'package:kikoeru_flutter/src/services/playback_session_store.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+String marker() {
+  final random = Random.secure();
+  return List.generate(40, (_) => random.nextInt(16).toRadixString(16)).join();
+}
+
+class _Headers extends Fake implements HttpHeaders {
+  final fields = <String, Object>{};
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    fields[name.toLowerCase()] = value;
+  }
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    fields[name.toLowerCase()] = value;
+  }
+}
+
+class _Stopped implements Exception {}
+
+class _Request extends Fake implements HttpClientRequest {
+  @override
+  bool followRedirects = true;
+  @override
+  final _Headers headers = _Headers();
+  @override
+  Future<HttpClientResponse> close() async => throw _Stopped();
+}
+
+class _Transport extends Fake implements HttpClient {
+  final request = _Request();
+  Uri? target;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    target = url;
+    return request;
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+// Route all logical origins to a private test server, including the socket
+// opened by a native redirect. No public DNS or credentials are involved.
+class _Loopback extends HttpOverrides {
+  _Loopback(this.port);
+  final int port;
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      super.createHttpClient(context)
+        ..findProxy = ((_) => 'DIRECT')
+        ..connectionFactory = (_, _, _) =>
+            Socket.startConnect(InternetAddress.loopbackIPv4, port);
+}
+
+class _Player extends Fake implements AudioPlayer {
+  String? received;
+  Object? failure;
+  final positions = StreamController<Duration>.broadcast();
+  @override
+  Stream<PlayerState> get playerStateStream => const Stream.empty();
+  @override
+  Stream<Duration> get positionStream => positions.stream;
+  @override
+  Duration get position => Duration.zero;
+  @override
+  Duration get duration => const Duration(minutes: 1);
+  @override
+  Future<void> seek(Duration? position, {int? index}) async {}
+  @override
+  Future<void> stop() async {}
+  @override
+  Future<void> dispose() => positions.close();
+  @override
+  Future<Duration?> setUrl(
+    String url, {
+    Map<String, String>? headers,
+    Duration? initialPosition,
+    bool preload = true,
+    dynamic tag,
+  }) async {
+    received = url;
+    if (failure != null) throw failure!;
+    return duration;
+  }
+}
+
+void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  const paths = MethodChannel('plugins.flutter.io/path_provider');
+  const authOrigin = 'https://api.invalid';
+  final session = marker();
+  final cookie = 'session=${marker()}';
+  late Directory dir;
+  setUpAll(() async {
+    dir = await Directory.systemTemp.createTemp('isolated-playback-');
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      paths,
+      (_) async => dir.path,
+    );
+    Hive.init(dir.path);
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
+  });
+  setUp(() async {
+    await StorageService.setString('server_host', authOrigin);
+    await StorageService.setString('auth_token', session);
+    await StorageService.setString('server_cookie', cookie);
+    await StorageService.setMap('current_user', {'name': 'fixture'});
+    await StorageService.setInt(
+      CacheService.lastCleanCheckTimeKey,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+  });
+  tearDownAll(() async {
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(paths, null);
+    LogService.instance.clear();
+    await Hive.close();
+    await dir.delete(recursive: true);
+  });
+  for (final (label, origin) in [
+    ('same origin', authOrigin),
+    ('different host', 'https://media.invalid'),
+    ('subdomain', 'https://cdn.api.invalid'),
+    ('downgrade', 'http://api.invalid'),
+    ('different port', 'https://api.invalid:8443'),
+  ]) {
+    final same = authOrigin == origin;
+    test('cache request: $label', () async {
+      final track = AudioTrack(
+        id: 'clip',
+        title: 'clip',
+        hash: 'fixture',
+        url: '$origin/clip.mp3',
+        sourceKey: 'asmr_one',
+      );
+      expect(AudioStreamStrategy.shouldUseCachingStream(track), isTrue);
+      final client = _Transport();
+      final uri = Uri.parse(track.url);
+      final stream = CachingStreamAudioSource(uri: uri, hash: track.hash!);
+      await HttpOverrides.runZoned(() async {
+        await expectLater(stream.request(16, 32), throwsA(isA<_Stopped>()));
+      }, createHttpClient: (_) => client);
+      expect(client.target == uri, isTrue);
+      final fields = client.request.headers.fields;
+      expect(fields['range'], 'bytes=16-31');
+      expect(
+        fields['cookie'] == cookie,
+        same,
+        reason: 'server cookie in request',
+      );
+    });
+    test('session restore: $label', () async {
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      final url = '$origin/track.m3u8?token=${marker()}&signature=${marker()}';
+      final track = AudioTrack(
+        id: 'clip',
+        title: 'clip',
+        url: url,
+        sourceKey: 'asmr_one',
+      );
+      const store = SharedPreferencesPlaybackSessionStore();
+      await store.save(
+        PlaybackSessionSnapshot(
+          queue: [track],
+          currentIndex: 0,
+          position: Duration.zero,
+          ownerKey: '$authOrigin\nfixture',
+        ),
+      );
+      expect((await store.load())?.queue.single.url == url, isTrue);
+      LogService.instance.clear();
+      await service.restorePlaybackSession();
+      expect(service.currentTrack?.id, 'clip');
+      final target = Uri.parse(player.received!);
+      expect(target.origin == origin, isTrue);
+      expect(
+        (target.queryParameters['token'] == session, player.received == url),
+        (same, !same),
+        reason: '(app session reached player, original URL preserved)',
+      );
+    });
+  }
+  for (final fail in [false, true]) {
+    test(
+      'direct player logging without controller or resolver: failure=$fail',
+      () async {
+        final player = _Player();
+        final service = AudioPlayerService.forTesting(player);
+        addTearDown(service.dispose);
+        final url = '$authOrigin/track.m3u8?token=$session';
+        final logs = LogService.instance..clear();
+        if (fail) {
+          player.failure = StateError(
+            '$url Cookie: $cookie Authorization: Bearer $session',
+          );
+        }
+        final load = service.updateQueue([
+          AudioTrack(id: 'clip', title: 'clip', url: url),
+        ]);
+        if (fail) {
+          await expectLater(load, throwsStateError);
+        } else {
+          await load;
+        }
+        expect(player.received == url, isTrue);
+        final unsafe = RegExp(
+          'https?://|token=|cookie|authorization|$session',
+          caseSensitive: false,
+        );
+        expect(logs.logs, isNotEmpty);
+        expect(
+          (
+            logs.logs.any((e) => unsafe.hasMatch(e.message)),
+            unsafe.hasMatch(logs.exportAsText()),
+          ),
+          (false, false),
+          reason: '(memory, export)',
+        );
+      },
+    );
+  }
+
+  test(
+    'an old external queue entry cannot replay the current app token',
+    () async {
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      const store = SharedPreferencesPlaybackSessionStore();
+      await store.save(
+        PlaybackSessionSnapshot(
+          queue: [
+            AudioTrack(
+              id: 'old',
+              title: 'old',
+              url: 'https://media.invalid/clip.m3u8?part=2&token=$session',
+            ),
+          ],
+          currentIndex: 0,
+          position: Duration.zero,
+          ownerKey: '$authOrigin\nfixture',
+        ),
+      );
+      await service.restorePlaybackSession();
+      expect(player.received?.contains(session), isFalse);
+      expect(Uri.parse(player.received!).queryParameters['part'], '2');
+    },
+  );
+
+  test('direct history fallback removes only the copied app token', () async {
+    final player = _Player();
+    final service = AudioPlayerService.forTesting(player);
+    addTearDown(service.dispose);
+    final signed =
+        'https://media.invalid/clip.m3u8?token=${marker()}&sig=A%2Fb';
+    await service.updateQueue([
+      AudioTrack(id: 'old', title: 'old', url: '$signed&token=$session'),
+    ]);
+    expect(player.received == signed, isTrue);
+  });
+
+  for (final preload in [false, true]) {
+    for (final route in [
+      'same',
+      'port',
+      'subdomain',
+      'external',
+      'downgrade',
+      'redirect',
+      'echo',
+      'loop',
+      'invalid',
+    ]) {
+      test('${preload ? "preload" : "stream"}: $route', () async {
+        const origin = 'http://api.invalid';
+        const cdn = 'http://cdn.api.invalid';
+        await StorageService.setString(
+          'server_host',
+          route == 'downgrade' ? authOrigin : origin,
+        );
+        final hash = marker();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final seen = <(bool, bool, bool, bool)>[];
+        final first = Completer<void>();
+        final signed = 'token=${marker()}&sig=A%2FB&part=1&part=2';
+        final start = switch (route) {
+          'external' => 'http://other.invalid',
+          'port' => '$origin:8081',
+          'subdomain' => cdn,
+          _ => origin,
+        };
+        final authenticated = start == origin && route != 'downgrade';
+        final url = '$start/start?${authenticated ? "token=$session" : signed}';
+        final invalid = ['echo', 'loop', 'invalid'].contains(route);
+        server.listen((request) async {
+          final headers = request.headers;
+          seen.add((
+            headers.value('cookie') == cookie,
+            request.uri.queryParameters['token'] == session,
+            headers.value('range') == 'bytes=0-3',
+            headers.value('referer') == 'https://provider.invalid/',
+          ));
+          if (!first.isCompleted) first.complete();
+          final response = request.response;
+          if (request.uri.path == '/start' &&
+              (route == 'redirect' || invalid)) {
+            response.statusCode = 302;
+            response.headers.set('location', switch (route) {
+              'echo' => '$cdn/end?forward=$session',
+              'loop' => request.uri.toString(),
+              'invalid' => 'file:///invalid',
+              _ => '/same',
+            });
+          } else if (request.uri.path == '/same') {
+            response.statusCode = 307;
+            response.headers.set('location', '$cdn/end?$signed');
+          } else if ((!authenticated || request.uri.path == '/end') &&
+              request.uri.query != signed) {
+            response.statusCode = 403;
+          } else {
+            response.contentLength = 4;
+            response.add([1, 2, 3, 4]);
+          }
+          await response.close();
+        });
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const headers = {'Referer': 'https://provider.invalid/'};
+          if (preload) {
+            final player = _Player();
+            final service = AudioPlayerService.forTesting(
+              player,
+              queue: [
+                const AudioTrack(
+                  id: 'now',
+                  title: 'now',
+                  url: 'file:///local.mp3',
+                ),
+                AudioTrack(
+                  id: 'next',
+                  title: 'next',
+                  url: url,
+                  hash: hash,
+                  playbackHeaders: headers,
+                ),
+              ],
+            );
+            addTearDown(service.dispose);
+            player.positions.add(const Duration(seconds: 57));
+            await first.future.timeout(const Duration(seconds: 5));
+            final path = await CacheService.settleAudioCacheDownload(
+              hash,
+              timeout: const Duration(seconds: 5),
+            );
+            if (invalid) {
+              expect(path, isNull);
+            } else {
+              expect(await File(path!).readAsBytes(), [1, 2, 3, 4]);
+            }
+          } else {
+            final stream = CachingStreamAudioSource(
+              uri: Uri.parse(url),
+              hash: hash,
+              headers: headers,
+            );
+            final response = stream.request(0, 4);
+            if (invalid) {
+              await expectLater(response, throwsA(isA<HttpException>()));
+            } else {
+              expect(await (await response).stream.expand((b) => b).toList(), [
+                1,
+                2,
+                3,
+                4,
+              ]);
+            }
+          }
+        }, _Loopback(server.port));
+        expect(seen, [
+          (authenticated, authenticated, !preload, true),
+          if (route == 'redirect') ...[
+            (true, false, !preload, true),
+            (false, false, !preload, true),
+          ],
+        ]);
+      });
+    }
+  }
+}

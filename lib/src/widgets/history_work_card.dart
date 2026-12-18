@@ -305,7 +305,7 @@ class HistoryWorkCard extends ConsumerWidget {
             workId: work.id,
           );
     } catch (e) {
-      _log.captureOutput('Failed to update file list: $e');
+      _log.captureOutput('Failed to update file list: ${e.runtimeType}');
 
       try {
         final tasks = await DownloadService.instance.getWorkTasks(work.id);
@@ -329,7 +329,7 @@ class HistoryWorkCard extends ConsumerWidget {
           }
         }
       } catch (e2) {
-        _log.captureOutput('Failed to load downloaded files: $e2');
+        _log.captureOutput('Failed to load downloaded files: ${e2.runtimeType}');
       }
     }
 
@@ -343,7 +343,7 @@ class HistoryWorkCard extends ConsumerWidget {
           ref.read(miniPlayerVisibilityProvider.notifier).show();
           ref.read(historyProvider.notifier).addOrUpdate(work);
         } catch (e) {
-          _log.captureOutput('Failed to resume playback: $e');
+          _log.captureOutput('Failed to resume playback: ${e.runtimeType}');
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(content: Text(l10n.playbackFailed(e.toString()))),
@@ -478,7 +478,7 @@ class HistoryWorkCard extends ConsumerWidget {
         ref.read(miniPlayerVisibilityProvider.notifier).show();
         ref.read(historyProvider.notifier).addOrUpdate(work);
       } catch (e) {
-        _log.captureOutput('Failed to resume playback: $e');
+        _log.captureOutput('Failed to resume playback: ${e.runtimeType}');
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text(l10n.playbackFailed(e.toString()))),
@@ -507,13 +507,10 @@ class HistoryWorkCard extends ConsumerWidget {
         preferredSource:
             source ?? await UnifiedSourcePreferences.loadPreferredSource(),
         allowFallback: source == null,
-      );
-      final tracks = service.buildAudioTracks(
-        work: work,
-        resolved: resolved,
         host: host,
         token: token,
       );
+      final tracks = resolved.tracks;
       final index = _resumeIndex(tracks, lastTrack);
       if (index == null) {
         throw StateError('The saved track could not be identified');
@@ -531,7 +528,7 @@ class HistoryWorkCard extends ConsumerWidget {
         Duration(milliseconds: record.lastPositionMs),
       );
     } catch (error) {
-      _log.captureOutput('Failed to resume unified playback: $error');
+      _log.captureOutput('Failed to resume unified playback: ${error.runtimeType}');
 
       // Last-known URL is still a useful final fallback if the provider parser
       // is temporarily unavailable but the previously resolved media remains
@@ -548,7 +545,7 @@ class HistoryWorkCard extends ConsumerWidget {
         return;
       } catch (fallbackError) {
         _log.captureOutput(
-          'Failed to resume unified last-known track: $fallbackError',
+          'Failed to resume unified last-known track: ${fallbackError.runtimeType}',
         );
       }
 
