@@ -55,6 +55,7 @@ jobs:
             test/audio_stream_strategy_test.dart \
             test/audio_file_url_resolver_test.dart \
             test/playback_credentials_test.dart \
+            test/sleep_timer_playback_test.dart \
             test/unified_source_selection_test.dart \
             test/subtitle_foundation_test.dart \
             test/unified_source_playback_capability_test.dart \

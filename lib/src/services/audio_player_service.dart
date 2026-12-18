@@ -547,10 +547,7 @@ class AudioPlayerService {
 
       if (!loaded) {
         var streamUrl = fallbackStreamUrl ?? track.url;
-        if (localPath == null &&
-            (track.hash != null ||
-                streamUrl.contains('?') ||
-                track.playbackHeaders.isNotEmpty)) {
+        if (localPath == null || fallbackStreamUrl != null) {
           streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
         }
         try {

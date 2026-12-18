@@ -35,14 +35,17 @@ class PlaybackRequest {
 
   void _checkCredentials(Uri target) {
     if (target.origin == _server?.origin) return;
-    // A redirect can embed the original signed URL inside a query value.
-    // Inspect decoded components, but never rebuild the provider's URL.
+    // Splitting the query into values loses bare keys and echoed name=value
+    // cookies. Inspect the whole request without rewriting signed URLs.
     final values = [
-      ...target.pathSegments,
-      ...target.queryParametersAll.values.expand((values) => values),
+      target.toString(),
+      Uri.decodeComponent(target.path),
+      Uri.decodeQueryComponent(target.query),
+      ...headers.keys,
       ...headers.values,
     ];
-    for (final secret in [_token, _cookie]) {
+    final cookies = _cookie?.split(';').map((part) => part.trim());
+    for (final secret in [_token, ...?cookies]) {
       if (secret == null || secret.isEmpty) continue;
       final encoded = Uri.encodeQueryComponent(secret);
       if (values.any(

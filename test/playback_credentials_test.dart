@@ -345,6 +345,44 @@ void main() {
   });
 
   test(
+    'a legacy URL without a hash cannot pass a session in its path',
+    () async {
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      final load = service.updateQueue([
+        AudioTrack(
+          id: 'old',
+          title: 'old',
+          url: 'https://media.invalid/$session/clip',
+        ),
+      ]);
+      await expectLater(load, throwsStateError);
+      expect(player.received == null, isTrue);
+    },
+  );
+
+  test(
+    'a provider cannot replay one cookie from a multi-cookie session',
+    () async {
+      await StorageService.setString('server_cookie', 'locale=id; $cookie');
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      final load = service.updateQueue([
+        AudioTrack(
+          id: 'old',
+          title: 'old',
+          url: 'https://media.invalid/clip.m3u8',
+          playbackHeaders: {'Cookie': cookie},
+        ),
+      ]);
+      await expectLater(load, throwsStateError);
+      expect(player.received == null, isTrue);
+    },
+  );
+
+  test(
     'stream transport failures are safe for the just_audio proxy log',
     () async {
       final transport = _Transport()..failOpen = true;
@@ -456,6 +494,8 @@ void main() {
       'redirect',
       'echo',
       'nested echo',
+      'cookie echo',
+      'query key echo',
       'loop',
       'invalid',
     ]) {
@@ -483,6 +523,8 @@ void main() {
         final invalid = [
           'echo',
           'nested echo',
+          'cookie echo',
+          'query key echo',
           'loop',
           'invalid',
         ].contains(route);
@@ -502,6 +544,8 @@ void main() {
             response.headers.set('location', switch (route) {
               'echo' => '$cdn/end?forward=$session',
               'nested echo' => '$cdn/end?from=${Uri.encodeQueryComponent(url)}',
+              'cookie echo' => '$cdn/end?$cookie',
+              'query key echo' => '$cdn/end?$session',
               'loop' => request.uri.toString(),
               'invalid' => 'file:///invalid',
               _ => '/same',

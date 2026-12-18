@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _first = AudioTrack(
   id: '1',
@@ -37,6 +41,10 @@ class _Player extends Fake implements AudioPlayer {
   Stream<Duration> get positionStream => const Stream.empty();
   @override
   Stream<Duration?> get durationStream => const Stream.empty();
+  @override
+  Duration get duration => const Duration(minutes: 10);
+  @override
+  Duration get position => Duration.zero;
 
   void complete() {
     processingState = ProcessingState.completed;
@@ -94,6 +102,19 @@ class _Service extends AudioPlayerService {
 }
 
 void main() {
+  // Track completion writes progress and the next URL reads session settings.
+  late Directory temp;
+  setUpAll(() async {
+    temp = await Directory.systemTemp.createTemp('sleep-playback-');
+    Hive.init(temp.path);
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
+  });
+  tearDownAll(() async {
+    await Hive.close();
+    await temp.delete(recursive: true);
+  });
+
   for (final mode in LoopMode.values) {
     testWidgets('normal playback still advances or repeats in $mode', (
       tester,
