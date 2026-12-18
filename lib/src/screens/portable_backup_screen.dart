@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -10,6 +11,7 @@ import '../providers/history_provider.dart';
 import '../providers/listening_moments_provider.dart';
 import '../providers/local_collections_provider.dart';
 import '../providers/local_work_marks_provider.dart';
+import '../services/android_document_export.dart';
 import '../services/portable_backup_service.dart';
 
 class PortableBackupScreen extends ConsumerStatefulWidget {
@@ -108,6 +110,7 @@ class _PortableBackupScreenState extends ConsumerState<PortableBackupScreen> {
   }
 
   Future<void> _export(_BackupCopy copy) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _status = copy.preparing;
@@ -119,8 +122,25 @@ class _PortableBackupScreenState extends ConsumerState<PortableBackupScreen> {
       final summary = service.inspect(content);
       final fileName = _fileName();
 
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final result = await exportAndroidDocument(
+          fileName: fileName,
+          mimeType: 'application/json',
+          bytes: Uint8List.fromList(utf8.encode(content)),
+        );
+        if (!mounted) return;
+        setState(() {
+          _status = switch (result) {
+            AndroidDocumentResult.saved => copy.exported(null, summary),
+            AndroidDocumentResult.cancelled => null,
+            AndroidDocumentResult.failed => copy.exportFailed,
+          };
+        });
+        return;
+      }
+
       String? result;
-      if (Platform.isAndroid || Platform.isIOS) {
+      if (Platform.isIOS) {
         result = await FilePicker.platform.saveFile(
           dialogTitle: copy.exportTitle,
           fileName: fileName,
@@ -147,9 +167,7 @@ class _PortableBackupScreenState extends ConsumerState<PortableBackupScreen> {
         setState(() => _status = null);
         return;
       }
-      // Android's picker returns a guessed Downloads path, even for other destinations.
-      final savedPath = Platform.isAndroid ? null : result;
-      setState(() => _status = copy.exported(savedPath, summary));
+      setState(() => _status = copy.exported(result, summary));
     } catch (_) {
       if (mounted) setState(() => _status = copy.exportFailed);
     } finally {

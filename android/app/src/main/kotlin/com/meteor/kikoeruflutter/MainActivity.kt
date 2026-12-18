@@ -19,6 +19,7 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var floatingLyricPlugin: FloatingLyricPlugin? = null
     private var audioHapticsBridge: AudioHapticsBridge? = null
     private var subtitleDirectoryPicker: SubtitleDirectoryPicker? = null
+    private var documentExporter: DocumentExporter? = null
     private val screenAwakeChannelName = "com.meteor.kikoeruflutter/screen_awake"
     private val systemProxyChannelName = "com.meteor.kikoeruflutter/system_proxy"
     private val aiBenchmarkChannelName = "com.meteor.kikoeruflutter/ai_benchmark"
@@ -42,6 +43,7 @@ class MainActivity : AudioServiceFragmentActivity() {
             activity = this,
             messenger = flutterEngine.dartExecutor.binaryMessenger
         )
+        documentExporter = DocumentExporter(this, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -82,6 +84,12 @@ class MainActivity : AudioServiceFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        documentExporter?.dispose()
+        documentExporter = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     private fun getAiBenchmarkTelemetry(): Map<String, Any?> {

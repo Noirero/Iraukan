@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import '../services/android_document_export.dart';
 import '../services/log_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../utils/snackbar_util.dart';
@@ -109,8 +110,24 @@ class _LogScreenState extends State<LogScreen> {
       final logService = LogService.instance;
       final bytes = Uint8List.fromList(utf8.encode(logService.exportAsText()));
       final fileName = logService.exportFileName;
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final result = await exportAndroidDocument(
+          fileName: fileName,
+          mimeType: 'text/plain',
+          bytes: bytes,
+        );
+        if (!mounted) return;
+        switch (result) {
+          case AndroidDocumentResult.saved:
+            SnackBarUtil.showSuccess(context, l10n.saveSuccess);
+          case AndroidDocumentResult.failed:
+            SnackBarUtil.showError(context, l10n.exportFailed(l10n.unknownError));
+          case AndroidDocumentResult.cancelled:
+            break;
+        }
+        return;
+      }
       final ios = defaultTargetPlatform == TargetPlatform.iOS;
-      final mobile = ios || defaultTargetPlatform == TargetPlatform.android;
       File? staged;
       if (ios) {
         // On iOS file_picker stages the bytes in the app's Documents folder.
@@ -126,7 +143,7 @@ class _LogScreenState extends State<LogScreen> {
         result = await FilePicker.platform.saveFile(
           dialogTitle: l10n.logExport,
           fileName: fileName,
-          bytes: mobile ? bytes : null,
+          bytes: ios ? bytes : null,
         );
       } finally {
         // The plugin does not remove its staging file when no file is exported.
@@ -136,7 +153,7 @@ class _LogScreenState extends State<LogScreen> {
       }
       if (result == null) return;
 
-      if (!mobile) await File(result).writeAsBytes(bytes, flush: true);
+      if (!ios) await File(result).writeAsBytes(bytes, flush: true);
       if (!mounted) return;
       SnackBarUtil.showSuccess(context, l10n.saveSuccess);
     } catch (_) {

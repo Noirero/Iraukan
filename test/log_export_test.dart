@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -36,15 +37,18 @@ class _Picker extends FilePicker {
     this.documents, {
     this.cancel = false,
     this.fail = false,
+    this.noStream = false,
   });
 
   final File destination;
   final Directory documents;
   final bool cancel;
   final bool fail;
+  final bool noStream;
   Uint8List? submittedBytes;
   String? proposedName;
   int calls = 0;
+  int androidCalls = 0;
 
   @override
   Future<String?> saveFile({
@@ -66,12 +70,25 @@ class _Picker extends FilePicker {
         // file_picker 8.3.7 stages a copy here even when the dialog is canceled.
         File('${documents.path}/$fileName').writeAsBytesSync(bytes);
       }
-      if (!cancel && !fail) destination.writeAsBytesSync(bytes);
+      if (!cancel && !fail && !noStream) destination.writeAsBytesSync(bytes);
     }
     if (fail) {
       throw PlatformException(code: 'write_failed', message: _markers[0]);
     }
     return cancel ? null : destination.path;
+  }
+
+  String saveAndroid(MethodCall call) {
+    androidCalls++;
+    expect(call.method, 'save');
+    expect(call.arguments['mimeType'], 'text/plain');
+    final bytes = call.arguments['bytes'] as Uint8List;
+    submittedBytes = bytes;
+    proposedName = call.arguments['fileName'] as String;
+    if (cancel) return 'cancelled';
+    if (fail || noStream) return 'failed';
+    destination.writeAsBytesSync(bytes);
+    return 'saved';
   }
 }
 
@@ -114,13 +131,29 @@ void _expectSafe(String text) {
   expect(text.contains('[I] [診断]'), isTrue, reason: 'level and tag preserved');
 }
 
-Future<void> _openLogs(WidgetTester tester, _Picker picker) async {
+const _androidSaver = MethodChannel(
+  'com.meteor.kikoeruflutter/document_export',
+);
+
+Future<void> _openLogs(
+  WidgetTester tester,
+  _Picker picker, {
+  Future<Object?> Function(MethodCall)? androidHandler,
+}) async {
   FilePicker.platform = picker;
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    _androidSaver,
+    androidHandler ?? (call) async => picker.saveAndroid(call),
+  );
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
     const MethodChannel('plugins.flutter.io/path_provider'),
     (_) async => picker.documents.path,
   );
   addTearDown(() {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _androidSaver,
+      null,
+    );
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('plugins.flutter.io/path_provider'),
       null,
@@ -136,12 +169,16 @@ Future<void> _openLogs(WidgetTester tester, _Picker picker) async {
   );
 }
 
-Future<void> _select(WidgetTester tester, [String action = 'export']) async {
+Future<void> _invoke(WidgetTester tester, [String action = 'export']) async {
   final menu = tester.widget<PopupMenuButton<String>>(
     find.byType(PopupMenuButton<String>),
   );
+  await Function.apply(menu.onSelected!, [action]);
+}
+
+Future<void> _select(WidgetTester tester, [String action = 'export']) async {
   await tester.runAsync(() async {
-    await Function.apply(menu.onSelected!, [action]);
+    await _invoke(tester, action);
   });
   await tester.pumpAndSettle();
 }
@@ -220,7 +257,8 @@ void main() {
         final picker = _Picker(destination, documents);
         await _openLogs(tester, picker);
         await _select(tester);
-        expect(picker.calls, 1);
+        expect(picker.androidCalls, target == TargetPlatform.android ? 1 : 0);
+        expect(picker.calls, target == TargetPlatform.iOS ? 1 : 0);
         expect(
           picker.submittedBytes,
           isNotNull,
@@ -244,6 +282,7 @@ void main() {
         final picker = _Picker(destination, documents, cancel: true);
         await _openLogs(tester, picker);
         await _select(tester);
+        expect(picker.androidCalls, target == TargetPlatform.android ? 1 : 0);
         expect(
           picker.submittedBytes,
           isNotNull,
@@ -256,6 +295,46 @@ void main() {
       variant: TargetPlatformVariant({target}),
     );
   }
+
+  testWidgets(
+    'Android provider with no stream reports failure, never success',
+    (tester) async {
+      final picker = _Picker(destination, documents, noStream: true);
+      await _openLogs(tester, picker);
+      await _select(tester);
+      expect(_feedback('Export failed'), findsOneWidget);
+      expect(_feedback('Saved successfully'), findsNothing);
+      expect(destination.existsSync(), isFalse);
+      expect(picker.calls, 0);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.android}),
+  );
+
+  testWidgets(
+    'Android result after leaving logs is ignored by the screen',
+    (tester) async {
+      final result = Completer<String>();
+      final picker = _Picker(destination, documents);
+      var requested = 0;
+      await _openLogs(
+        tester,
+        picker,
+        androidHandler: (_) {
+          requested++;
+          return result.future;
+        },
+      );
+      final pending = _invoke(tester);
+      await _invoke(tester);
+      expect(requested, 1);
+      await tester.pumpWidget(const SizedBox());
+      result.complete('saved');
+      await pending;
+      expect(tester.takeException(), isNull);
+      expect(find.byType(SnackBar), findsNothing);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.android}),
+  );
 
   testWidgets(
     'desktop writes UTF-8 to the selected Unicode filename',
