@@ -64,6 +64,7 @@ class OfflinePackageService {
           fileName: localFileName ?? fullFileName,
           downloadUrl: downloadUrl,
           hash: hash,
+          sourceHost: host,
           totalBytes: file.size,
           workMetadata: annotatedMetadata,
           coverUrl: coverUrl,
@@ -125,7 +126,13 @@ class OfflinePackageService {
           uri.host.isNotEmpty &&
           server.host.isNotEmpty &&
           uri.origin == server.origin) {
-        return uri.replace(queryParameters: {...uri.queryParametersAll, 'token': token}).toString();
+        try {
+          return uri
+              .replace(queryParameters: {...uri.queryParametersAll, 'token': token})
+              .toString();
+        } on FormatException {
+          return '';
+        }
       }
       return downloadUrl;
     }

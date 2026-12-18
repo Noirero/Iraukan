@@ -18,12 +18,15 @@ import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/cache_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
+import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/offline_package_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/widgets/file_selection_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _host = 'https://server.test';
+const _cdn = 'https://cdn.test/public/a.mp3?quality=high';
+const _legacy = '$_cdn&token=legacy-fixture';
 const _work = Work(id: 42, title: 'Example');
 const _pending = DownloadStatus.pending;
 const _running = DownloadStatus.downloading;
@@ -57,6 +60,8 @@ class _Network implements HttpClientAdapter {
   final release = Completer<void>();
   int? firstStatus;
   bool offline = false;
+  bool echoUrlOnFailure = false;
+  String? redirect;
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
@@ -65,6 +70,18 @@ class _Network implements HttpClientAdapter {
   ) async {
     if (!options.uri.path.contains('/cover/')) {
       requests.add(options);
+      if (requests.length == 1 && redirect != null) {
+        return ResponseBody.fromString(
+          '',
+          302,
+          headers: {
+            'location': [redirect!],
+          },
+        );
+      }
+      if (echoUrlOnFailure) {
+        throw DioException(requestOptions: options, message: 'Request failed: ${options.uri}');
+      }
       if (offline) {
         throw DioException(requestOptions: options, type: DioExceptionType.connectionError);
       }
@@ -164,6 +181,225 @@ void main() {
     network.release.complete();
     await completed.timeout(const Duration(seconds: 5));
   }
+
+  Future<EnqueueResult> selectUrl(String url, {String hash = 'a', int workId = 42}) async {
+    final result = await OfflinePackageService.instance.makeAvailableOffline(
+      work: Work(
+        id: workId,
+        title: 'Example',
+        children: [AudioFile(type: 'file', title: '$hash.mp3', hash: hash, mediaDownloadUrl: url)],
+      ),
+      host: _host,
+      token: 'session-fixture',
+      coverUrl: '',
+    );
+    return result.results.single;
+  }
+
+  Future<void> legacy(DownloadStatus status, {bool ready = true}) async {
+    await StorageService.setString('server_cookie', 'test=private-fixture');
+    await restore([_task('a', status, url: _legacy)], ready: false);
+    if (ready) service.updateSession(host: _host, token: 'session-fixture');
+    expect(service.tasks.single.status, status);
+    expect(network.requests, isEmpty);
+  }
+
+  String savedUrl() =>
+      (jsonDecode(StorageService.getString('download_tasks')!) as List).single['downloadUrl']
+          as String;
+
+  void expectCleanTransfer() {
+    final request = network.requests.single;
+    expect(request.uri.toString() == _cdn, isTrue);
+    expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('cookie')));
+    expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('authorization')));
+    expect(savedUrl() == _cdn, isTrue);
+    expect(service.tasks.single.id, '42:hash:a');
+    expect(service.tasks.single.status, _done);
+  }
+
+  test('legacy pending CDN accepts a clean URL, persists it and transfers exactly once', () async {
+    await legacy(_pending);
+    expect(await selectUrl(_cdn), EnqueueResult.pending);
+    expect(service.tasks.single.status, _running);
+    expect(savedUrl() == _cdn, isTrue);
+    await finish(1);
+    expectCleanTransfer();
+  });
+
+  test(
+    'legacy pending repair survives offline selection, concurrent requests and reconnect',
+    () async {
+      await legacy(_pending, ready: false);
+      final results = await Future.wait([selectUrl(_cdn), selectUrl(_cdn)]);
+      expect(results, [EnqueueResult.pending, EnqueueResult.pending]);
+      expect(savedUrl() == _cdn, isTrue);
+      expect(network.requests, isEmpty);
+      service.updateSession(host: _host, token: 'session-fixture');
+      expect(service.tasks.single.status, _running);
+      expect(await selectUrl(_cdn), EnqueueResult.downloading);
+      await finish(1);
+      expectCleanTransfer();
+    },
+  );
+
+  for (final batch in [false, true]) {
+    test(
+      'legacy paused repair waits for explicit ${batch ? 'batch' : 'individual'} Resume',
+      () async {
+        await legacy(_paused);
+        expect(await selectUrl(_cdn), EnqueueResult.paused);
+        expect(service.tasks.single.status, _paused);
+        expect(savedUrl() == _cdn, isTrue);
+        expect(network.requests, isEmpty);
+        final id = service.tasks.single.id;
+        if (batch) {
+          await service.resumeTasks([id]);
+        } else {
+          await service.resumeTask(id);
+        }
+        expect(service.tasks.single.status, _running);
+        await finish(1);
+        expectCleanTransfer();
+      },
+    );
+  }
+
+  test('legacy failed retry uses a clean URL and counts only one reactivation', () async {
+    await legacy(_failed);
+    final results = await Future.wait([selectUrl(_cdn), selectUrl(_cdn)]);
+    expect(results, unorderedEquals([EnqueueResult.retried, EnqueueResult.downloading]));
+    expect(service.tasks.single.error, isNull);
+    await finish(1);
+    expectCleanTransfer();
+  });
+
+  for (final status in [_pending, _paused, _failed]) {
+    test(
+      'invalid and credential-bearing replacements cannot overwrite legacy ${status.name}',
+      () async {
+        await legacy(status);
+        for (final url in [
+          'file:///invalid',
+          'https://user@cdn.test/path',
+          '$_cdn&token=session-fixture',
+          '$_cdn&token=legacy-fixture&token=',
+          '$_cdn&%54oken=session-fixture',
+          '$_cdn&access_token=session-fixture',
+          '$_cdn&key=legacy-fixture',
+          'https://cdn.test:99999/bad',
+          'https://other.test/api/media/stream/a',
+        ]) {
+          final result = await selectUrl(url);
+          expect(result.queued, isFalse);
+          expect(
+            result,
+            isIn([EnqueueResult.unavailable, EnqueueResult.paused, EnqueueResult.pending]),
+          );
+          expect(savedUrl() == _legacy, isTrue);
+          expect(service.tasks.single.status, status);
+        }
+        expect(network.requests, isEmpty);
+      },
+    );
+  }
+
+  test('legacy repair cannot cross a work or file identity', () async {
+    await legacy(_pending, ready: false);
+    await selectUrl(_cdn, workId: 43);
+    await selectUrl(_cdn, hash: 'b');
+    final original = service.tasks.singleWhere((task) => task.id == '42:hash:a');
+    expect(original.downloadUrl == _legacy, isTrue);
+    expect(original.status, _pending);
+    expect(network.requests, isEmpty);
+  });
+
+  test('Resume cannot infer a public URL from credentials or another cached file', () async {
+    await legacy(_paused);
+    final id = service.tasks.single.id;
+    await service.resumeTask(id);
+    await CacheService.cacheWorkTracks(
+      42,
+      jsonEncode([
+        {'hash': 'different', 'mediaStreamUrl': _cdn},
+        {'hash': 'a', 'mediaStreamUrl': 'https://cdn.test/different.mp3'},
+        {'hash': 'a', 'mediaStreamUrl': _legacy},
+      ]),
+    );
+    await service.resumeTasks([id]);
+    expect(service.tasks.single.status, _paused);
+    expect(savedUrl() == _legacy, isTrue);
+    expect(network.requests, isEmpty);
+  });
+
+  test('repair keeps the queue position and waits for a free transfer slot', () async {
+    await restore([
+      for (var i = 0; i < 20; i++) _task('$i', _pending),
+      _task('a', _pending, url: _legacy),
+      _task('last', _pending),
+    ]);
+    expect(await selectUrl(_cdn), EnqueueResult.pending);
+    expect(service.tasks.where((t) => t.status == _running), hasLength(20));
+    expect(service.tasks.skip(20).map((t) => t.hash), ['a', 'last']);
+    final refill = service.tasksStream.firstWhere((tasks) => tasks[20].status == _running);
+    await finish(22);
+    expect((await refill).last.status, _pending);
+    expect(network.requests.where((r) => r.uri.host == 'cdn.test'), hasLength(1));
+  });
+
+  test('a same-origin replacement can redirect to a CDN without forwarding credentials', () async {
+    network.redirect = 'https://media.server.test/public/a.mp3';
+    await legacy(_pending);
+    expect(await selectUrl('$_host/api/media/stream/a'), EnqueueResult.pending);
+    await finish(1);
+    expect(network.requests, hasLength(2));
+    final first = network.requests.first;
+    expect(first.followRedirects, isFalse);
+    expect(first.uri.queryParameters['token'] == 'session-fixture', isTrue);
+    expect(first.headers.containsKey('Cookie'), isTrue);
+    final last = network.requests.last;
+    expect(last.uri.toString() == network.redirect, isTrue);
+    expect(last.headers.containsKey('Cookie'), isFalse);
+  });
+
+  test('a redirect cannot send an account token to a different origin', () async {
+    network.redirect = 'https://media.server.test/public/a.mp3?token=session-fixture';
+    await legacy(_pending);
+    final failed = service.tasksStream.firstWhere((tasks) => tasks.single.status == _failed);
+    await selectUrl('$_host/api/media/stream/a');
+    await failed.timeout(const Duration(seconds: 5));
+    expect(network.requests.single.followRedirects, isFalse);
+    expect(service.tasks.single.error?.contains('session-fixture'), isFalse);
+  });
+
+  test('restored transport errors cannot replay a private URL in Downloads', () async {
+    await restore([
+      _task('a', _failed, url: _legacy).copyWith(error: 'Request failed: $_legacy'),
+      _task('b', _failed),
+    ]);
+    expect(service.tasks.first.error, isNull);
+    expect(service.tasks.last.error, 'Previous failure');
+    final saved = jsonDecode(StorageService.getString('download_tasks')!) as List;
+    expect(saved.first['error'], isNull);
+    expect(service.tasks.map((t) => t.status), [_failed, _failed]);
+    expect(network.requests, isEmpty);
+  });
+
+  test('same-origin credentials stay on the server and out of transfer errors and logs', () async {
+    network.echoUrlOnFailure = true;
+    final failed = service.tasksStream.firstWhere((tasks) => tasks.single.status == _failed);
+    await restore([
+      _task('a', _pending, url: '$_host/api/media/stream/a?token=legacy-fixture'),
+    ], ready: false);
+    service.updateSession(host: _host, token: 'session-fixture');
+    await failed.timeout(const Duration(seconds: 5));
+    expect(network.requests.single.uri.queryParameters['token'] == 'session-fixture', isTrue);
+    final diagnostic = '${service.tasks.single.error} ${LogService.instance.exportAsText()}';
+    expect(
+      diagnostic.contains('session-fixture') || diagnostic.contains('legacy-fixture'),
+      isFalse,
+    );
+  });
 
   test('Make available offline retries a failed transfer exactly once', () async {
     await restore([_task('a', _failed, url: '$_host/obsolete')]);
@@ -503,6 +739,45 @@ void main() {
     expect(find.byIcon(Icons.error), findsOneWidget);
   });
 
+  testWidgets('Downloads Resume uses a matching clean track for a legacy paused CDN file', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await legacy(_paused);
+      await CacheService.cacheWorkTracks(
+        42,
+        jsonEncode([
+          {
+            'type': 'folder',
+            'children': [
+              {'type': 'audio', 'hash': 'other', 'mediaStreamUrl': 'https://cdn.test/other'},
+              {'type': 'audio', 'hash': 'a', 'mediaStreamUrl': _cdn},
+            ],
+          },
+        ]),
+      );
+    });
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: DownloadsScreen(),
+        ),
+      ),
+    );
+    await tester.tap(find.text(_work.title));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      final running = service.tasksStream.firstWhere((tasks) => tasks.single.status == _running);
+      await tester.tap(find.byIcon(Icons.play_arrow));
+      await running.timeout(const Duration(seconds: 5));
+      await finish(1);
+    });
+    await tester.pumpAndSettle();
+    expectCleanTransfer();
+  });
+
   Future<void> show(WidgetTester tester, List<AudioFile> files, {bool manual = false}) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -567,6 +842,30 @@ void main() {
     expect(find.text('Download (0)'), findsOneWidget);
     expect(service.tasks.single.status, _paused);
   });
+
+  testWidgets(
+    'manual picker lets the user refresh a blocked pending URL without claiming a new job',
+    (tester) async {
+      await tester.runAsync(() => legacy(_pending));
+      await show(tester, [
+        const AudioFile(type: 'file', title: 'a.mp3', hash: 'a', mediaDownloadUrl: _cdn),
+      ], manual: true);
+      await tester.tap(find.text('a.mp3'));
+      await tester.pump();
+      expect(find.text('Download (1)'), findsOneWidget);
+      await tester.runAsync(() async {
+        final completed = service.tasksStream.firstWhere((tasks) => tasks.single.status == _done);
+        network.release.complete();
+        await tester.tap(find.text('Download (1)'));
+        await completed.timeout(const Duration(seconds: 5));
+      });
+      await tester.pumpAndSettle();
+      expectCleanTransfer();
+      expect(find.textContaining('Already queued or downloading: 1'), findsOneWidget);
+      expect(find.textContaining('Added to queue'), findsNothing);
+      expect(find.textContaining('legacy-fixture'), findsNothing);
+    },
+  );
 
   testWidgets('manual feedback reflects a new pause, a cache hit and one retry', (tester) async {
     await tester.runAsync(() async {

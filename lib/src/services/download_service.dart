@@ -109,9 +109,7 @@ class DownloadService {
   // Storage is loaded before Riverpod restores the optional account. A null
   // server closes the gate during restoration, offline mode or loss of network.
   void updateSession({required String? host, String? token}) {
-    _server = host == null || host.trim().isEmpty
-        ? null
-        : _httpUri(AudioFileUrlResolver.normalizeMediaHost(host.trim()));
+    _server = _serverUri(host);
     _token = token ?? '';
     if (_server != null) {
       _waitingForConnection.clear();
@@ -119,13 +117,53 @@ class DownloadService {
     }
   }
 
+  static Uri? _serverUri(String? host) => host == null || host.trim().isEmpty
+      ? null
+      : _httpUri(AudioFileUrlResolver.normalizeMediaHost(host.trim()));
+
   static Uri? _httpUri(String url) {
     final uri = Uri.tryParse(url);
     if (uri == null || !['http', 'https'].contains(uri.scheme) ||
-        uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+        uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.host.contains('%') ||
+        uri.port <= 0 || uri.port > 65535) {
       return null;
     }
     return uri;
+  }
+
+  // The old picker appended account tokens even to public CDN links. Check
+  // every decoded key, including duplicates, before accepting a replacement.
+  static Iterable<String> _credentials(Uri uri) {
+    const keys = {'token', 'access_token', 'auth_token', 'authorization', 'cookie'};
+    return uri.queryParametersAll.entries
+        .where((entry) => keys.contains(entry.key.toLowerCase()))
+        .expand((entry) => entry.value);
+  }
+
+  bool _allowedOrigin(Uri uri, Uri? server, {Uri? previous}) {
+    if (uri.origin == server?.origin) return true;
+    if (uri.path.startsWith('/api/media/')) return false;
+    try {
+      if (_credentials(uri).isNotEmpty) return false;
+      // A different query key must not make a copied account token public.
+      final values = uri.queryParametersAll.values.expand((values) => values).toSet();
+      if (_token.isNotEmpty && values.contains(_token)) return false;
+      return previous == null ||
+          !_credentials(previous).any((value) => value.isNotEmpty && values.contains(value));
+    } on FormatException {
+      return false;
+    }
+  }
+
+  bool needsUrlRefresh(DownloadTask task, {String? host}) {
+    final server = _server ?? _serverUri(host);
+    final uri = _httpUri(task.downloadUrl);
+    if (server == null || uri == null || uri.origin == server.origin) return false;
+    try {
+      return _credentials(uri).isNotEmpty;
+    } on FormatException {
+      return true;
+    }
   }
 
   Uri? _requestUri(DownloadTask task) {
@@ -135,19 +173,59 @@ class DownloadService {
     final uri = url.startsWith('/api/media/')
         ? server.resolve(url)
         : _httpUri(url);
-    if (uri == null) return null;
-    final requiresToken = uri.queryParameters['token']?.isNotEmpty == true;
-    // Never replay an account URL against another server, or forward the
-    // current account's credentials to an unrelated media host.
-    if (uri.origin != server.origin) {
-      return requiresToken || uri.path.startsWith('/api/media/') ? null : uri;
+    if (uri == null || !_allowedOrigin(uri, server)) return null;
+    if (uri.origin != server.origin) return uri;
+    try {
+      final query = uri.queryParametersAll;
+      if (_token.isEmpty) {
+        return query['token']?.any((value) => value.isNotEmpty) == true ? null : uri;
+      }
+      if (!query.containsKey('token') && !uri.path.startsWith('/api/media/')) return uri;
+      return uri.replace(queryParameters: {...query, 'token': _token});
+    } on FormatException {
+      return null;
     }
-    if (requiresToken && _token.isEmpty) return null;
-    if (_token.isEmpty || (!uri.queryParameters.containsKey('token') &&
-        !uri.path.startsWith('/api/media/'))) {
-      return uri;
+  }
+
+  // Native redirects can copy cookies to a subdomain. Check each hop and
+  // never add credentials to an initially public CDN request.
+  Future<void> _downloadFile(
+    Uri source,
+    String path, {
+    CancelToken? cancelToken,
+    ProgressCallback? onReceiveProgress,
+  }) async {
+    final server = _server;
+    final headers = source.origin == server?.origin ? StorageService.serverCookieHeaders : null;
+    var uri = source;
+    for (var redirects = 0; ; redirects++) {
+      try {
+        await _dio.download(
+          uri.toString(),
+          path,
+          options: Options(
+            headers: uri.origin == source.origin ? headers : null,
+            followRedirects: false,
+            receiveDataWhenStatusError: false,
+          ),
+          cancelToken: cancelToken,
+          onReceiveProgress: onReceiveProgress,
+        );
+        return;
+      } on DioException catch (error) {
+        final response = error.response;
+        if (redirects >= 5 || !const {301, 302, 303, 307, 308}.contains(response?.statusCode)) {
+          rethrow;
+        }
+        final location = response?.headers.value('location');
+        if (location == null || location.isEmpty) rethrow;
+        final next = Uri.tryParse(location);
+        if (next == null) rethrow;
+        final target = _httpUri(uri.resolveUri(next).toString());
+        if (target == null || !_allowedOrigin(target, server, previous: source)) rethrow;
+        uri = target;
+      }
     }
-    return uri.replace(queryParameters: {...uri.queryParametersAll, 'token': _token});
   }
 
   Future<Directory> _getDownloadDirectory() async {
@@ -273,14 +351,10 @@ class DownloadService {
       // 下载图片
       final uri = _httpUri(coverUrl);
       if (uri == null || uri.origin != _server?.origin) return null;
-      await _dio.download(
-        coverUrl,
-        coverFile.path,
-        options: Options(headers: StorageService.serverCookieHeaders),
-      );
+      await _downloadFile(uri, coverFile.path);
       return coverFile.path;
-    } catch (e) {
-      _log.error('下载封面图片失败: $e', tag: 'Download');
+    } catch (_) {
+      _log.error('下载封面图片失败: workId=$workId', tag: 'Download');
       return null;
     }
   }
@@ -511,6 +585,7 @@ class DownloadService {
     required String fileName,
     required String downloadUrl,
     required String? hash,
+    String? sourceHost,
     int? totalBytes,
     Map<String, dynamic>? workMetadata,
     String? coverUrl,
@@ -545,6 +620,7 @@ class DownloadService {
       fileName: safeFileName,
       downloadUrl: downloadUrl,
       hash: hash,
+      sourceHost: sourceHost,
       totalBytes: totalBytes,
       workMetadata: workMetadata,
       coverUrl: coverUrl,
@@ -584,6 +660,7 @@ class DownloadService {
     required String fileName,
     required String downloadUrl,
     required String hash,
+    required String? sourceHost,
     int? totalBytes,
     Map<String, dynamic>? workMetadata,
     String? coverUrl,
@@ -593,6 +670,12 @@ class DownloadService {
       workId: workId,
       hash: hash,
       fileName: fileName,
+    );
+    final uri = _httpUri(downloadUrl);
+    final validUrl = uri != null && _allowedOrigin(
+      uri,
+      _server ?? _serverUri(sourceHost),
+      previous: existingTask == null ? null : _httpUri(existingTask.downloadUrl),
     );
 
     if (existingTask != null) {
@@ -604,16 +687,23 @@ class DownloadService {
           }
           return EnqueueResult.available;
         }
-      } else if (existingTask.status == DownloadStatus.pending &&
-          _httpUri(existingTask.downloadUrl) == null &&
-          !existingTask.downloadUrl.startsWith('/api/media/')) {
-        // Older manual selections could persist an empty URL before login.
-        if (_httpUri(downloadUrl) == null) return EnqueueResult.unavailable;
-        _updateTask(existingTask.copyWith(downloadUrl: downloadUrl), immediate: true);
-        unawaited(_processQueue());
-        return EnqueueResult.pending;
+      } else if (existingTask.status == DownloadStatus.pending ||
+          existingTask.status == DownloadStatus.paused) {
+        final missingUrl = _httpUri(existingTask.downloadUrl) == null &&
+            !existingTask.downloadUrl.startsWith('/api/media/');
+        if (missingUrl || needsUrlRefresh(existingTask, host: sourceHost)) {
+          if (!validUrl) return EnqueueResult.unavailable;
+          _updateTask(existingTask.copyWith(downloadUrl: downloadUrl), immediate: true);
+          if (existingTask.status == DownloadStatus.pending) {
+            _waitingForConnection.remove(existingTask.id);
+            unawaited(_processQueue());
+          }
+        }
+        return _existingResult(existingTask.status);
       } else if (existingTask.status != DownloadStatus.failed) {
         return _existingResult(existingTask.status);
+      } else if (!validUrl && needsUrlRefresh(existingTask, host: sourceHost)) {
+        return EnqueueResult.unavailable;
       }
     }
 
@@ -644,7 +734,7 @@ class DownloadService {
     // newer state with the stale failed/completed snapshot.
     final current = _findTask(workId: workId, hash: hash, fileName: fileName);
     if (!identical(current, existingTask)) return _existingResult(current?.status);
-    if (cachedBytes == null && _httpUri(downloadUrl) == null) {
+    if (cachedBytes == null && !validUrl) {
       return EnqueueResult.unavailable;
     }
 
@@ -871,11 +961,9 @@ class DownloadService {
       }
 
       // 下载到临时文件，完成后再重命名
-      await _dio.download(
-        uri.toString(),
+      await _downloadFile(
+        uri,
         tempFilePath,
-        options: Options(headers: uri.origin == _server?.origin
-            ? StorageService.serverCookieHeaders : null),
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
           if (total != -1) {
@@ -975,11 +1063,14 @@ class DownloadService {
           _waitingForConnection.add(task.id);
           _updateTask(task.copyWith(status: DownloadStatus.pending), immediate: true);
         } else {
-          _markTaskFailedIfCurrent(task.id, e);
+          // Adapter messages can echo the full URL, including credentials.
+          _markTaskFailedIfCurrent(task.id, e.response?.statusCode == null
+              ? e.type.name
+              : 'HTTP ${e.response!.statusCode}');
         }
       } else {
-        _log.error('下载失败: ${task.fileName}, error=$e', tag: 'Download');
-        _markTaskFailedIfCurrent(task.id, e);
+        _log.error('下载失败: ${task.fileName}, ${e.runtimeType}', tag: 'Download');
+        _markTaskFailedIfCurrent(task.id, e.runtimeType);
       }
     } finally {
       if (identical(_cancelTokens[task.id], cancelToken)) {
@@ -1032,6 +1123,32 @@ class DownloadService {
 
   Future<void> resumeTask(String taskId) => resumeTasks([taskId]);
 
+  // Resume has no picker URL. Only use the original public link if the
+  // cached API tree corroborates both the file identity and the old suffix.
+  String? _originalCdnUrl(DownloadTask task, List<dynamic> tracks) {
+    for (final item in tracks.whereType<Map>()) {
+      final children = item['children'];
+      if (children is List) {
+        final nested = _originalCdnUrl(task, children);
+        if (nested != null) return nested;
+        continue;
+      }
+      final url = item['mediaStreamUrl'];
+      if (url is! String || item['hash'] != task.hash) continue;
+      final uri = _httpUri(url);
+      if (uri == null || !_allowedOrigin(uri, _server, previous: _httpUri(task.downloadUrl))) {
+        continue;
+      }
+      final separator = uri.hasQuery ? '&' : '?';
+      final prefix = '$url${separator}token=';
+      if (task.downloadUrl.startsWith(prefix) &&
+          !task.downloadUrl.substring(prefix.length).contains('&')) {
+        return url;
+      }
+    }
+    return null;
+  }
+
   Future<void> resumeTasks(Iterable<String> taskIds) async {
     final ids = taskIds.toSet();
     final selected = _tasks.where((task) =>
@@ -1046,13 +1163,30 @@ class DownloadService {
       for (final task in selected)
         if (_pendingTaskAdds[task.id] case final add?) add.then<void>((_) {}),
     ]);
+    final tracks = <int, List<dynamic>>{};
+    for (final task in selected) {
+      if (!needsUrlRefresh(task) || tracks.containsKey(task.workId)) continue;
+      final json = await CacheService.getCachedWorkTracks(task.workId);
+      try {
+        final items = json == null ? null : jsonDecode(json);
+        tracks[task.workId] = items is List ? items : const [];
+      } on FormatException {
+        tracks[task.workId] = const [];
+      }
+    }
     var changed = false;
     for (final task in selected) {
       if (!_tasks.any((current) => identical(task, current))) continue;
+      String? replacement;
+      if (needsUrlRefresh(task)) {
+        if (task.hash == null || task.hash!.trim().isEmpty) continue;
+        replacement = _originalCdnUrl(task, tracks[task.workId] ?? const []);
+        if (replacement == null) continue;
+      }
       _waitingForConnection.remove(task.id);
-      if (task.status == DownloadStatus.pending) continue;
-      _restoredPending.remove(task.id);
-      _updateTask(task.copyWith(status: DownloadStatus.pending));
+      if (task.status == DownloadStatus.pending && replacement == null) continue;
+      if (task.status != DownloadStatus.pending) _restoredPending.remove(task.id);
+      _updateTask(task.copyWith(status: DownloadStatus.pending, downloadUrl: replacement));
       changed = true;
     }
 
@@ -1651,8 +1785,15 @@ class DownloadService {
       if (tasksJson != null) {
         final List<dynamic> tasksList = jsonDecode(tasksJson);
         var taskIdsMigrated = false;
+        final sensitiveError = RegExp(r'https?://|token\s*=|authorization:|cookie:', caseSensitive: false);
         final loadedTasks = tasksList.map((json) {
           final taskJson = Map<String, dynamic>.from(json as Map);
+          // Older transports persisted raw exceptions, sometimes including
+          // the request URL. Never replay these in the Downloads screen.
+          final error = taskJson['error'];
+          if (error is String && sensitiveError.hasMatch(error)) {
+            taskJson['error'] = null;
+          }
           final task = DownloadTask.fromJson(taskJson);
           if (taskJson['id'] != task.id) taskIdsMigrated = true;
           return task;
@@ -1681,7 +1822,7 @@ class DownloadService {
         }
       }
     } catch (e) {
-      _log.error('加载下载任务失败: $e', tag: 'Download');
+      _log.error('加载下载任务失败: ${e.runtimeType}', tag: 'Download');
     }
   }
 

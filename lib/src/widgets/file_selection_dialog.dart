@@ -26,6 +26,7 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
   final Map<String, bool> _selectedFiles = {}; // hash -> selected
   final Map<String, bool> _downloadedFiles = {}; // hash -> downloaded
   final Map<String, DownloadStatus> _queuedFiles = {};
+  final Set<String> _refreshable = {};
   final Set<String> _expandedFolders = {}; // 展开的文件夹路径
   bool _isCheckingDownloads = true;
   bool _isSubmitting = false;
@@ -58,11 +59,16 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
   // 检查已下载的文件
   Future<void> _checkDownloadedFiles() async {
     final downloadService = DownloadService.instance;
+    final host = ref.read(authProvider).host;
     final workTasks = await downloadService.getWorkTasks(widget.work.id);
     for (final task in workTasks) {
       if (task.hash != null && task.status != DownloadStatus.failed &&
           task.status != DownloadStatus.completed) {
         _queuedFiles[task.hash!.trim()] = task.status;
+        if (task.status != DownloadStatus.downloading &&
+            downloadService.needsUrlRefresh(task, host: host)) {
+          _refreshable.add(task.hash!.trim());
+        }
       }
     }
 
@@ -88,7 +94,7 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
 
   bool _isUnavailable(String hash) {
     return hash.trim().isEmpty || (_downloadedFiles[hash] ?? false) ||
-        _queuedFiles.containsKey(hash.trim());
+        (_queuedFiles.containsKey(hash.trim()) && !_refreshable.contains(hash.trim()));
   }
 
   // 生成文件/文件夹的唯一路径

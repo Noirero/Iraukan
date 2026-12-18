@@ -333,14 +333,14 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
       if (!mounted) return;
 
       showDownloadFeedback(context, result);
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       final isIndonesian = Localizations.localeOf(context).languageCode == 'id';
       SnackBarUtil.showError(
         context,
         isIndonesian
-            ? 'Gagal menyiapkan offline: $e'
-            : 'Could not prepare offline files: $e',
+            ? 'Gagal menyiapkan file offline.'
+            : 'Could not prepare offline files.',
         duration: const Duration(seconds: 3),
       );
     } finally {
