@@ -34,23 +34,27 @@ class _Headers extends Fake implements HttpHeaders {
   }
 }
 
-class _Stopped implements Exception {}
-
 class _Request extends Fake implements HttpClientRequest {
+  bool closed = false;
   @override
   bool followRedirects = true;
   @override
   final _Headers headers = _Headers();
   @override
-  Future<HttpClientResponse> close() async => throw _Stopped();
+  Future<HttpClientResponse> close() async {
+    closed = true;
+    throw const HttpException('Transport stopped');
+  }
 }
 
 class _Transport extends Fake implements HttpClient {
   final request = _Request();
+  bool failOpen = false;
   Uri? target;
   @override
   Future<HttpClientRequest> getUrl(Uri url) async {
     target = url;
+    if (failOpen) throw HttpException('Connection failed', uri: url);
     return request;
   }
 
@@ -94,6 +98,23 @@ class _Player extends Fake implements AudioPlayer {
   Future<void> stop() async {}
   @override
   Future<void> dispose() => positions.close();
+  @override
+  Future<Duration?> setAudioSource(
+    AudioSource source, {
+    bool preload = true,
+    int? initialIndex,
+    Duration? initialPosition,
+  }) async {
+    try {
+      final response = await (source as CachingStreamAudioSource).request();
+      await response.stream.drain<void>();
+    } catch (_) {
+      // just_audio's proxy reports the same HTTP 500 for any stream failure.
+      throw StateError('Proxy failed');
+    }
+    return duration;
+  }
+
   @override
   Future<Duration?> setUrl(
     String url, {
@@ -162,8 +183,12 @@ void main() {
       final uri = Uri.parse(track.url);
       final stream = CachingStreamAudioSource(uri: uri, hash: track.hash!);
       await HttpOverrides.runZoned(() async {
-        await expectLater(stream.request(16, 32), throwsA(isA<_Stopped>()));
+        await expectLater(
+          stream.request(16, 32),
+          throwsA(isA<HttpException>()),
+        );
       }, createHttpClient: (_) => client);
+      expect(client.request.closed, isTrue);
       expect(client.target == uri, isTrue);
       final fields = client.request.headers.fields;
       expect(fields['range'], 'bytes=16-31');
@@ -319,6 +344,108 @@ void main() {
     expect(player.received == signed, isTrue);
   });
 
+  test(
+    'stream transport failures are safe for the just_audio proxy log',
+    () async {
+      final transport = _Transport()..failOpen = true;
+      final logs = LogService.instance..clear();
+      final source = CachingStreamAudioSource(
+        uri: Uri.parse('$authOrigin/clip?token=$session'),
+        hash: marker(),
+      );
+      await HttpOverrides.runZoned(() async {
+        try {
+          await source.request();
+        } catch (error, stack) {
+          logs.captureOutput('Proxy request failed: $error\n$stack');
+        }
+      }, createHttpClient: (_) => transport);
+      expect(transport.target != null, isTrue);
+      expect(logs.logs, isNotEmpty);
+      expect(
+        logs.logs.any((entry) => entry.message.contains(session)),
+        isFalse,
+      );
+      expect(logs.exportAsText().contains(session), isFalse);
+    },
+  );
+
+  test(
+    'a regular cache failure can still retry the signed media URL',
+    () async {
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      final transport = _Transport()..failOpen = true;
+      const signed = 'https://media.invalid/clip.mp3?sig=A%2Fb&part=1&part=2';
+      await HttpOverrides.runZoned(() async {
+        await service.updateQueue([
+          AudioTrack(id: 'clip', title: 'clip', url: signed, hash: marker()),
+        ]);
+      }, createHttpClient: (_) => transport);
+      expect(transport.target != null, isTrue);
+      expect(player.received == signed, isTrue);
+    },
+  );
+
+  test(
+    'an unsafe cache redirect cannot be retried by the native player',
+    () async {
+      const origin = 'http://api.invalid';
+      await StorageService.setString('server_host', origin);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      var requests = 0;
+      server.listen((request) async {
+        requests++;
+        final response = request.response;
+        if (request.uri.path == '/start') {
+          response.statusCode = 302;
+          response.headers.set(
+            'location',
+            'http://cdn.invalid/audio?copy=$session',
+          );
+        }
+        await response.close();
+      });
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final load = service.updateQueue([
+          AudioTrack(
+            id: 'clip',
+            title: 'clip',
+            url: '$origin/start?token=$session',
+            hash: marker(),
+          ),
+        ]);
+        await expectLater(load, throwsStateError);
+      }, _Loopback(server.port));
+      expect(requests, 1);
+      expect(player.received == null, isTrue);
+    },
+  );
+
+  test(
+    'a provider referer cannot relay app credentials to the player',
+    () async {
+      final player = _Player();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      final load = service.updateQueue([
+        AudioTrack(
+          id: 'clip',
+          title: 'clip',
+          url: 'https://media.invalid/live.m3u8',
+          playbackHeaders: {'Referer': '$authOrigin/page?token=$session'},
+        ),
+      ]);
+      await expectLater(load, throwsStateError);
+      expect(player.received == null, isTrue);
+    },
+  );
+
   for (final preload in [false, true]) {
     for (final route in [
       'same',
@@ -328,6 +455,7 @@ void main() {
       'downgrade',
       'redirect',
       'echo',
+      'nested echo',
       'loop',
       'invalid',
     ]) {
@@ -352,7 +480,12 @@ void main() {
         };
         final authenticated = start == origin && route != 'downgrade';
         final url = '$start/start?${authenticated ? "token=$session" : signed}';
-        final invalid = ['echo', 'loop', 'invalid'].contains(route);
+        final invalid = [
+          'echo',
+          'nested echo',
+          'loop',
+          'invalid',
+        ].contains(route);
         server.listen((request) async {
           final headers = request.headers;
           seen.add((
@@ -368,6 +501,7 @@ void main() {
             response.statusCode = 302;
             response.headers.set('location', switch (route) {
               'echo' => '$cdn/end?forward=$session',
+              'nested echo' => '$cdn/end?from=${Uri.encodeQueryComponent(url)}',
               'loop' => request.uri.toString(),
               'invalid' => 'file:///invalid',
               _ => '/same',

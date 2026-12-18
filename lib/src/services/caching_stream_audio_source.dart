@@ -20,8 +20,22 @@ class CachingStreamAudioSource extends StreamAudioSource {
   final Map<String, String> headers;
   final String? contentTypeOverride;
 
+  // just_audio turns request failures into a generic proxy error. Remember
+  // policy rejections so the player cannot bypass them by retrying natively.
+  bool _redirectRejected = false;
+  bool get redirectRejected => _redirectRejected;
+
   @override
   Future<StreamAudioResponse> request([int? start, int? end]) async {
+    try {
+      return await _request(start, end);
+    } catch (error) {
+      // The proxy prints the thrown exception, including any attached URI.
+      throw HttpException('Audio stream failed (${error.runtimeType})');
+    }
+  }
+
+  Future<StreamAudioResponse> _request(int? start, int? end) async {
     final resolvedStart = start ?? 0;
     final chain = PlaybackRequest(uri.toString(), headers);
     chain.headers.removeWhere((name, _) =>
@@ -42,7 +56,12 @@ class CachingStreamAudioSource extends StreamAudioSource {
         chain.headers.forEach(request.headers.set);
         final result = await request.close();
         if (PlaybackRequest.redirects.contains(result.statusCode)) {
-          chain.redirect(result.headers[HttpHeaders.locationHeader]);
+          try {
+            chain.redirect(result.headers[HttpHeaders.locationHeader]);
+          } catch (_) {
+            _redirectRejected = true;
+            rethrow;
+          }
           await result.drain<void>();
           continue;
         }
@@ -76,7 +95,10 @@ class CachingStreamAudioSource extends StreamAudioSource {
           }
           await controller.close();
         } catch (error, stackTrace) {
-          controller.addError(error, stackTrace);
+          controller.addError(
+            HttpException('Audio read failed (${error.runtimeType})'),
+            stackTrace,
+          );
           await controller.close();
         } finally {
           client.close();
@@ -117,7 +139,10 @@ class CachingStreamAudioSource extends StreamAudioSource {
       } catch (error, stackTrace) {
         await raf.close();
         await CacheService.resetAudioCachePartial(hash);
-        controller.addError(error, stackTrace);
+        controller.addError(
+          HttpException('Audio read failed (${error.runtimeType})'),
+          stackTrace,
+        );
         await controller.close();
       } finally {
         client.close();

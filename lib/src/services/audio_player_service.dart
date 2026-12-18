@@ -526,9 +526,10 @@ class AudioPlayerService {
         }
 
         if (!loaded) {
+          CachingStreamAudioSource? source;
           try {
             await CacheService.resetAudioCachePartial(track.hash!);
-            final source = CachingStreamAudioSource(
+            source = CachingStreamAudioSource(
               uri: Uri.parse(streamUrl),
               hash: track.hash!,
               headers: track.playbackHeaders,
@@ -538,6 +539,7 @@ class AudioPlayerService {
             _log.captureOutput('[Audio] Streaming with cache');
             loaded = true;
           } catch (error) {
+            if (source?.redirectRejected == true) rethrow;
             _log.captureOutput('[Audio] Cache stream failed: ${error.runtimeType}');
           }
         }
@@ -546,7 +548,9 @@ class AudioPlayerService {
       if (!loaded) {
         var streamUrl = fallbackStreamUrl ?? track.url;
         if (localPath == null &&
-            (streamUrl.contains('?') || track.playbackHeaders.isNotEmpty)) {
+            (track.hash != null ||
+                streamUrl.contains('?') ||
+                track.playbackHeaders.isNotEmpty)) {
           streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
         }
         try {

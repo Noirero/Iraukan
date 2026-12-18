@@ -35,15 +35,19 @@ class PlaybackRequest {
 
   void _checkCredentials(Uri target) {
     if (target.origin == _server?.origin) return;
-    final values = target.queryParametersAll.values.expand((values) => values);
+    // A redirect can embed the original signed URL inside a query value.
+    // Inspect decoded components, but never rebuild the provider's URL.
+    final values = [
+      ...target.pathSegments,
+      ...target.queryParametersAll.values.expand((values) => values),
+      ...headers.values,
+    ];
     for (final secret in [_token, _cookie]) {
-      if (secret != null &&
-          secret.isNotEmpty &&
-          (values.contains(secret) ||
-              target.pathSegments.contains(secret) ||
-              headers.values.any(
-                (value) => value == secret || value == 'Bearer $secret',
-              ))) {
+      if (secret == null || secret.isEmpty) continue;
+      final encoded = Uri.encodeQueryComponent(secret);
+      if (values.any(
+        (value) => value.contains(secret) || value.contains(encoded),
+      )) {
         throw const HttpException('Unsafe audio destination');
       }
     }
