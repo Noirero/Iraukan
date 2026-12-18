@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'log_export_redactor.dart';
 
 enum LogLevel { debug, info, warning, error }
 
@@ -39,6 +40,8 @@ class LogEntry {
     final tagStr = tag != null ? '[$tag] ' : '';
     return '$time [$levelLabel] $tagStr$message';
   }
+
+  String formatForExport() => redactLogForExport(format());
 }
 
 class LogService {
@@ -163,32 +166,27 @@ class LogService {
     buffer.writeln('Entries: ${_logs.length}');
     buffer.writeln('');
     for (final entry in _logs) {
-      buffer.writeln(entry.format());
+      buffer.writeln(entry.formatForExport());
     }
     return buffer.toString();
   }
 
   Future<String> exportToFile([String? outputPath]) async {
-    final timestamp =
-        DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
-    final fileName = 'kikoflu_log_$timestamp.txt';
-
-    if (outputPath != null) {
-      final file = File(outputPath);
-      await file.writeAsString(exportAsText());
+    try {
+      final content = exportAsText();
+      final file = File(outputPath ??
+          p.join((await getApplicationDocumentsDirectory()).path, exportFileName));
+      await file.writeAsString(content, flush: true);
       return file.path;
+    } catch (_) {
+      throw StateError('Log export failed');
     }
-
-    final dir = await getApplicationDocumentsDirectory();
-    final file = File(p.join(dir.path, fileName));
-    await file.writeAsString(exportAsText());
-    return file.path;
   }
 
   /// 生成默认导出文件名
   String get exportFileName {
     final timestamp =
-        DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
+        DateTime.now().toIso8601String().replaceAll(':', '-');
     return 'kikoflu_log_$timestamp.txt';
   }
 }

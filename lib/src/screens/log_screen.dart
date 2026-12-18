@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import '../services/log_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../utils/snackbar_util.dart';
@@ -22,6 +26,7 @@ class _LogScreenState extends State<LogScreen> {
   String _searchQuery = '';
   bool _autoScroll = true;
   bool _isSearching = false;
+  bool _exporting = false;
   final TextEditingController _searchController = TextEditingController();
   static const int _maxDisplayLogs = 2000;
 
@@ -85,7 +90,7 @@ class _LogScreenState extends State<LogScreen> {
   Future<void> _handleLogAction(String action, S l10n) async {
     switch (action) {
       case 'copy':
-        await _copyLogs(l10n);
+        await _copyLog(context, LogService.instance.exportAsText);
         break;
       case 'export':
         await _exportLogs(l10n);
@@ -97,43 +102,48 @@ class _LogScreenState extends State<LogScreen> {
     }
   }
 
-  Future<void> _copyLogs(S l10n) async {
-    await Clipboard.setData(
-      ClipboardData(text: LogService.instance.exportAsText()),
-    );
-    if (!mounted) return;
-    SnackBarUtil.showSuccess(context, l10n.logCopied);
-  }
-
   Future<void> _exportLogs(S l10n) async {
+    if (_exporting) return;
+    _exporting = true;
     try {
       final logService = LogService.instance;
-      final content = logService.exportAsText();
+      final bytes = Uint8List.fromList(utf8.encode(logService.exportAsText()));
       final fileName = logService.exportFileName;
-
-      if (Platform.isIOS) {
-        final result = await FilePicker.platform.saveFile(
-          dialogTitle: l10n.logExport,
-          fileName: fileName,
-          bytes: Uint8List.fromList(content.codeUnits),
-        );
-        if (!mounted || result == null) return;
-        SnackBarUtil.showSuccess(context, l10n.logExported(result));
-        return;
+      final ios = defaultTargetPlatform == TargetPlatform.iOS;
+      final mobile = ios || defaultTargetPlatform == TargetPlatform.android;
+      File? staged;
+      if (ios) {
+        // On iOS file_picker stages the bytes in the app's Documents folder.
+        final documents = await getApplicationDocumentsDirectory();
+        if (!mounted) return;
+        staged = File(p.join(documents.path, fileName));
+        if (await staged.exists()) throw StateError('Export name already exists');
       }
 
-      final result = await FilePicker.platform.saveFile(
-        dialogTitle: l10n.logExport,
-        fileName: fileName,
-      );
+      String? result;
+      try {
+        if (!mounted) return;
+        result = await FilePicker.platform.saveFile(
+          dialogTitle: l10n.logExport,
+          fileName: fileName,
+          bytes: mobile ? bytes : null,
+        );
+      } finally {
+        // The plugin does not remove its staging file when no file is exported.
+        if (result == null && staged != null && await staged.exists()) {
+          await staged.delete();
+        }
+      }
       if (result == null) return;
 
-      await File(result).writeAsString(content);
+      if (!mobile) await File(result).writeAsBytes(bytes, flush: true);
       if (!mounted) return;
-      SnackBarUtil.showSuccess(context, l10n.logExported(result));
-    } catch (e) {
+      SnackBarUtil.showSuccess(context, l10n.saveSuccess);
+    } catch (_) {
       if (!mounted) return;
-      SnackBarUtil.showError(context, e.toString());
+      SnackBarUtil.showError(context, l10n.exportFailed(l10n.unknownError));
+    } finally {
+      _exporting = false;
     }
   }
 
@@ -336,10 +346,7 @@ class _LogEntryTile extends StatelessWidget {
         '${entry.timestamp.second.toString().padLeft(2, '0')}';
 
     return InkWell(
-      onLongPress: () {
-        Clipboard.setData(ClipboardData(text: entry.format()));
-        SnackBarUtil.showSuccess(context, S.of(context).logCopied);
-      },
+      onLongPress: () => _copyLog(context, entry.formatForExport),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
         child: Row(
@@ -400,5 +407,20 @@ class _LogEntryTile extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+Future<void> _copyLog(BuildContext context, String Function() format) async {
+  final l10n = S.of(context);
+  try {
+    await Clipboard.setData(ClipboardData(text: format()));
+    if (context.mounted) SnackBarUtil.showSuccess(context, l10n.logCopied);
+  } catch (_) {
+    if (context.mounted) {
+      SnackBarUtil.showError(
+        context,
+        l10n.operationFailedWithError(l10n.unknownError),
+      );
+    }
   }
 }
