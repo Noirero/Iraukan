@@ -115,7 +115,7 @@ class StorageService {
       try {
         return jsonDecode(jsonString) as Map<String, dynamic>;
       } catch (e) {
-        logOutput('Error decoding JSON for key $key: $e');
+        logOutput('Error decoding stored JSON: ${e.runtimeType}');
         return null;
       }
     }

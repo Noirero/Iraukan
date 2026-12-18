@@ -103,7 +103,13 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
     final imageProvider = NetworkImage(imageUrl);
 
     try {
-      await precacheImage(imageProvider, context);
+      await precacheImage(
+        imageProvider,
+        context,
+        // Flutter's default error report can include the signed cover URL.
+        onError: (error, _) =>
+            debugPrint('HD image preload failed: ${error.runtimeType}'),
+      );
       if (mounted) {
         setState(() {
           _hdImageProvider = imageProvider;
@@ -111,7 +117,7 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
         });
       }
     } catch (e) {
-      debugPrint('HD image preload failed: $e');
+      debugPrint('HD image preload failed: ${e.runtimeType}');
     }
   }
 

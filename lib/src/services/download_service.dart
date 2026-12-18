@@ -394,7 +394,7 @@ class DownloadService {
         );
       }
     } catch (e) {
-      _log.error('保存作品元数据失败: $e', tag: 'Download');
+      _log.error('保存作品元数据失败: ${e.runtimeType}', tag: 'Download');
     }
   }
 
@@ -419,7 +419,7 @@ class DownloadService {
       ).writeAsString(jsonEncode(updatedMetadata), flush: true);
       _log.debug('已更新作品封面元数据: workId=$workId', tag: 'Download');
     } catch (e) {
-      _log.error('更新作品封面元数据失败: $e', tag: 'Download');
+      _log.error('更新作品封面元数据失败: ${e.runtimeType}', tag: 'Download');
     }
   }
 
@@ -469,7 +469,7 @@ class DownloadService {
         tag: 'Download',
       );
     } catch (e) {
-      _log.error('读取作品元数据失败: $e', tag: 'Download');
+      _log.error('读取作品元数据失败: ${e.runtimeType}', tag: 'Download');
     }
     return null;
   }
@@ -819,14 +819,14 @@ class DownloadService {
     } catch (e) {
       // _startDownload normally records its own failures. This also covers
       // setup errors that occur before its main try/catch block.
-      _log.error('下载任务异常退出: taskId=$taskId, error=$e', tag: 'Download');
+      _log.error('下载任务异常退出: ${e.runtimeType}', tag: 'Download');
       final task = _tasks.cast<DownloadTask?>().firstWhere(
         (candidate) => candidate?.id == taskId,
         orElse: () => null,
       );
       if (task?.status == DownloadStatus.downloading) {
         _updateTask(
-          task!.copyWith(status: DownloadStatus.failed, error: e.toString()),
+          task!.copyWith(status: DownloadStatus.failed, error: e.runtimeType.toString()),
           immediate: true,
         );
       }
@@ -1039,18 +1039,6 @@ class DownloadService {
             immediate: true,
           );
         }
-      } else if (e is PathNotFoundException) {
-        _log.error(
-          '路径不存在: ${task.fileName}, filePath=$filePath, error=$e',
-          tag: 'Download',
-        );
-        _markTaskFailedIfCurrent(task.id, e);
-      } else if (e is FileSystemException) {
-        _log.error(
-          '文件系统错误: ${task.fileName}, filePath=$filePath, error=$e',
-          tag: 'Download',
-        );
-        _markTaskFailedIfCurrent(task.id, e);
       } else if (e is DioException) {
         if (cancelToken.isCancelled) return;
         // A network interface can come up before DNS or the account does.
@@ -1069,7 +1057,7 @@ class DownloadService {
               : 'HTTP ${e.response!.statusCode}');
         }
       } else {
-        _log.error('下载失败: ${task.fileName}, ${e.runtimeType}', tag: 'Download');
+        _log.error('下载失败: workId=${task.workId}, ${e.runtimeType}', tag: 'Download');
         _markTaskFailedIfCurrent(task.id, e.runtimeType);
       }
     } finally {
@@ -1469,7 +1457,7 @@ class DownloadService {
 
         _log.info('作品升级成功: RJ$workId', tag: 'Download');
       } catch (e) {
-        _log.warning('在线补全作品元数据失败，改用本地基础元数据 RJ$workId: $e', tag: 'Download');
+        _log.warning('在线补全作品元数据失败，改用本地基础元数据 RJ$workId: ${e.runtimeType}', tag: 'Download');
         try {
           final importedMetadata = await _localMetadataService
               .loadImportedMetadata(workDir: workDir, workId: workId);
@@ -1484,7 +1472,7 @@ class DownloadService {
           _log.info('已生成本地作品基础元数据: RJ$workId', tag: 'Download');
         } catch (fallbackError) {
           _log.error(
-            '生成本地作品基础元数据失败 RJ$workId: $fallbackError',
+            '生成本地作品基础元数据失败 RJ$workId: ${fallbackError.runtimeType}',
             tag: 'Download',
           );
         }
@@ -1630,7 +1618,7 @@ class DownloadService {
             jsonDecode(await metadataFile.readAsString())
                 as Map<String, dynamic>;
       } catch (e) {
-        _log.error('读取元数据失败: RJ$workId, $e', tag: 'Download');
+        _log.error('读取元数据失败: RJ$workId, ${e.runtimeType}', tag: 'Download');
       }
     }
 
@@ -2054,7 +2042,7 @@ class DownloadService {
       final tasksJson = jsonEncode(_tasks.map((t) => t.toJson()).toList());
       await prefs.setString(_tasksKey, tasksJson);
     } catch (e) {
-      _log.error('保存下载任务失败: $e', tag: 'Download');
+      _log.error('保存下载任务失败: ${e.runtimeType}', tag: 'Download');
     }
   }
 

@@ -93,17 +93,13 @@ class AuthNotifier extends StateNotifier<AuthState> {
       final host = StorageService.getString('server_host');
       final userJson = StorageService.getMap('current_user');
 
-      _log.captureOutput(
-          '[Auth] Stored token: ${token != null ? "exists" : "null"}');
-      _log.captureOutput('[Auth] Stored host: $host');
-
       if (token != null && host != null) {
         _apiService.init(token, host);
 
         User? user;
         if (userJson != null) {
           user = User.fromJson(userJson);
-          _log.captureOutput('[Auth] Loaded user from storage: ${user.name}');
+          _log.captureOutput('[Auth] Loaded user from storage');
         }
 
         state = state.copyWith(
@@ -121,7 +117,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
               '[Auth] Token is valid, user logged in successfully');
           return; // Token is valid, we're done
         } catch (e) {
-          _log.captureOutput('[Auth] Token validation failed: $e');
+          _log.captureOutput('[Auth] Token validation failed: ${e.runtimeType}');
           // Token is invalid, try to re-login with saved account
         }
       }
@@ -132,8 +128,6 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
       if (activeAccount != null) {
         // Silently re-login with saved credentials
-        _log.captureOutput(
-            '[Auth] Found active account in database: ${activeAccount.username}');
         _log.captureOutput('[Auth] Re-logging in with saved account...');
 
         _apiService.init('', activeAccount.host);
@@ -187,7 +181,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       _log.captureOutput('[Auth] No valid authentication found, logging out');
       await logout();
     } catch (e) {
-      _log.captureOutput('[Auth] Failed to load saved auth: $e');
+      _log.captureOutput('[Auth] Failed to load saved auth: ${e.runtimeType}');
 
       // 在异常情况下，也尝试检查是否有缓存账户
       try {
@@ -217,7 +211,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
           return;
         }
       } catch (dbError) {
-        _log.captureOutput('[Auth] Failed to check database: $dbError');
+        _log.captureOutput('[Auth] Failed to check database: ${dbError.runtimeType}');
       }
 
       await logout();
@@ -246,8 +240,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
     }
 
     try {
-      _log.captureOutput(
-          '[Auth] Login attempt - username: $username, host: $host, silent: $silent');
+      _log.captureOutput('[Auth] Login attempt');
 
       // 删除主机地址末尾的斜杠，以免请求资源时出现地址错误
       if (host.endsWith("/")) {
@@ -281,8 +274,6 @@ class AuthNotifier extends StateNotifier<AuthState> {
           normalizedHost = 'https://$host';
         }
       }
-
-      _log.captureOutput('[Auth] Normalized host: $normalizedHost');
 
       // Update API service with real token and normalized host
       _apiService.init(token, normalizedHost);
@@ -361,7 +352,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
         }
         _log.captureOutput('[Auth] Account saved to database');
       } catch (e) {
-        _log.captureOutput('[Auth] Failed to save account to database: $e');
+        _log.captureOutput('[Auth] Failed to save account to database: ${e.runtimeType}');
       }
 
       state = state.copyWith(
@@ -375,7 +366,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       _log.captureOutput('[Auth] Login completed, state updated');
       return true;
     } catch (e) {
-      _log.captureOutput('[Auth] Login error: $e');
+      _log.captureOutput('[Auth] Login error: ${e.runtimeType}');
 
       if (!silent) {
         state = state.copyWith(
@@ -475,7 +466,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
         _log.captureOutput('[Auth] Registered account saved to database');
       } catch (e) {
         _log.captureOutput(
-            '[Auth] Failed to save registered account to database: $e');
+            '[Auth] Failed to save registered account to database: ${e.runtimeType}');
       }
 
       state = state.copyWith(
@@ -532,7 +523,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
       state = state.copyWith(currentUser: user);
     } catch (e) {
-      _log.captureOutput('Failed to refresh user info: $e');
+      _log.captureOutput('Failed to refresh user info: ${e.runtimeType}');
       // Rethrow the exception so caller can handle it
       rethrow;
     }
@@ -576,7 +567,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       await StorageService.remove('current_user');
       await StorageService.remove('server_cookie');
     } catch (e) {
-      _log.captureOutput('Failed to clear storage: $e');
+      _log.captureOutput('Failed to clear storage: ${e.runtimeType}');
     }
 
     // Return to a fully usable anonymous session instead of an unconfigured
@@ -591,8 +582,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
     final serverCookie = user.serverCookie;
 
     if (token != null && host != null) {
-      _log.captureOutput(
-          '[Auth] Switching user - username: ${user.name}, host: $host');
+      _log.captureOutput('[Auth] Switching user');
 
       if (serverCookie != null && serverCookie.isNotEmpty) {
         await StorageService.setString('server_cookie', serverCookie);

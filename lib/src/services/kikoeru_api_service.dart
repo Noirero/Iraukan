@@ -10,7 +10,7 @@ import 'log_service.dart';
 
 final _log = LogService.instance;
 
-void _logOutput(Object? object) => _log.captureOutput(object.toString());
+void _logOutput(String message) => _log.captureOutput(message);
 
 class KikoeruApiService {
   static const String remoteHost = ServerUtils.defaultRemoteHost;
@@ -65,14 +65,21 @@ class KikoeruApiService {
           options.receiveTimeout = const Duration(seconds: 15);
           handler.next(options);
         },
+        // Log only protocol metadata. Even a URI or exception message can
+        // contain credentials, and LogService entries are exportable.
+        onResponse: (response, handler) {
+          _log.debug('${response.requestOptions.method} ${response.statusCode}',
+              tag: 'API');
+          handler.next(response);
+        },
         onError: (error, handler) async {
-          // Handle errors globally
-          _logOutput('API Error: ${error.message}');
+          final reason = error.response?.statusCode ?? error.type.name;
+          _log.error('${error.requestOptions.method} $reason', tag: 'API');
 
           // 自动重试连接超时错误（仅重试一次）
           if (error.type == DioExceptionType.connectionTimeout &&
               error.requestOptions.extra['retried'] != true) {
-            _logOutput('Connection timeout detected, retrying once...');
+            _logOutput('[API] Connection timeout, retrying once');
 
             // 标记已重试，避免无限循环
             error.requestOptions.extra['retried'] = true;
@@ -88,17 +95,6 @@ class KikoeruApiService {
           }
 
           handler.next(error);
-        },
-      ),
-    );
-
-    _dio.interceptors.add(
-      LogInterceptor(
-        requestBody: true,
-        responseBody: true,
-        logPrint: (object) {
-          // Custom logging if needed
-          _logOutput(object);
         },
       ),
     );
@@ -121,8 +117,7 @@ class KikoeruApiService {
     }
     _dio.options.baseUrl = _host!;
 
-    _logOutput(
-        '[API] Initialized - host: $_host, token: ${token.isEmpty ? "empty" : "exists (${token.length} chars)"}');
+    _logOutput('[API] Initialized');
   }
 
   // Setters for configuration
@@ -162,7 +157,7 @@ class KikoeruApiService {
       );
       return true;
     } catch (e) {
-      _logOutput('Host connection test failed for $host: $e');
+      _logOutput('[API] Host connection test failed: ${e.runtimeType}');
       return false;
     }
   }
@@ -366,7 +361,7 @@ class KikoeruApiService {
         }
       } catch (e) {
         // If getting recommender fails, use default UUID
-        _logOutput('Failed to get recommender, using default: $e');
+        _logOutput('[API] Failed to get recommender, using default: ${e.runtimeType}');
       }
 
       // Step 2: Register with recommender UUID
@@ -1095,7 +1090,7 @@ class KikoeruApiService {
                 );
                 condition['d'] = tag.id;
               } catch (e) {
-                _logOutput('[API] Failed to resolve tag ID for "$name": $e');
+                _logOutput('[API] Failed to resolve tag ID: ${e.runtimeType}');
                 // Fallback to text search if tag not found
                 condition['t'] = 1;
                 condition['d'] = name;
@@ -1411,8 +1406,6 @@ class KikoeruApiService {
     int? rating,
     String? reviewText,
   }) async {
-    _logOutput(
-        '[API] 更新评论状态: workId=$workId, progress=$progress, rating=$rating, reviewText=${reviewText != null ? "exists" : "null"}');
     try {
       final data = <String, dynamic>{
         'work_id': workId,
