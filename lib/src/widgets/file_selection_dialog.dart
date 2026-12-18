@@ -3,13 +3,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/app_localizations.dart';
 import '../models/download_task.dart';
 import '../models/work.dart';
-import '../services/download_file_path_service.dart';
+import '../services/offline_package_service.dart';
 import '../services/download_service.dart';
 import '../utils/string_utils.dart';
 import '../utils/file_icon_utils.dart';
 import '../utils/snackbar_util.dart';
 import '../providers/auth_provider.dart';
 import 'responsive_dialog.dart';
+import 'work_detail/work_download_actions_button.dart';
 
 class FileSelectionDialog extends ConsumerStatefulWidget {
   final Work work;
@@ -24,8 +25,7 @@ class FileSelectionDialog extends ConsumerStatefulWidget {
 class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
   final Map<String, bool> _selectedFiles = {}; // hash -> selected
   final Map<String, bool> _downloadedFiles = {}; // hash -> downloaded
-  final Map<String, bool> _queuedFiles =
-      {}; // hash -> pending/downloading/paused
+  final Map<String, DownloadStatus> _queuedFiles = {};
   final Set<String> _expandedFolders = {}; // 展开的文件夹路径
   bool _isCheckingDownloads = true;
   bool _isSubmitting = false;
@@ -43,7 +43,6 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
         if (file.type == 'file' && file.hash != null) {
           _selectedFiles[file.hash!] = false;
           _downloadedFiles[file.hash!] = false;
-          _queuedFiles[file.hash!] = false;
         }
         if (file.children != null) {
           processChildren(file.children!);
@@ -60,16 +59,12 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
   Future<void> _checkDownloadedFiles() async {
     final downloadService = DownloadService.instance;
     final workTasks = await downloadService.getWorkTasks(widget.work.id);
-    final queuedHashes = workTasks
-        .where(
-          (task) =>
-              task.hash != null &&
-              (task.status == DownloadStatus.pending ||
-                  task.status == DownloadStatus.downloading ||
-                  task.status == DownloadStatus.paused),
-        )
-        .map((task) => task.hash!)
-        .toSet();
+    for (final task in workTasks) {
+      if (task.hash != null && task.status != DownloadStatus.failed &&
+          task.status != DownloadStatus.completed) {
+        _queuedFiles[task.hash!.trim()] = task.status;
+      }
+    }
 
     // 创建副本以避免并发修改错误
     final hashesToCheck = List<String>.from(_downloadedFiles.keys);
@@ -81,8 +76,6 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
       );
       if (filePath != null) {
         _downloadedFiles[hash] = true;
-      } else if (queuedHashes.contains(hash)) {
-        _queuedFiles[hash] = true;
       }
     }
 
@@ -94,7 +87,8 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
   }
 
   bool _isUnavailable(String hash) {
-    return (_downloadedFiles[hash] ?? false) || (_queuedFiles[hash] ?? false);
+    return hash.trim().isEmpty || (_downloadedFiles[hash] ?? false) ||
+        _queuedFiles.containsKey(hash.trim());
   }
 
   // 生成文件/文件夹的唯一路径
@@ -219,41 +213,13 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
     }
   }
 
-  // 获取选中的文件及其相对路径
-  Map<AudioFile, String> _getSelectedFilesWithPaths() {
-    final selected = <AudioFile, String>{};
-
-    void processChildren(List<AudioFile> children, String parentPath) {
-      for (final file in children) {
-        if (file.type == 'file') {
-          if (_selectedFiles[file.hash ?? ''] ?? false) {
-            selected[file] = parentPath;
-          }
-        } else if (file.children != null) {
-          // 文件夹，递归处理子项
-          final folderPath = parentPath.isEmpty
-              ? file.title
-              : '$parentPath/${file.title}';
-          processChildren(file.children!, folderPath);
-        }
-      }
-    }
-
-    if (widget.work.children != null) {
-      processChildren(widget.work.children!, '');
-    }
-
-    return selected;
-  }
-
-  List<AudioFile> _getSelectedFiles() {
-    return _getSelectedFilesWithPaths().keys.toList();
-  }
+  Set<String> _getSelectedFiles() =>
+      _selectedFiles.keys.where((hash) => _selectedFiles[hash]!).toSet();
 
   Future<void> _startDownload() async {
     if (_isSubmitting) return;
-    final selectedFilesWithPaths = _getSelectedFilesWithPaths();
-    if (selectedFilesWithPaths.isEmpty) {
+    final selected = _getSelectedFiles();
+    if (selected.isEmpty) {
       if (mounted) {
         SnackBarUtil.showWarning(context, S.of(context).selectAtLeastOneFile);
       }
@@ -262,106 +228,23 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
 
     setState(() => _isSubmitting = true);
 
-    final downloadService = DownloadService.instance;
-
     // 获取封面URL
     final authState = ref.read(authProvider);
     final host = authState.host ?? '';
     final token = authState.token ?? '';
     final coverUrl = widget.work.getCoverImageUrl(host, token: token);
 
-    // 保存作品元数据用于离线预览，包含完整文件树
-    final workJson = widget.work.toJson();
-    // 保留 children 字段用于离线文件浏览
-    final workMetadata = Map<String, dynamic>.from(workJson);
-    final children = workMetadata['children'];
-    final annotatedChildren = children is List
-        ? DownloadFilePathService.annotateFileTreeWithLocalPaths(
-            List<dynamic>.from(children),
-          )
-        : const <dynamic>[];
-    if (annotatedChildren.isNotEmpty) {
-      workMetadata['children'] = annotatedChildren;
-    }
-    final localPathsByHash = DownloadFilePathService.localRelativePathsByHash(
-      annotatedChildren,
-    );
-
     try {
-      for (final entry in selectedFilesWithPaths.entries) {
-        final file = entry.key;
-        final relativePath = entry.value;
-
-        // 构建完整的文件名（包含路径）
-        final fullFileName = relativePath.isEmpty
-            ? file.title
-            : '$relativePath/${file.title}';
-        final localFileName = file.hash != null
-            ? localPathsByHash[file.hash!]
-            : null;
-
-        // 处理下载 URL
-        String downloadUrl = file.mediaDownloadUrl ?? '';
-        if (downloadUrl.isNotEmpty) {
-          // 如果是相对路径，拼接 Host
-          if (downloadUrl.startsWith('/') && host.isNotEmpty) {
-            String normalizedHost = host;
-            if (!host.startsWith('http://') && !host.startsWith('https://')) {
-              if (host.contains('localhost') ||
-                  host.startsWith('127.0.0.1') ||
-                  host.startsWith('192.168.')) {
-                normalizedHost = 'http://$host';
-              } else {
-                normalizedHost = 'https://$host';
-              }
-            }
-            downloadUrl = '$normalizedHost$downloadUrl';
-          }
-
-          // 如果 URL 中没有 token 且 token 存在，追加 token
-          if (token.isNotEmpty && !downloadUrl.contains('token=')) {
-            if (downloadUrl.contains('?')) {
-              downloadUrl = '$downloadUrl&token=$token';
-            } else {
-              downloadUrl = '$downloadUrl?token=$token';
-            }
-          }
-        } else if (host.isNotEmpty && file.hash != null) {
-          // 如果没有 mediaDownloadUrl，尝试构造默认下载链接
-          String normalizedHost = host;
-          if (!host.startsWith('http://') && !host.startsWith('https://')) {
-            if (host.contains('localhost') ||
-                host.startsWith('127.0.0.1') ||
-                host.startsWith('192.168.')) {
-              normalizedHost = 'http://$host';
-            } else {
-              normalizedHost = 'https://$host';
-            }
-          }
-          downloadUrl =
-              '$normalizedHost/api/media/download/${file.hash}/${Uri.encodeComponent(file.title)}?token=$token';
-        }
-
-        await downloadService.addTask(
-          workId: widget.work.id,
-          workTitle: widget.work.title,
-          fileName: localFileName ?? fullFileName, // 使用包含路径的本地文件名
-          downloadUrl: downloadUrl,
-          hash: file.hash,
-          totalBytes: file.size,
-          workMetadata: workMetadata,
-          coverUrl: coverUrl,
-        );
-      }
-
+      final result = await OfflinePackageService.instance.makeAvailableOffline(
+        work: widget.work,
+        selectedHashes: selected,
+        host: host,
+        token: token,
+        coverUrl: coverUrl,
+      );
       if (mounted) {
+        showDownloadFeedback(context, result);
         Navigator.of(context).pop();
-        SnackBarUtil.showSuccess(
-          context,
-          S
-              .of(context)
-              .addedNFilesToDownloadQueue(selectedFilesWithPaths.length),
-        );
       }
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
@@ -606,8 +489,9 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
         // 文件行
         final hash = file.hash ?? '';
         final isDownloaded = _downloadedFiles[hash] ?? false;
-        final isQueued = _queuedFiles[hash] ?? false;
-        final isUnavailable = isDownloaded || isQueued;
+        final status = _queuedFiles[hash.trim()];
+        final isUnavailable = _isUnavailable(hash);
+        final id = Localizations.localeOf(context).languageCode == 'id';
         final isSelected = _selectedFiles[hash] ?? false;
 
         widgets.add(
@@ -681,7 +565,12 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
                                 child: Text(
                                   isDownloaded
                                       ? S.of(context).downloaded
-                                      : S.of(context).downloadStatusPending,
+                                      : switch (status) {
+                                          DownloadStatus.paused => S.of(context).downloadStatusPaused,
+                                          DownloadStatus.downloading => S.of(context).downloadStatusDownloading,
+                                          DownloadStatus.pending => S.of(context).downloadStatusPending,
+                                          _ => id ? 'Tidak tersedia' : 'Unavailable',
+                                        },
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: isDownloaded
                                         ? Colors.green[700]
@@ -693,6 +582,8 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
                             ],
                           ],
                         ),
+                        if (status == DownloadStatus.paused)
+                          Text(id ? 'Lanjutkan di Unduhan' : 'Resume in Downloads'),
                         if (file.size != null) ...[
                           const SizedBox(height: 2),
                           Text(

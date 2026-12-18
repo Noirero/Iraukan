@@ -332,24 +332,7 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
       );
       if (!mounted) return;
 
-      final isIndonesian = Localizations.localeOf(context).languageCode == 'id';
-      if (result.queued > 0) {
-        SnackBarUtil.showSuccess(
-          context,
-          isIndonesian
-              ? '${result.queued} file ditambahkan ke antrean offline.'
-              : '${result.queued} files added to the offline queue.',
-          duration: const Duration(seconds: 3),
-        );
-      } else {
-        SnackBarUtil.showInfo(
-          context,
-          isIndonesian
-              ? 'Karya ini sudah tersedia atau sedang disiapkan untuk offline.'
-              : 'This work is already available or being prepared for offline use.',
-          duration: const Duration(seconds: 3),
-        );
-      }
+      showDownloadFeedback(context, result);
     } catch (e) {
       if (!mounted) return;
       final isIndonesian = Localizations.localeOf(context).languageCode == 'id';

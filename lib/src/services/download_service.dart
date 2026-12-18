@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import '../models/download_task.dart';
 import '../utils/file_icon_utils.dart';
+import 'audio_file_url_resolver.dart';
 import 'cache_service.dart';
 import 'storage_service.dart';
 import 'kikoeru_api_service.dart';
@@ -16,17 +18,30 @@ import 'log_service.dart';
 
 final _log = LogService.instance;
 
+enum EnqueueResult {
+  added, retried, pending, downloading, available, paused, unavailable;
+
+  bool get queued => this == added || this == retried;
+}
+
 class DownloadService {
   static DownloadService? _instance;
   static DownloadService get instance => _instance ??= DownloadService._();
 
   DownloadService._();
 
+  @visibleForTesting
+  static DownloadService resetForTesting(HttpClientAdapter adapter) {
+    final service = DownloadService._();
+    service._dio.httpClientAdapter = adapter;
+    return _instance = service;
+  }
+
   final Map<String, CancelToken> _cancelTokens = {};
   final Map<String, Future<void>> _runningDownloads = {};
   // Prevent two rapid addTask calls for the same file from both passing the
   // duplicate check while either call is waiting on the cache/filesystem.
-  final Map<String, Future<DownloadTask>> _pendingTaskAdds = {};
+  final Map<String, Future<EnqueueResult>> _pendingTaskAdds = {};
   final StreamController<List<DownloadTask>> _tasksController =
       StreamController<List<DownloadTask>>.broadcast();
   final List<DownloadTask> _tasks = [];
@@ -39,6 +54,12 @@ class DownloadService {
   int _activeDownloadCount = 0;
   bool _isProcessingQueue = false;
   bool _isDisposing = false;
+  Future<void>? _initialization;
+  bool _initialized = false;
+  Uri? _server;
+  String _token = '';
+  final Set<String> _waitingForConnection = {};
+  final Set<String> _restoredPending = {};
 
   // 用于延迟保存任务，避免频繁 I/O 操作
   Timer? _saveTimer;
@@ -61,12 +82,16 @@ class DownloadService {
 
   static const String _tasksKey = 'download_tasks';
 
-  Future<void> initialize() async {
+  Future<void> initialize() => _initialization ??= _initialize();
+
+  Future<void> _initialize() async {
     await _loadTasks();
     // 恢复未完成的下载任务
     for (final task in _tasks) {
       if (task.status == DownloadStatus.downloading) {
         _updateTask(task.copyWith(status: DownloadStatus.paused));
+      } else if (task.status == DownloadStatus.pending) {
+        _restoredPending.add(task.id);
       }
     }
     // 启动时从硬盘完全同步任务（静默执行）
@@ -77,6 +102,52 @@ class DownloadService {
       _log.error('启动时同步失败: $e', tag: 'Download');
       // 同步失败则保持当前状态，等待用户手动刷新
     }
+    _initialized = true;
+    await _processQueue();
+  }
+
+  // Storage is loaded before Riverpod restores the optional account. A null
+  // server closes the gate during restoration, offline mode or loss of network.
+  void updateSession({required String? host, String? token}) {
+    _server = host == null || host.trim().isEmpty
+        ? null
+        : _httpUri(AudioFileUrlResolver.normalizeMediaHost(host.trim()));
+    _token = token ?? '';
+    if (_server != null) {
+      _waitingForConnection.clear();
+      unawaited(_processQueue());
+    }
+  }
+
+  static Uri? _httpUri(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !['http', 'https'].contains(uri.scheme) ||
+        uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    return uri;
+  }
+
+  Uri? _requestUri(DownloadTask task) {
+    final server = _server;
+    if (server == null) return null;
+    final url = task.downloadUrl;
+    final uri = url.startsWith('/api/media/')
+        ? server.resolve(url)
+        : _httpUri(url);
+    if (uri == null) return null;
+    final requiresToken = uri.queryParameters['token']?.isNotEmpty == true;
+    // Never replay an account URL against another server, or forward the
+    // current account's credentials to an unrelated media host.
+    if (uri.origin != server.origin) {
+      return requiresToken || uri.path.startsWith('/api/media/') ? null : uri;
+    }
+    if (requiresToken && _token.isEmpty) return null;
+    if (_token.isEmpty || (!uri.queryParameters.containsKey('token') &&
+        !uri.path.startsWith('/api/media/'))) {
+      return uri;
+    }
+    return uri.replace(queryParameters: {...uri.queryParametersAll, 'token': _token});
   }
 
   Future<Directory> _getDownloadDirectory() async {
@@ -200,8 +271,13 @@ class DownloadService {
       }
 
       // 下载图片
-      _dio.options.headers.addAll(StorageService.serverCookieHeaders);
-      await _dio.download(coverUrl, coverFile.path);
+      final uri = _httpUri(coverUrl);
+      if (uri == null || uri.origin != _server?.origin) return null;
+      await _dio.download(
+        coverUrl,
+        coverFile.path,
+        options: Options(headers: StorageService.serverCookieHeaders),
+      );
       return coverFile.path;
     } catch (e) {
       _log.error('下载封面图片失败: $e', tag: 'Download');
@@ -429,7 +505,7 @@ class DownloadService {
   }
 
   // 添加下载任务
-  Future<DownloadTask> addTask({
+  Future<EnqueueResult> addTask({
     required int workId,
     required String workTitle,
     required String fileName,
@@ -440,6 +516,10 @@ class DownloadService {
     String? coverUrl,
     String? relativePath, // 相对路径，用于按文件树组织
   }) {
+    hash = hash?.trim();
+    if (_isDisposing || hash == null || hash.isEmpty) {
+      return Future.value(EnqueueResult.unavailable);
+    }
     final safeFileName = relativePath != null && relativePath.isNotEmpty
         ? '${DownloadFilePathService.safeRelativePath(relativePath)}/'
               '${DownloadFilePathService.safePathSegment(fileName)}'
@@ -451,7 +531,13 @@ class DownloadService {
       fileName: safeFileName,
     );
     final inFlight = _pendingTaskAdds[identity];
-    if (inFlight != null) return inFlight;
+    if (inFlight != null) {
+      return inFlight.then((result) {
+        if (!result.queued) return result;
+        final current = _tasks.where((t) => t.id == identity).firstOrNull;
+        return _existingResult(current?.status);
+      });
+    }
 
     final operation = _addTaskInternal(
       workId: workId,
@@ -462,7 +548,10 @@ class DownloadService {
       totalBytes: totalBytes,
       workMetadata: workMetadata,
       coverUrl: coverUrl,
-    );
+    ).onError<FileSystemException>((error, _) {
+      _log.warning('Could not prepare local file for work $workId', tag: 'Download');
+      return EnqueueResult.unavailable;
+    });
     _pendingTaskAdds[identity] = operation;
     unawaited(
       operation.then<void>(
@@ -481,12 +570,20 @@ class DownloadService {
     return operation;
   }
 
-  Future<DownloadTask> _addTaskInternal({
+  EnqueueResult _existingResult(DownloadStatus? status) => switch (status) {
+    DownloadStatus.pending => EnqueueResult.pending,
+    DownloadStatus.downloading => EnqueueResult.downloading,
+    DownloadStatus.paused => EnqueueResult.paused,
+    DownloadStatus.completed => EnqueueResult.available,
+    _ => EnqueueResult.unavailable,
+  };
+
+  Future<EnqueueResult> _addTaskInternal({
     required int workId,
     required String workTitle,
     required String fileName,
     required String downloadUrl,
-    required String? hash,
+    required String hash,
     int? totalBytes,
     Map<String, dynamic>? workMetadata,
     String? coverUrl,
@@ -500,69 +597,55 @@ class DownloadService {
 
     if (existingTask != null) {
       if (existingTask.status == DownloadStatus.completed) {
-        // 如果任务已完成但没有元数据，更新元数据
-        if (existingTask.workMetadata == null && workMetadata != null) {
-          final updatedTask = existingTask.copyWith(workMetadata: workMetadata);
-          _updateTask(updatedTask, immediate: true);
-          // 保存元数据到硬盘
-          await _saveWorkMetadata(workId, workMetadata, coverUrl);
-          return updatedTask;
+        if (await getDownloadedFilePath(workId, hash) != null) {
+          if (existingTask.workMetadata == null && workMetadata != null) {
+            _updateTask(existingTask.copyWith(workMetadata: workMetadata), immediate: true);
+            await _saveWorkMetadata(workId, workMetadata, coverUrl);
+          }
+          return EnqueueResult.available;
         }
-        return existingTask;
+      } else if (existingTask.status == DownloadStatus.pending &&
+          _httpUri(existingTask.downloadUrl) == null &&
+          !existingTask.downloadUrl.startsWith('/api/media/')) {
+        // Older manual selections could persist an empty URL before login.
+        if (_httpUri(downloadUrl) == null) return EnqueueResult.unavailable;
+        _updateTask(existingTask.copyWith(downloadUrl: downloadUrl), immediate: true);
+        unawaited(_processQueue());
+        return EnqueueResult.pending;
+      } else if (existingTask.status != DownloadStatus.failed) {
+        return _existingResult(existingTask.status);
       }
-      // 如果任务存在但未完成，返回现有任务
-      return existingTask;
     }
 
-    // 检查缓存中是否已有此文件
-    if (hash != null && hash.isNotEmpty) {
-      final cachedFile = await CacheService.getCachedAudioFile(hash);
-      if (cachedFile != null) {
-        // 从缓存移动到下载目录
-        final workDir = await _getWorkDownloadDirectory(workId);
-        final targetPath = DownloadFilePathService.localPathForRelativePath(
-          rootPath: workDir,
-          relativePath: fileName,
-        );
-        final targetFile = File(targetPath);
-
-        // 确保目录存在
-        await targetFile.parent.create(recursive: true);
-
-        if (!await targetFile.exists()) {
-          await File(cachedFile).copy(targetPath);
-        }
-
-        final task = DownloadTask(
-          id: _taskIdentity(
-            workId: workId,
-            hash: hash,
-            fileName: fileName,
-          ),
+    final cachedPath = await CacheService.getCachedAudioFile(hash) ??
+        await CacheService.getCachedFileResource(
           workId: workId,
-          workTitle: workTitle,
-          fileName: fileName, // 使用包含路径的完整文件名
-          downloadUrl: downloadUrl,
           hash: hash,
-          totalBytes: totalBytes ?? await targetFile.length(),
-          downloadedBytes: totalBytes ?? await targetFile.length(),
-          status: DownloadStatus.completed,
-          createdAt: DateTime.now(),
-          completedAt: DateTime.now(),
-          workMetadata: workMetadata,
+          fileType: fileName.split('.').last.toLowerCase(),
         );
-
-        _tasks.add(task);
-        await _saveTasks();
-        _emitTasks();
-
-        // 保存作品元数据到硬盘
-        if (workMetadata != null) {
-          await _saveWorkMetadata(workId, workMetadata, coverUrl);
-        }
-
-        return task;
+    int? cachedBytes;
+    if (cachedPath != null) {
+      final cached = File(cachedPath);
+      final target = File(DownloadFilePathService.localPathForRelativePath(
+        rootPath: await _getWorkDownloadDirectory(workId),
+        relativePath: fileName,
+      ));
+      final length = await cached.length();
+      if (length > 0) {
+        if (await target.exists()) return EnqueueResult.unavailable;
+        await target.parent.create(recursive: true);
+        final temp = await cached.copy('${target.path}.downloading');
+        if (await temp.length() != length) return EnqueueResult.unavailable;
+        await temp.rename(target.path);
+        cachedBytes = length;
       }
+    }
+    // Resume or Delete can win while checking the cache. Never replace a
+    // newer state with the stale failed/completed snapshot.
+    final current = _findTask(workId: workId, hash: hash, fileName: fileName);
+    if (!identical(current, existingTask)) return _existingResult(current?.status);
+    if (cachedBytes == null && _httpUri(downloadUrl) == null) {
+      return EnqueueResult.unavailable;
     }
 
     final task = DownloadTask(
@@ -576,12 +659,19 @@ class DownloadService {
       fileName: fileName,
       downloadUrl: downloadUrl,
       hash: hash,
-      totalBytes: totalBytes,
-      createdAt: DateTime.now(),
-      workMetadata: workMetadata,
+      totalBytes: cachedBytes ?? totalBytes,
+      downloadedBytes: cachedBytes ?? 0,
+      status: cachedBytes == null ? DownloadStatus.pending : DownloadStatus.completed,
+      completedAt: cachedBytes == null ? null : DateTime.now(),
+      createdAt: existingTask?.createdAt ?? DateTime.now(),
+      workMetadata: workMetadata ?? existingTask?.workMetadata,
     );
 
-    _tasks.add(task);
+    if (existingTask == null) {
+      _tasks.add(task);
+    } else {
+      _tasks[_tasks.indexOf(existingTask)] = task;
+    }
     _emitTasks();
 
     // 添加任务后立即保存
@@ -592,15 +682,16 @@ class DownloadService {
       await _saveWorkMetadata(workId, workMetadata, coverUrl);
     }
 
-    // 自动开始下载（通过队列调度）
+    if (cachedBytes != null) return EnqueueResult.available;
     unawaited(_processQueue());
-
-    return task;
+    return existingTask?.status == DownloadStatus.failed
+        ? EnqueueResult.retried
+        : EnqueueResult.added;
   }
 
   /// 处理下载队列：确保活跃下载数不超过上限
   Future<void> _processQueue() async {
-    if (_isDisposing || _isProcessingQueue) return;
+    if (!_initialized || _server == null || _isDisposing || _isProcessingQueue) return;
     _isProcessingQueue = true;
     try {
       // 获取所有等待中的任务
@@ -617,7 +708,11 @@ class DownloadService {
 
       for (final task in pendingTasks) {
         if (_activeDownloadCount >= _maxConcurrentDownloads) break;
-        if (_runningDownloads.containsKey(task.id)) continue;
+        if (_runningDownloads.containsKey(task.id) ||
+            _waitingForConnection.contains(task.id) ||
+            _requestUri(task) == null) {
+          continue;
+        }
         _activeDownloadCount++;
         final download = _startDownload(task);
         _runningDownloads[task.id] = download;
@@ -746,7 +841,8 @@ class DownloadService {
           // 缓存存在,直接复制文件
           _log.info('从缓存复制文件: $cachedPath -> $filePath', tag: 'Download');
           final cachedFile = File(cachedPath);
-          if (await cachedFile.exists()) {
+          if (await cachedFile.exists() && await cachedFile.length() > 0) {
+            if (cancelToken.isCancelled) return;
             await cachedFile.copy(filePath);
 
             final completedTask = task.copyWith(
@@ -755,10 +851,7 @@ class DownloadService {
               downloadedBytes: await file.length(),
               totalBytes: await file.length(),
             );
-            _updateTask(completedTask, immediate: true);
-            if (identical(_cancelTokens[task.id], cancelToken)) {
-              _cancelTokens.remove(task.id);
-            }
+            if (!cancelToken.isCancelled) _updateTask(completedTask, immediate: true);
             return;
           }
         }
@@ -770,17 +863,19 @@ class DownloadService {
       const updateInterval = 500; // 500ms 更新一次
       int? firstReportedTotal; // 记录首次收到的total，用于诊断进度跳变
 
-      _dio.options.headers.addAll(StorageService.serverCookieHeaders);
-
-      _log.info(
-        '开始网络下载: ${task.fileName}, url=${task.downloadUrl}',
-        tag: 'Download',
-      );
+      if (cancelToken.isCancelled) return;
+      final uri = _requestUri(task);
+      if (uri == null) {
+        _updateTask(task.copyWith(status: DownloadStatus.pending), immediate: true);
+        return;
+      }
 
       // 下载到临时文件，完成后再重命名
       await _dio.download(
-        task.downloadUrl,
+        uri.toString(),
         tempFilePath,
+        options: Options(headers: uri.origin == _server?.origin
+            ? StorageService.serverCookieHeaders : null),
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
           if (total != -1) {
@@ -825,7 +920,9 @@ class DownloadService {
       );
 
       // 下载完成，重命名临时文件为最终文件
+      if (cancelToken.isCancelled) return;
       await tempFile.rename(filePath);
+      if (cancelToken.isCancelled) return;
 
       _log.info('下载完成: ${task.fileName}', tag: 'Download');
 
@@ -839,9 +936,6 @@ class DownloadService {
         completedAt: DateTime.now(),
       );
       _updateTask(completedTask, immediate: true); // 完成时立即保存
-      if (identical(_cancelTokens[task.id], cancelToken)) {
-        _cancelTokens.remove(task.id);
-      }
     } catch (e) {
       if (e is DioException && e.type == DioExceptionType.cancel) {
         _log.info('下载已取消: ${task.fileName}', tag: 'Download');
@@ -870,15 +964,24 @@ class DownloadService {
         );
         _markTaskFailedIfCurrent(task.id, e);
       } else if (e is DioException) {
-        _log.error(
-          '网络错误: ${task.fileName}, type=${e.type}, message=${e.message}, url=${task.downloadUrl}',
-          tag: 'Download',
-        );
-        _markTaskFailedIfCurrent(task.id, e);
+        if (cancelToken.isCancelled) return;
+        // A network interface can come up before DNS or the account does.
+        // Wait for a readiness signal or Resume, not the worker's own refill.
+        if (_restoredPending.contains(task.id) &&
+            (e.type == DioExceptionType.connectionError ||
+                e.type == DioExceptionType.connectionTimeout ||
+                e.type == DioExceptionType.receiveTimeout ||
+                const {401, 403, 502, 503, 504}.contains(e.response?.statusCode))) {
+          _waitingForConnection.add(task.id);
+          _updateTask(task.copyWith(status: DownloadStatus.pending), immediate: true);
+        } else {
+          _markTaskFailedIfCurrent(task.id, e);
+        }
       } else {
         _log.error('下载失败: ${task.fileName}, error=$e', tag: 'Download');
         _markTaskFailedIfCurrent(task.id, e);
       }
+    } finally {
       if (identical(_cancelTokens[task.id], cancelToken)) {
         _cancelTokens.remove(task.id);
       }
@@ -927,52 +1030,28 @@ class DownloadService {
     }
   }
 
-  Future<void> resumeTask(String taskId) async {
-    final initialTask = _tasks.cast<DownloadTask?>().firstWhere(
-      (candidate) => candidate?.id == taskId,
-      orElse: () => null,
-    );
-    if (initialTask == null ||
-        (initialTask.status != DownloadStatus.paused &&
-            initialTask.status != DownloadStatus.failed)) {
-      return;
-    }
-
-    await _waitForRunningDownload(taskId);
-    final task = _tasks.cast<DownloadTask?>().firstWhere(
-      (candidate) => candidate?.id == taskId,
-      orElse: () => null,
-    );
-    if (task != null &&
-        (task.status == DownloadStatus.paused ||
-            task.status == DownloadStatus.failed)) {
-      _updateTask(
-        task.copyWith(status: DownloadStatus.pending),
-        immediate: true,
-      );
-      unawaited(_processQueue());
-    }
-  }
+  Future<void> resumeTask(String taskId) => resumeTasks([taskId]);
 
   Future<void> resumeTasks(Iterable<String> taskIds) async {
     final ids = taskIds.toSet();
-    final resumableIds = _tasks
-        .where(
-          (task) =>
-              ids.contains(task.id) &&
-              (task.status == DownloadStatus.paused ||
-                  task.status == DownloadStatus.failed),
-        )
-        .map((task) => task.id)
-        .toSet();
-    await Future.wait(resumableIds.map(_waitForRunningDownload));
+    final selected = _tasks.where((task) =>
+        ids.contains(task.id) &&
+        (task.status == DownloadStatus.paused ||
+            task.status == DownloadStatus.failed ||
+            task.status == DownloadStatus.pending)).toList();
+    if (selected.isEmpty) return;
+    await Future.wait([
+      for (final task in selected)
+        if (_runningDownloads.containsKey(task.id)) _waitForRunningDownload(task.id),
+      for (final task in selected)
+        if (_pendingTaskAdds[task.id] case final add?) add.then<void>((_) {}),
+    ]);
     var changed = false;
-    for (final task in _tasks.where((task) => ids.contains(task.id)).toList()) {
-      if (task.status != DownloadStatus.paused &&
-          task.status != DownloadStatus.failed) {
-        continue;
-      }
-
+    for (final task in selected) {
+      if (!_tasks.any((current) => identical(task, current))) continue;
+      _waitingForConnection.remove(task.id);
+      if (task.status == DownloadStatus.pending) continue;
+      _restoredPending.remove(task.id);
       _updateTask(task.copyWith(status: DownloadStatus.pending));
       changed = true;
     }
@@ -982,8 +1061,8 @@ class DownloadService {
       _saveTimer = null;
       _needsSave = false;
       await _saveTasks();
-      unawaited(_processQueue());
     }
+    unawaited(_processQueue());
   }
 
   Future<void> deleteTask(String taskId) async {
@@ -1017,6 +1096,8 @@ class DownloadService {
 
     // 从任务列表中移除
     _tasks.removeWhere((t) => t.id == taskId);
+    _waitingForConnection.remove(taskId);
+    _restoredPending.remove(taskId);
 
     // 检查该作品是否还有其他任务
     final remainingTasks = _tasks.where((t) => t.workId == workId).toList();
@@ -1129,12 +1210,12 @@ class DownloadService {
   }
 
   Future<String?> getDownloadedFilePath(int workId, String? hash) async {
-    if (hash == null) return null;
+    if (hash == null || hash.trim().isEmpty) return null;
 
     final task = _tasks.firstWhere(
       (t) =>
           t.workId == workId &&
-          t.hash == hash &&
+          t.hash?.trim() == hash.trim() &&
           t.status == DownloadStatus.completed,
       orElse: () => DownloadTask(
         id: '',
@@ -1155,7 +1236,7 @@ class DownloadService {
         relativePath: task.fileName,
       ),
     );
-    if (await file.exists()) {
+    if (await file.exists() && await file.length() > 0) {
       return file.path;
     }
     return null;
@@ -1164,6 +1245,10 @@ class DownloadService {
   void _updateTask(DownloadTask updatedTask, {bool immediate = false}) {
     final index = _tasks.indexWhere((t) => t.id == updatedTask.id);
     if (index != -1) {
+      if (updatedTask.status == DownloadStatus.completed ||
+          updatedTask.status == DownloadStatus.failed) {
+        _restoredPending.remove(updatedTask.id);
+      }
       _tasks[index] = updatedTask;
       _emitTasks();
 

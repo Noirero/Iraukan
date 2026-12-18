@@ -28,6 +28,7 @@ class AuthState extends Equatable {
   final String? token;
   final String? host;
   final bool isLoading;
+  final bool isRestoring;
   final String? error;
   final bool isLoggedIn;
 
@@ -36,15 +37,24 @@ class AuthState extends Equatable {
     this.token,
     this.host = KikoeruApiService.remoteHost,
     this.isLoading = false,
+    this.isRestoring = false,
     this.error,
     this.isLoggedIn = false,
   });
+
+  // Anonymous use is valid. An offline account or a provisional token isn't.
+  String? get readyHost => isRestoring || isLoading ||
+          (currentUser != null && !isLoggedIn) ||
+          (isLoggedIn && (token == null || token!.isEmpty))
+      ? null
+      : host;
 
   AuthState copyWith({
     User? currentUser,
     String? token,
     String? host,
     bool? isLoading,
+    bool? isRestoring,
     String? error,
     bool? isLoggedIn,
   }) {
@@ -53,6 +63,7 @@ class AuthState extends Equatable {
       token: token ?? this.token,
       host: host ?? this.host,
       isLoading: isLoading ?? this.isLoading,
+      isRestoring: isRestoring ?? this.isRestoring,
       error: error,
       isLoggedIn: isLoggedIn ?? this.isLoggedIn,
     );
@@ -60,7 +71,7 @@ class AuthState extends Equatable {
 
   @override
   List<Object?> get props =>
-      [currentUser, token, host, isLoading, error, isLoggedIn];
+      [currentUser, token, host, isLoading, isRestoring, error, isLoggedIn];
 }
 
 // Auth notifier
@@ -72,6 +83,8 @@ class AuthNotifier extends StateNotifier<AuthState> {
   }
 
   Future<void> _loadCurrentUser() async {
+    // A cached token is published before validation and possible re-login.
+    state = state.copyWith(isRestoring: true);
     try {
       _log.captureOutput('[Auth] Loading current user...');
 
@@ -208,6 +221,10 @@ class AuthNotifier extends StateNotifier<AuthState> {
       }
 
       await logout();
+    } finally {
+      if (mounted) {
+        state = state.copyWith(isRestoring: false, error: state.error);
+      }
     }
   }
 

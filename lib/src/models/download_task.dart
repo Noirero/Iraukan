@@ -81,7 +81,7 @@ class DownloadTask extends Equatable {
       totalBytes: totalBytes ?? this.totalBytes,
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
       status: status ?? this.status,
-      error: error ?? this.error,
+      error: status == DownloadStatus.pending ? null : error ?? this.error,
       createdAt: createdAt ?? this.createdAt,
       completedAt: completedAt ?? this.completedAt,
       workMetadata: workMetadata ?? this.workMetadata,

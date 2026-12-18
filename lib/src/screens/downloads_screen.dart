@@ -326,6 +326,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           onPressed: () => DownloadService.instance.pauseTask(task.id),
           tooltip: S.of(context).pause,
         );
+      case DownloadStatus.pending:
       case DownloadStatus.paused:
       case DownloadStatus.failed:
         return Row(

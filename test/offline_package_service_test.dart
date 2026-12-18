@@ -1,0 +1,625 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
+import 'package:kikoeru_flutter/l10n/app_localizations.dart';
+import 'package:kikoeru_flutter/src/models/download_task.dart';
+import 'package:kikoeru_flutter/src/models/work.dart';
+import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
+import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
+import 'package:kikoeru_flutter/src/screens/downloads_screen.dart';
+import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
+import 'package:kikoeru_flutter/src/services/cache_service.dart';
+import 'package:kikoeru_flutter/src/services/download_service.dart';
+import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
+import 'package:kikoeru_flutter/src/services/offline_package_service.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/widgets/file_selection_dialog.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _host = 'https://server.test';
+const _work = Work(id: 42, title: 'Example');
+const _pending = DownloadStatus.pending;
+const _running = DownloadStatus.downloading;
+const _done = DownloadStatus.completed;
+const _paused = DownloadStatus.paused;
+const _failed = DownloadStatus.failed;
+
+AudioFile _file(String hash) => AudioFile(
+  type: 'file',
+  title: '$hash.mp3',
+  hash: hash,
+  mediaDownloadUrl: '$_host/api/media/stream/$hash',
+);
+
+DownloadTask _task(String hash, DownloadStatus status, {String? url}) => DownloadTask(
+  id: '42:hash:$hash',
+  workId: 42,
+  workTitle: _work.title,
+  fileName: '$hash.mp3',
+  hash: hash,
+  downloadUrl: url ?? _file(hash).mediaDownloadUrl!,
+  createdAt: DateTime(2026),
+  status: status,
+  error: status == _failed ? 'Previous failure' : null,
+);
+
+// Hold responses at the actual Dio boundary so the scheduler must respect its
+// concurrency limit. Recording the requests also catches duplicate transfers.
+class _Network implements HttpClientAdapter {
+  final requests = <RequestOptions>[];
+  final release = Completer<void>();
+  int? firstStatus;
+  bool offline = false;
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? body,
+    Future<void>? cancelFuture,
+  ) async {
+    if (!options.uri.path.contains('/cover/')) {
+      requests.add(options);
+      if (offline) {
+        throw DioException(requestOptions: options, type: DioExceptionType.connectionError);
+      }
+      if (requests.length == 1 && firstStatus != null) {
+        return ResponseBody.fromString('Rejected', firstStatus!);
+      }
+      await release.future;
+    }
+    return ResponseBody.fromString(
+      'audio',
+      200,
+      headers: {
+        'content-length': ['5'],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _Auth extends StateNotifier<AuthState> implements AuthNotifier {
+  _Auth(String host) : super(AuthState(host: host));
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Api extends Fake implements KikoeruApiService {
+  _Api(this.files);
+  final List<AudioFile> files;
+  final userInfo = Completer<Map<String, dynamic>>();
+  @override
+  void init(String token, String host) {}
+  @override
+  Future<Map<String, dynamic>> getUserInfo() => userInfo.future;
+  @override
+  Future<Map<String, dynamic>> getWork(int workId, {bool forceRefresh = false}) async =>
+      _work.toJson();
+  @override
+  Future<List<dynamic>> getWorkTracks(int workId, {bool forceRefresh = false}) async => [
+    for (final file in files) file.toJson(),
+  ];
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory root;
+  late Directory downloads;
+  late DownloadService service;
+  late _Network network;
+  const paths = MethodChannel('plugins.flutter.io/path_provider');
+
+  setUpAll(() async {
+    root = await Directory.systemTemp.createTemp('offline-queue-');
+    Hive.init(root.path);
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
+  });
+  setUp(() async {
+    await (await StorageService.getPrefs()).clear();
+    downloads = await root.createTemp('downloads-');
+    await StorageService.setString('custom_download_path', downloads.path);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      paths,
+      (_) async => root.path,
+    );
+    network = _Network();
+    service = DownloadService.resetForTesting(network);
+  });
+  tearDown(() async {
+    if (!network.release.isCompleted) network.release.complete();
+    await service.dispose();
+  });
+  tearDownAll(() async {
+    await Hive.close();
+    await root.delete(recursive: true);
+  });
+
+  Future<void> restore(List<DownloadTask> tasks, {bool ready = true}) async {
+    await StorageService.setString('download_tasks', jsonEncode(tasks));
+    if (ready) service.updateSession(host: _host);
+    await service.initialize();
+  }
+
+  Future<OfflinePackageResult> bulk(List<String> hashes) =>
+      OfflinePackageService.instance.makeAvailableOffline(
+        work: _work.copyWith(children: hashes.map(_file).toList()),
+        host: _host,
+        token: '',
+        coverUrl: '',
+      );
+
+  Future<void> finish(int count) async {
+    final completed = service.tasksStream.firstWhere(
+      (tasks) => tasks.where((t) => t.status == _done).length == count,
+    );
+    network.release.complete();
+    await completed.timeout(const Duration(seconds: 5));
+  }
+
+  test('Make available offline retries a failed transfer exactly once', () async {
+    await restore([_task('a', _failed, url: '$_host/obsolete')]);
+    expect((await bulk(['a'])).queued, 1);
+    expect(service.tasks.single.status, _running);
+    expect(service.tasks.single.error, isNull);
+    expect((await bulk(['a'])).queued, 0);
+    await finish(1);
+    expect(network.requests.single.uri.path, '/api/media/stream/a');
+    expect(await File('${downloads.path}/42/a.mp3').readAsString(), 'audio');
+  });
+
+  test('paused files stay paused and are not available offline', () async {
+    await restore([_task('a', _paused), _task('b', _paused)]);
+    final result = await bulk(['a', 'b']);
+    expect(service.tasks.map((t) => t.status), [_paused, _paused]);
+    expect(result.queued, 0);
+    expect(result.alreadyAvailable, 0);
+    expect(result.paused, 2);
+  });
+
+  test('startup leaves only paused and failed tasks stopped', () async {
+    await restore([_task('a', _paused), _task('b', _failed)]);
+    expect(service.tasks.map((t) => t.status), [_paused, _failed]);
+    expect(network.requests, isEmpty);
+  });
+
+  test('missing completed file is not counted as available', () async {
+    final dir = await Directory('${downloads.path}/42').create();
+    await File('${dir.path}/work_metadata.json').writeAsString('{}');
+    final file = await File('${dir.path}/a.mp3').writeAsString('audio');
+    await restore([_task('a', _done)]);
+    expect((await bulk(['a'])).alreadyAvailable, 1);
+    await file.delete();
+    final result = await bulk(['a']);
+    expect(result.alreadyAvailable, 0);
+    expect(result.queued, 1);
+    expect(service.tasks.single.status, _running);
+  });
+
+  test('cache hits copy real bytes without reporting new downloads', () async {
+    await restore([]);
+    await (await CacheService.prepareAudioCacheTempFile('audio')).writeAsString('audio');
+    expect(await CacheService.finalizeAudioCacheFile('audio', expectedSize: 5), isTrue);
+    final folder = await Directory('${root.path}/kikoeru_cache').create(recursive: true);
+    await File('${folder.path}/42_resource_mp3').writeAsString('music');
+    await (await StorageService.getPrefs()).setInt(
+      'file_cache_meta_42_resource',
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    final result = await bulk(['audio', 'resource']);
+    expect(result.queued, 0);
+    expect(result.alreadyAvailable, 2);
+    expect(await File('${downloads.path}/42/audio.mp3').readAsString(), 'audio');
+    expect(await File('${downloads.path}/42/resource.mp3').readAsString(), 'music');
+    expect(network.requests, isEmpty);
+  });
+
+  test('mixed and repeated selections do not count existing or duplicate files', () async {
+    await restore([_task('a', _failed), _task('b', _paused), _task('c', _pending)]);
+    final result = await bulk(['a', 'b', 'c', 'new', 'new', '  ']);
+    expect(result.queued, 2);
+    expect(result.alreadyAvailable, 0);
+    expect(result.unavailable, 1);
+    expect(result.active, 1);
+    expect(result.paused, 1);
+    expect(service.tasks.map((t) => t.status), [_running, _paused, _running, _running]);
+    await finish(3);
+    expect(
+      network.requests.map((r) => r.uri.pathSegments.last),
+      unorderedEquals(['a', 'c', 'new']),
+    );
+  });
+
+  test('no URL, unsafe URL, blank and missing hashes cannot enqueue', () async {
+    await restore([]);
+    final result = await OfflinePackageService.instance.makeAvailableOffline(
+      work: _work.copyWith(
+        children: [
+          const AudioFile(title: 'missing', type: 'file', hash: 'x'),
+          const AudioFile(title: 'bad', type: 'file', hash: 'y', mediaDownloadUrl: 'file:///bad'),
+          const AudioFile(title: 'missing hash', type: 'file'),
+          _file(' '),
+        ],
+      ),
+      host: '',
+      token: '',
+      coverUrl: '',
+    );
+    expect(result.unavailable, 4);
+    expect(result.queued, 0);
+    expect(service.tasks, isEmpty);
+  });
+
+  test('selection reports existing pending and downloading without requeue', () async {
+    await restore([_task('a', _pending)], ready: false);
+    expect((await bulk(['a'])).results, [EnqueueResult.pending]);
+    service.updateSession(host: _host);
+    expect((await bulk(['a'])).results, [EnqueueResult.downloading]);
+    await finish(1);
+    expect(network.requests, hasLength(1));
+  });
+
+  test('explicit selection repairs an empty legacy URL without counting a new task', () async {
+    await restore([_task('a', _pending, url: '')]);
+    expect(service.tasks.single.status, _pending);
+    final result = await bulk(['a']);
+    expect(result.active, 1);
+    expect(result.queued, 0);
+    await finish(1);
+    expect(network.requests.single.uri.path, '/api/media/stream/a');
+  });
+
+  test('simultaneous requests report only one new download', () async {
+    await restore([]);
+    final both = await Future.wait([
+      bulk(['a']),
+      bulk(['a']),
+    ]);
+    expect(both.map((r) => r.queued), unorderedEquals([0, 1]));
+    expect(service.tasks.single.status, _running);
+    await finish(1);
+    expect(network.requests, hasLength(1));
+  });
+
+  test('only pending on cold start runs without another action', () async {
+    await restore([_task('a', _pending)]);
+    expect(service.tasks.single.status, _running);
+    await finish(1);
+    expect(network.requests, hasLength(1));
+  });
+
+  test(
+    'a full interrupted batch pauses its 20 active transfers and starts the last five',
+    () async {
+      await restore([for (var i = 0; i < 25; i++) _task('$i', i < 20 ? _running : _pending)]);
+      await finish(5);
+      expect(service.tasks.take(20).every((t) => t.status == _paused), isTrue);
+      expect(
+        network.requests.map((r) => r.uri.pathSegments.last),
+        unorderedEquals(['20', '21', '22', '23', '24']),
+      );
+      final saved = jsonDecode(StorageService.getString('download_tasks')!) as List;
+      expect(saved.take(20).every((t) => t['status'] == 'paused'), isTrue);
+    },
+  );
+
+  test('explicit Resume reactivates selected paused and failed jobs, once', () async {
+    await restore([_task('a', _paused), _task('b', _failed), _task('c', _failed)]);
+    final ids = service.tasks.take(2).map((task) => task.id);
+    await Future.wait([service.resumeTasks(ids), service.resumeTasks(ids)]);
+    expect(service.tasks.map((t) => t.status), [_running, _running, _failed]);
+    expect(service.tasks[1].error, isNull);
+    await finish(2);
+    expect(network.requests, hasLength(2));
+  });
+
+  test('restored media links use the correct origin and do not leak session credentials', () async {
+    await StorageService.setString('server_cookie', 'test=cookie');
+    await restore([
+      _task('a', _pending, url: '/api/media/stream/a'),
+      _task('c', _pending, url: 'https://cdn.test/public/c'),
+    ], ready: false);
+    service.updateSession(host: _host, token: 'fresh');
+    await finish(2);
+    final local = network.requests.singleWhere((r) => r.uri.host == 'server.test');
+    final remote = network.requests.singleWhere((r) => r.uri.host == 'cdn.test');
+    expect(local.uri.queryParameters['token'], 'fresh');
+    expect(local.headers['Cookie'], 'test=cookie');
+    expect(remote.uri.queryParameters, isEmpty);
+    expect(remote.headers['Cookie'], isNull);
+  });
+
+  test('25 restored tasks fill 20 slots in order, preserving stopped tasks', () async {
+    await restore([
+      _task('old', _running),
+      _task('pause', _paused),
+      _task('fail', _failed),
+      for (var i = 0; i < 22; i++) _task('$i', _pending),
+    ]);
+    expect(service.tasks.map((t) => t.status), [
+      _paused,
+      _paused,
+      _failed,
+      ...List.filled(20, _running),
+      _pending,
+      _pending,
+    ]);
+    expect(service.tasks.where((t) => t.status == _running).map((t) => t.hash), [
+      for (var i = 0; i < 20; i++) '$i',
+    ]);
+    await finish(22);
+    expect(
+      network.requests.map((r) => r.uri.pathSegments.last),
+      unorderedEquals([for (var i = 0; i < 22; i++) '$i']),
+    );
+    expect(service.tasks.take(3).map((t) => t.status), [_paused, _paused, _failed]);
+  });
+
+  test('overlapping and repeated startup do not pause or duplicate live jobs', () async {
+    await StorageService.setString('download_tasks', jsonEncode([_task('a', _pending)]));
+    service.updateSession(host: _host);
+    await Future.wait([service.initialize(), service.initialize()]);
+    await service.initialize();
+    expect(service.tasks.single.status, _running);
+    await finish(1);
+    expect(network.requests, hasLength(1));
+  });
+
+  test('missing session keeps private work pending until the original server is ready', () async {
+    await restore([_task('a', _pending, url: '$_host/api/media/stream/a?token=old')], ready: false);
+    expect(service.tasks.single.status, _pending);
+    expect(network.requests, isEmpty);
+    service.updateSession(host: _host);
+    expect(service.tasks.single.status, _pending);
+    service.updateSession(host: 'https://other.test', token: 'fresh');
+    await service.resumeTask(service.tasks.single.id);
+    expect(service.tasks.single.status, _pending);
+    service.updateSession(host: _host, token: 'fresh');
+    expect(service.tasks.single.status, _running);
+    await finish(1);
+    expect(network.requests.single.uri.queryParameters['token'], 'fresh');
+  });
+
+  test('restored API jobs wait for the matching server and recover after a 503', () async {
+    network.firstStatus = 503;
+    await restore([_task('a', _pending)], ready: false);
+    service.updateSession(host: 'https://other.test');
+    expect(service.tasks.single.status, _pending);
+    final deferred = service.tasksStream.firstWhere(
+      (tasks) => network.requests.isNotEmpty && tasks.single.status == _pending,
+    );
+    service.updateSession(host: _host);
+    await deferred.timeout(const Duration(seconds: 5));
+    expect(network.requests, hasLength(1));
+    service.updateSession(host: _host);
+    await finish(1);
+    expect(network.requests, hasLength(2));
+  });
+
+  test('restoration waits for token validation, not cached credentials', () async {
+    await restore([_task('a', _pending)], ready: false);
+    await StorageService.setString('server_host', _host);
+    await StorageService.setString('auth_token', 'restoring');
+    final api = _Api([]);
+    final auth = AuthNotifier(api);
+    addTearDown(auth.dispose);
+    auth.addListener((state) => service.updateSession(host: state.readyHost, token: state.token));
+    expect(service.tasks.single.status, _pending);
+    final running = service.tasksStream.firstWhere((tasks) => tasks.single.status == _running);
+    api.userInfo.complete({'name': 'Test', 'loggedIn': true});
+    await running.timeout(const Duration(seconds: 5));
+    await finish(1);
+    expect(network.requests.single.uri.queryParameters['token'], 'restoring');
+    expect(const AuthState().readyHost, isNotEmpty);
+  });
+
+  for (final action in ['Resume', 'Resume selected', 'network available']) {
+    test('$action wakes a deferred transfer without starting unselected tasks', () async {
+      network.offline = true;
+      final pending = service.tasksStream.firstWhere(
+        (tasks) => network.requests.isNotEmpty && tasks.first.status == _pending,
+      );
+      await restore([_task('a', _pending), _task('b', _paused), _task('c', _failed)]);
+      await pending.timeout(const Duration(seconds: 5));
+      network.offline = false;
+      if (action == 'Resume') {
+        await service.resumeTask(service.tasks.first.id);
+      } else if (action == 'Resume selected') {
+        await service.resumeTasks([service.tasks.first.id]);
+      } else {
+        service.updateSession(host: null);
+        service.updateSession(host: _host);
+      }
+      await finish(1);
+      expect(network.requests, hasLength(2));
+      expect(service.tasks.map((t) => t.status), [_done, _paused, _failed]);
+    });
+  }
+
+  test('a rejected startup token waits for a new session; a real 404 fails', () async {
+    network.firstStatus = 401;
+    final deferred = service.tasksStream.firstWhere(
+      (tasks) => network.requests.isNotEmpty && tasks.single.status == _pending,
+    );
+    await restore([_task('a', _pending)]);
+    await deferred.timeout(const Duration(seconds: 5));
+    service.updateSession(host: _host, token: 'valid');
+    await finish(1);
+    expect(network.requests.last.uri.queryParameters['token'], 'valid');
+    network.requests.clear();
+    network.firstStatus = 404;
+    final failed = service.tasksStream.firstWhere((tasks) => tasks.last.status == _failed);
+    await bulk(['b']);
+    await failed.timeout(const Duration(seconds: 5));
+    expect(network.requests, hasLength(1));
+  });
+
+  testWidgets('Downloads shows restored states and allows resuming a pending file', (tester) async {
+    await tester.runAsync(() async {
+      network.offline = true;
+      final deferred = service.tasksStream.firstWhere(
+        (tasks) => network.requests.isNotEmpty && tasks.first.status == _pending,
+      );
+      await restore([
+        _task('a', _pending),
+        _task('b', _running),
+        _task('c', _paused),
+        _task('d', _failed),
+      ]);
+      await deferred.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: DownloadsScreen(),
+        ),
+      ),
+    );
+    await tester.tap(find.text(_work.title));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.pause_circle), findsNWidgets(2));
+    expect(find.byIcon(Icons.error), findsOneWidget);
+    expect(find.byIcon(Icons.schedule), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow), findsNWidgets(4));
+    await tester.runAsync(() async {
+      network.offline = false;
+      await tester.tap(find.byIcon(Icons.play_arrow).first);
+      await finish(1);
+    });
+    await tester.pumpAndSettle();
+    expect(network.requests, hasLength(2));
+    expect(find.text('a.mp3'), findsNothing);
+    expect(find.byIcon(Icons.pause_circle), findsNWidgets(2));
+    expect(find.byIcon(Icons.error), findsOneWidget);
+  });
+
+  Future<void> show(WidgetTester tester, List<AudioFile> files, {bool manual = false}) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          authProvider.overrideWith((ref) => _Auth(manual ? _host : '')),
+          kikoeruApiServiceProvider.overrideWithValue(_Api(files)),
+          currentTrackProvider.overrideWith((ref) => Stream.value(null)),
+        ],
+        child: MaterialApp(
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: manual
+              ? Scaffold(
+                  body: Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => Dialog(
+                          child: FileSelectionDialog(work: _work.copyWith(children: files)),
+                        ),
+                      ),
+                      child: const Text('Select'),
+                    ),
+                  ),
+                )
+              : const WorkDetailScreen(work: _work),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(manual ? find.text('Select') : find.byTooltip('Download & offline'));
+    await tester.pumpAndSettle();
+    if (!manual) {
+      await tester.tap(find.text('Make available offline'));
+      await tester.pumpAndSettle();
+    }
+  }
+
+  testWidgets('manual file selection retries the failed file only', (tester) async {
+    await tester.runAsync(() => restore([_task('a', _failed), _task('b', _failed)]));
+    await show(tester, [_file('a'), _file('b')], manual: true);
+    await tester.tap(find.text('a.mp3'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      final completed = service.tasksStream.firstWhere((tasks) => tasks.first.status == _done);
+      network.release.complete();
+      await tester.tap(find.text('Download (1)'));
+      await completed.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    expect(service.tasks.map((t) => t.status), [_done, _failed]);
+    expect(network.requests.single.uri.pathSegments.last, 'a');
+    expect(find.textContaining('Added to queue: 1'), findsOneWidget);
+  });
+
+  testWidgets('manual picker explains paused files and disables missing hashes', (tester) async {
+    await tester.runAsync(() => restore([_task('a', _paused)]));
+    await show(tester, [_file('a'), _file('')], manual: true);
+    expect(find.textContaining('Resume in Downloads'), findsOneWidget);
+    await tester.tap(find.text('.mp3'));
+    await tester.pump();
+    expect(find.text('Download (0)'), findsOneWidget);
+    expect(service.tasks.single.status, _paused);
+  });
+
+  testWidgets('manual feedback reflects a new pause, a cache hit and one retry', (tester) async {
+    await tester.runAsync(() async {
+      await restore([_task('retry', _failed)], ready: false);
+      await (await CacheService.prepareAudioCacheTempFile('cached')).writeAsString('audio');
+      expect(await CacheService.finalizeAudioCacheFile('cached', expectedSize: 5), isTrue);
+    });
+    await show(tester, [_file('a'), _file('cached'), _file('retry')], manual: true);
+    for (final name in ['a', 'cached', 'retry']) {
+      await tester.tap(find.text('$name.mp3'));
+      await tester.pump();
+    }
+    await tester.runAsync(() async {
+      await bulk(['a']);
+      await service.pauseTask(service.tasks.last.id);
+      service.updateSession(host: _host);
+      final completed = service.tasksStream.firstWhere((tasks) => tasks.first.status == _done);
+      network.release.complete();
+      await tester.tap(find.text('Download (3)'));
+      await completed.timeout(const Duration(seconds: 5));
+    });
+    await tester.pumpAndSettle();
+    expect(network.requests.single.uri.pathSegments.last, 'retry');
+    expect(find.textContaining('Added to queue: 1'), findsOneWidget);
+    expect(find.textContaining('Available offline: 1'), findsOneWidget);
+    expect(find.textContaining('Paused: 1. Resume in Downloads'), findsOneWidget);
+    expect(service.tasks.map((t) => t.status), [_done, _paused, _done]);
+  });
+
+  testWidgets('Detail separates existing, paused and unavailable files in a mixed work', (
+    tester,
+  ) async {
+    await tester.runAsync(() => restore([_task('a', _pending), _task('b', _paused)], ready: false));
+    await show(tester, [_file('a'), _file('b'), _file('')]);
+    expect(find.textContaining('Already queued or downloading: 1'), findsOneWidget);
+    expect(find.textContaining('Paused: 1. Resume in Downloads'), findsOneWidget);
+    expect(find.textContaining('Unavailable: 1'), findsOneWidget);
+    expect(find.textContaining('Added to queue'), findsNothing);
+  });
+
+  for (final kind in ['empty', 'unavailable', 'paused']) {
+    testWidgets('Detail: $kind does not claim offline success', (tester) async {
+      await tester.runAsync(() => restore([if (kind == 'paused') _task('a', _paused)]));
+      await show(tester, [if (kind != 'empty') _file(kind == 'paused' ? 'a' : '')]);
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(find.textContaining('being prepared'), findsNothing);
+      expect(
+        find.textContaining(
+          kind == 'paused' ? 'Resume in Downloads' : 'No files available to download',
+        ),
+        findsOneWidget,
+      );
+      expect(network.requests, isEmpty);
+    });
+  }
+}
