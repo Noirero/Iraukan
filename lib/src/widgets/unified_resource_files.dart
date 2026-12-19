@@ -50,8 +50,18 @@ typedef _Download = ({String hash, String taskHash, String url, String path});
 class UnifiedFiles {
   UnifiedFiles(this.resolved, this.work, this.queue, this.host) {
     final source = resolved.source.source;
+    // HentaiASMR can expose a display label different from the physical file.
+    final downloadTree = source == UnifiedSourceKind.hentaiAsmr
+        ? [
+            for (final file in resolved.files)
+              if (file is Map && file['downloadFileName'] != null)
+                {...file, 'title': file['downloadFileName']}
+              else
+                file,
+          ]
+        : resolved.files;
     final paths = DownloadFilePathService.localRelativePathsByHash(
-      DownloadFilePathService.annotateFileTreeWithLocalPaths(resolved.files),
+      DownloadFilePathService.annotateFileTreeWithLocalPaths(downloadTree),
     );
     void visit(List<dynamic> files) {
       for (final file in files.whereType<Map>()) {

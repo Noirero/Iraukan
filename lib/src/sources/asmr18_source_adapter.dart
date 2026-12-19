@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 
 import '../models/work.dart';
 import 'html_audio_site_source_adapter.dart';
+import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
@@ -53,58 +54,29 @@ class Asmr18PageParser {
     return value.isEmpty ? (canonical ?? fallback ?? '') : value;
   }
 
-  static String? releaseDate(String html, {String? canonical}) {
-    final block = _metadataBlock(html, canonical: canonical);
-    final match = RegExp(r'(20\d{2})年\s*(\d{1,2})月\s*(\d{1,2})日')
-        .firstMatch(SourceHtmlParser.stripTags(block));
-    if (match == null) return null;
-    final year = int.parse(match.group(1)!);
-    final month = int.parse(match.group(2)!);
-    final day = int.parse(match.group(3)!);
-    return '${year.toString().padLeft(4, '0')}-'
-        '${month.toString().padLeft(2, '0')}-'
-        '${day.toString().padLeft(2, '0')}';
-  }
+  static LabeledAudioMetadata metadata(String html) =>
+      LabeledAudioMetadata(html, source: UnifiedSourceKind.asmr18.id);
 
-  static List<String> voiceActors(String html, {String? canonical}) {
-    final block = _metadataBlock(html, canonical: canonical);
-    return _linksAfterLabel(
-      block,
-      '声優',
-      stopLabels: const ['サークル', 'シナリオ', 'イラスト', '音楽', 'ジャンル'],
-    );
-  }
+  static String? releaseDate(String html, {String? canonical}) => metadata(html).release;
 
-  static String? circle(String html, {String? canonical}) {
-    final block = _metadataBlock(html, canonical: canonical);
-    final values = _linksAfterLabel(
-      block,
-      'サークル',
-      stopLabels: const ['シナリオ', 'イラスト', '音楽', 'ジャンル'],
-    );
-    return values.isEmpty ? null : values.first;
-  }
+  static List<String> voiceActors(String html, {String? canonical}) =>
+      metadata(html).vas?.map((v) => v.name).toList() ?? const [];
 
-  static List<String> genres(String html, {String? canonical}) {
-    final block = _metadataBlock(html, canonical: canonical);
-    return _linksAfterLabel(
-      block,
-      'ジャンル',
-      stopLabels: const ['プレイリスト', 'Comments', 'コメント', 'Related', '関連'],
-    );
-  }
+  static String? circle(String html, {String? canonical}) => metadata(html).circle;
 
-  static List<Asmr18Chapter> chapters(String html) {
-    final raw = <({int start, String title, int order})>[];
-    final seenStarts = <int>{};
-    var order = 0;
+  static List<String> genres(String html, {String? canonical}) =>
+      metadata(html).tags?.map((t) => t.name).toList() ?? const [];
+
+  static List<Asmr18Chapter> chapters(String html, {int? totalDuration}) {
+    final markup = LabeledAudioMetadata.visibleMarkup(html);
+    final titles = <int, String>{};
 
     final anchors = RegExp(
       r'''<a\b[^>]*>(.*?)</a>''',
       caseSensitive: false,
       dotAll: true,
     );
-    for (final match in anchors.allMatches(html)) {
+    for (final match in anchors.allMatches(markup)) {
       final text = SourceHtmlParser.stripTags(match.group(1) ?? '')
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
@@ -112,34 +84,38 @@ class Asmr18PageParser {
       if (time == null) continue;
       final start = _timestampSeconds(time.group(1)!);
       if (start == null) continue;
-      var chapterTitle = text.substring(0, time.start).trim();
-      if (chapterTitle.isEmpty) chapterTitle = 'Track ${raw.length + 1}';
-      if (!_looksLikeChapterTitle(chapterTitle)) continue;
-      if (!seenStarts.add(start)) continue;
-      raw.add((start: start, title: chapterTitle, order: order++));
+      final chapterTitle = text.substring(0, time.start).trim();
+      if (chapterTitle.isNotEmpty && !_looksLikeChapterTitle(chapterTitle)) continue;
+      // A timestamp-only control can precede the named link at the same time.
+      if (titles[start]?.isNotEmpty != true) titles[start] = chapterTitle;
     }
 
-    raw.sort((a, b) {
-      final byStart = a.start.compareTo(b.start);
-      return byStart != 0 ? byStart : a.order.compareTo(b.order);
-    });
-    final declaredDurations = _declaredTrackDurations(html);
+    final starts = titles.keys.toList()..sort();
+    final declaredDurations = _declaredTrackDurations(markup);
+    final number = RegExp(r'^(?:track\s*)?(\d+)(?=$|[\s_.])', caseSensitive: false);
     final result = <Asmr18Chapter>[];
 
-    for (var index = 0; index < raw.length; index++) {
-      final current = raw[index];
-      final declared = declaredDurations[index + 1];
-      final nextStart = index + 1 < raw.length ? raw[index + 1].start : null;
-      final end = nextStart ??
-          (declared == null ? null : current.start + declared);
-      final duration = end == null ? declared : end - current.start;
+    for (final (index, start) in starts.indexed) {
+      final title = titles[start]!;
+      // Keep the original ID slots for saved progress, even for unnamed rows.
+      if (title.isEmpty) continue;
+      final key = number.firstMatch(title)?[1];
+      final declared = key == null ? null : declaredDurations[int.tryParse(key)];
+      int? end;
+      if (index + 1 < starts.length) {
+        end = starts[index + 1];
+      } else if (totalDuration != null && totalDuration > start) {
+        end = totalDuration;
+      } else if (declared != null) {
+        end = start + declared;
+      }
       result.add(
         Asmr18Chapter(
           id: 'chapter-${index + 1}',
-          title: current.title,
-          startSeconds: current.start,
+          title: title,
+          startSeconds: start,
           endSeconds: end,
-          durationSeconds: duration,
+          durationSeconds: end == null ? null : end - start,
         ),
       );
     }
@@ -173,12 +149,8 @@ class Asmr18PageParser {
     return true;
   }
 
-  static int? totalDurationSeconds(String html) {
-    final chapters = Asmr18PageParser.chapters(html);
-    if (chapters.isEmpty) return null;
-    final last = chapters.last;
-    return last.endSeconds;
-  }
+  static int? totalDurationSeconds(String html) =>
+      metadata(html).duration ?? chapters(html).lastOrNull?.endSeconds;
 
   static List<String> playableCandidates(
     String html, {
@@ -240,50 +212,6 @@ class Asmr18PageParser {
       }
     }
     return result;
-  }
-
-  static String _metadataBlock(String html, {String? canonical}) {
-    var start = 0;
-    if (canonical != null && canonical.isNotEmpty) {
-      final found = html.indexOf(canonical);
-      if (found >= 0) start = math.max(0, found - 3000);
-    } else {
-      final heading = RegExp(r'<h1\b', caseSensitive: false).firstMatch(html);
-      if (heading != null) start = heading.start;
-    }
-    var end = math.min(html.length, start + 10000);
-    for (final marker in ['Comments', 'コメント', 'Related', '関連']) {
-      final index = html.indexOf(marker, start);
-      if (index >= 0 && index < end) end = index;
-    }
-    return html.substring(start, end);
-  }
-
-  static List<String> _linksAfterLabel(
-    String block,
-    String label, {
-    required List<String> stopLabels,
-  }) {
-    final labelIndex = block.indexOf(label);
-    if (labelIndex < 0) return const [];
-    var end = math.min(block.length, labelIndex + 2200);
-    for (final stop in stopLabels) {
-      final index = block.indexOf(stop, labelIndex + label.length);
-      if (index >= 0 && index < end) end = index;
-    }
-
-    final section = block.substring(labelIndex + label.length, end);
-    final values = <String>{};
-    final anchors = RegExp(
-      r'''<a\b[^>]*>(.*?)</a>''',
-      caseSensitive: false,
-      dotAll: true,
-    );
-    for (final match in anchors.allMatches(section)) {
-      final value = SourceHtmlParser.stripTags(match.group(1) ?? '').trim();
-      if (value.isNotEmpty) values.add(value);
-    }
-    return values.toList(growable: false);
   }
 
   static String _plainText(String html) {
@@ -474,36 +402,24 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     );
     final cover =
         SourceHtmlParser.extractFirstImage(html, base: pageUri) ?? ref.coverUrl;
-    final vas = Asmr18PageParser.voiceActors(html, canonical: canonical)
-        .map(
-          (name) => Va(
-            id: 'asmr18-va:${SourceHtmlParser.stableNegativeId(name).abs()}',
-            name: name,
-          ),
-        )
-        .toList(growable: false);
-    final tags = Asmr18PageParser.genres(html, canonical: canonical)
-        .map(
-          (name) => Tag(
-            id: SourceHtmlParser.stableNegativeId('asmr18-tag:$name'),
-            name: name,
-          ),
-        )
-        .toList(growable: false);
+    final metadata = Asmr18PageParser.metadata(html);
 
     return Work(
       id: SourceHtmlParser.stableNegativeId(
         'asmr18:${canonical ?? ref.localId}',
       ),
       title: parsedTitle,
-      name: Asmr18PageParser.circle(html, canonical: canonical) ?? ref.circle,
-      vas: vas.isEmpty ? null : vas,
-      tags: tags.isEmpty ? null : tags,
-      release: Asmr18PageParser.releaseDate(html, canonical: canonical),
+      name: metadata.circle ?? ref.circle,
+      vas: metadata.vas,
+      tags: metadata.tags,
+      release: metadata.release,
+      age: metadata.age,
       duration:
-          Asmr18PageParser.totalDurationSeconds(html) ?? ref.durationSeconds,
+          metadata.duration ??
+          Asmr18PageParser.chapters(html).lastOrNull?.endSeconds ??
+          ref.durationSeconds,
       images: cover == null ? null : <String>[cover],
-      description: SourceHtmlParser.extractMetaContent(html, 'description'),
+      description: metadata.description,
       sourceUrl: ref.detailUrl,
       sourceId: canonical,
     );
@@ -514,7 +430,8 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     final html = await _getHtml(ref.detailUrl);
     final pageUri = Uri.parse(ref.detailUrl);
     final canonical = ref.canonicalId ?? Asmr18PageParser.canonicalId(html);
-    final chapters = Asmr18PageParser.chapters(html);
+    final metadata = Asmr18PageParser.metadata(html);
+    final chapters = Asmr18PageParser.chapters(html, totalDuration: metadata.duration);
     final media = await _resolveMediaCandidates(
       html,
       pageUri,
@@ -554,7 +471,14 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     if (chapters.isEmpty) {
       return <dynamic>[
         <String, dynamic>{
-          'title': SourceHtmlParser.basenameFromUrl(selectedMedia, 0),
+          'title': _looksHls(selectedMedia)
+              ? Asmr18PageParser.title(
+                  html,
+                  fallback: ref.title ?? ref.localId,
+                  canonical: canonical,
+                )
+              : SourceHtmlParser.basenameFromUrl(selectedMedia, 0),
+          if (metadata.duration != null) 'duration': metadata.duration,
           'type': 'audio',
           'hash': mediaHash,
           'sourceTrackId': 'full',

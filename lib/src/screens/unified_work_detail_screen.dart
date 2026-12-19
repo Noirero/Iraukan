@@ -203,7 +203,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             duration: detail.duration ?? previous.duration,
             vas: detail.vas ?? previous.vas,
             tags: detail.tags ?? previous.tags,
-            description: detail.description ?? previous.description,
+            description: switch (source.source) {
+              UnifiedSourceKind.hentaiAsmr || UnifiedSourceKind.asmr18 => detail.description,
+              _ => detail.description ?? previous.description,
+            },
             images: detail.images ?? previous.images,
           );
         }
@@ -519,9 +522,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if ((work.duration ?? 0) > 0) unifiedTime(Duration(seconds: work.duration!)),
       if ((work.price ?? -1) >= 0) '¥${work.price}',
       if ((work.dlCount ?? -1) >= 0) '${work.dlCount} ${_text("terjual", "sold")}',
+      // The HTML catalogs assume R18; only trust these providers' detail rows.
       if (work.age?.trim().isNotEmpty == true &&
-          source?.source != UnifiedSourceKind.hentaiAsmr &&
-          source?.source != UnifiedSourceKind.eroVoice)
+          source != null &&
+          (_detail != null ||
+              (source.source != UnifiedSourceKind.hentaiAsmr &&
+                  source.source != UnifiedSourceKind.asmr18)) &&
+          source.source != UnifiedSourceKind.eroVoice)
         work.age!.trim(),
     ];
     // Only already resolved recommendations for a verified native mirror

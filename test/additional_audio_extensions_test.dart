@@ -7,11 +7,204 @@ import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/source_html_parser.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/utils/source_request_headers.dart';
 
+import 'fixtures/detail_pages.dart';
+
 void main() {
+  const directRef = UnifiedSourceRef(
+    source: UnifiedSourceKind.hentaiAsmr,
+    localId: 'RJ123456',
+    canonicalId: 'RJ123456',
+    detailUrl: 'https://hentaiasmr.moe/rj123456.html',
+  );
+  const chapterRef = UnifiedSourceRef(
+    source: UnifiedSourceKind.asmr18,
+    localId: 'RJ123456',
+    canonicalId: 'RJ123456',
+    detailUrl: 'https://asmr18.fans/boys/rj123456/',
+  );
+
+  test('HentaiASMR matches names and durations by URL, not page position', () async {
+    final adapter = HentaiAsmrSourceAdapter(dio: fixtureClient(directPage));
+    final work = await adapter.loadDetail(directRef);
+    final files = await adapter.loadTracks(directRef);
+    expect((work.title, work.description), ('Rain & Wind', null));
+    expect((work.duration, work.age), (5536, 'R18'));
+    expect(files.map((f) => f['title']), ['1.mp3', 'Rainfall', 'Wind']);
+    expect(files.map((f) => f['duration']), [null, 258, 125]);
+    for (var i = 0; i < files.length; i++) {
+      final file = files[i];
+      final child = work.children![i];
+      expect(file['hash'], 'hentai_asmr:RJ123456:$i');
+      expect(file['mediaStreamUrl'], 'https://hentaiasmr.moe/audio/${i + 1}.mp3');
+      expect(
+        (child.title, child.duration, child.mediaDownloadUrl),
+        (file['title'], file['duration'], file['mediaStreamUrl']),
+      );
+    }
+  });
+
+  test('HentaiASMR keeps six generic filenames and skips unsupported metadata', () async {
+    final html =
+        '''
+      <h1>Rain</h1><meta name="description" content="Rain after sunset.">
+      <meta property="og:image" content="/cover.jpg">
+      <p>Rating: 4.8 | Duration: 1:66:00 | Release Date: 2026-02-30</p>
+      ${[for (var i = 1; i <= 6; i++) '<audio src="/$i.mp3"></audio>'].join()}
+      <div>Related</div><p>Circle: Other</p>
+    ''';
+    final work = await HentaiAsmrSourceAdapter(dio: fixtureClient(html)).loadDetail(directRef);
+    expect(work.children!.map((f) => f.title), [for (var i = 1; i <= 6; i++) '$i.mp3']);
+    expect(work.children!.every((f) => f.duration == null), isTrue);
+    expect(work.images, ['https://hentaiasmr.moe/cover.jpg']);
+    expect(work.description, 'Rain after sunset.');
+    expect([
+      work.age,
+      work.release,
+      work.name,
+      work.tags,
+      work.vas,
+      work.duration,
+    ], everyElement(isNull));
+  });
+
+  test('HentaiASMR reads only explicit credits and work fields', () async {
+    const html = '''
+      <h1>Rain</h1>
+      <p>Circle: Blue Circle Studio<br>CV: One、Two<br>Tags: Rain, Stereo</p>
+      <p>Release Date: 2026-06-01</p>
+      <script>var junk = "Rating: R18";</script>
+    ''';
+    final work = await HentaiAsmrSourceAdapter(dio: fixtureClient(html)).loadDetail(directRef);
+    expect((work.name, work.release, work.age), ('Blue Circle Studio', '2026-06-01', null));
+    expect(work.vas!.map((v) => v.name), ['One', 'Two']);
+    expect(work.tags!.map((t) => t.name), ['Rain', 'Stereo']);
+  });
+
+  test('HentaiASMR separates plain link text from player actions and invalid clocks', () async {
+    const html = '''
+      <h1>Rain</h1>
+      <meta name="description" content="Rain; wind | water.">
+      <a href="/1.mp3">After the rain</a>
+      <a href="/2.mp3">Play</a>
+      <a href="/3.mp3">Three (03:99)</a>
+      <a href="/4.mp3">4.mp3</a>
+      <a href="/5.mp3">Summer (2026)</a>
+    ''';
+    final work = await HentaiAsmrSourceAdapter(dio: fixtureClient(html)).loadDetail(directRef);
+    expect(work.description, 'Rain; wind | water.');
+    expect(work.children!.map((f) => f.title), [
+      'After the rain',
+      '2.mp3',
+      '3.mp3',
+      '4.mp3',
+      'Summer (2026)',
+    ]);
+    expect(work.children!.every((f) => f.duration == null), isTrue);
+  });
+
+  test('ASMR+18 splits labeled description and keeps narrative and chapter identity', () async {
+    final adapter = Asmr18SourceAdapter(dio: fixtureClient(chapterPage));
+    final work = await adapter.loadDetail(chapterRef);
+    expect((work.description, work.name), ('A quiet evening.', 'Studio A'));
+    expect(work.vas!.single.name, 'Nara');
+    expect(work.tags!.map((t) => t.name), ['Rain', 'Garden', 'Stereo']);
+    expect((work.release, work.age, work.duration), ('2026-09-18', '全年齢', 900));
+    final files = await adapter.loadTracks(chapterRef);
+    expect(files.map((f) => f['title']), ['02 Rain', '03 Garden', '06-α', '06-β', 'EX']);
+    expect(files.map((f) => f['duration']), [120, 180, 120, 180, 120]);
+    expect(files.map((f) => f['hash']).toSet(), hasLength(1));
+    expect(files.map((f) => f['sourceTrackId']), [for (var i = 1; i <= 5; i++) 'chapter-$i']);
+    expect(files.first['startOffset'], 180);
+    expect(files.last['endOffset'], 900);
+    expect(files.first['headers'].keys, unorderedEquals(['Referer', 'Origin', 'User-Agent']));
+  });
+
+  test('ASMR+18 reads unlinked Japanese fields without collecting unrelated links', () async {
+    const html = '''
+      <meta name="description" content="声優：葵、翠 サークル：夕空 ジャンル：自然、雨、自然">
+      <h1>Rain</h1>
+      <p>発売日：2026年4月9日</p>
+      <p>コメント</p><a href="/circle/">Other</a>
+    ''';
+    final work = await Asmr18SourceAdapter(dio: fixtureClient(html)).loadDetail(chapterRef);
+    expect((work.name, work.release, work.description), ('夕空', '2026-04-09', null));
+    expect(work.vas!.map((v) => v.name), ['葵', '翠']);
+    expect(work.tags!.map((t) => t.name), ['自然', '雨']);
+    expect((work.age, work.duration), (null, null));
+  });
+
+  test('ASMR+18 separates adjacent plain credits without colon delimiters', () async {
+    const html = '''
+      <meta name="description" content="Voice Actor 葵 Circle 夕空 Genre 自然、雨、風">
+    ''';
+    final work = await Asmr18SourceAdapter(dio: fixtureClient(html)).loadDetail(chapterRef);
+    expect((work.name, work.description), ('夕空', null));
+    expect(work.vas!.single.name, '葵');
+    expect(work.tags!.map((t) => t.name), ['自然', '雨', '風']);
+  });
+
+  test('ASMR+18 requires evidence for 01 and never takes a duration by list position', () {
+    const later = '''
+      <a href="#t2">02 Rain00:03:00</a>
+      <a href="#t3">03 Garden00:05:00</a>
+      <p>Track2 Rain (02:00)</p><p>Track3 Garden (01:18)</p>
+    ''';
+    final without = Asmr18PageParser.chapters(later);
+    expect(without.map((c) => c.title), ['02 Rain', '03 Garden']);
+    expect(without.last.durationSeconds, 78);
+    final withFirst = Asmr18PageParser.chapters('<a href="#t1">01 Wind00:00:00</a>$later');
+    expect(withFirst.first.title, '01 Wind');
+    expect(withFirst.first.durationSeconds, 180);
+    expect(Asmr18PageParser.chapters('<a>00:00:00</a>$later').first.title, '02 Rain');
+    expect(Asmr18PageParser.chapters('$later<a>EX00:06:18</a>').last.durationSeconds, isNull);
+    final duplicate = Asmr18PageParser.chapters('''
+      <a href="#start">00:00:00</a>
+      <a href="#t1">01 Wind00:00:00</a>$later
+    ''');
+    expect(duplicate.map((c) => c.title), ['01 Wind', '02 Rain', '03 Garden']);
+    expect(duplicate[1].id, 'chapter-2');
+  });
+
+  test(
+    'ASMR+18 ignores script anchors and uses the work title for an unsegmented stream',
+    () async {
+      const html = '''
+      <h1>Night garden</h1>
+      <script>const ad = '<a>01 Ad00:00:00</a>';
+        const stream = 'https://cdn.example.test/main.m3u8';</script>
+    ''';
+      final files = await Asmr18SourceAdapter(dio: fixtureClient(html)).loadTracks(chapterRef);
+      expect(files.single['title'], 'Night garden');
+      expect(files.single['sourceTrackId'], 'full');
+      expect(files.single['startOffset'], isNull);
+    },
+  );
+
+  test('ASMR+18 keeps linked credits across line breaks and prefers an explicit release', () async {
+    const html = '''
+      <h1>Rain</h1>
+      <div>2026年10月2日4時</div>
+      <p>声優
+        <a href="/cv/one/">One</a>
+        <a href="/cv/two/">Two</a>
+      </p>
+      <p>発売日：2026年10月1日</p>
+      <p>ジャンル：<a href="/genre/rain/">Rain</a></p>
+      <p>Related works</p><p>サークル：Other</p>
+    ''';
+    final work = await Asmr18SourceAdapter(dio: fixtureClient(html)).loadDetail(chapterRef);
+    expect(work.vas!.map((v) => v.name), ['One', 'Two']);
+    expect(work.tags!.single.name, 'Rain');
+    expect(work.release, '2026-10-01');
+    expect(work.name, isNull);
+  });
+
   test('additional audio extensions expose conservative capabilities', () {
     final japanese = createJapaneseAsmrAudioExtension().manifest;
     final asmr18 = createAsmr18AudioExtension().manifest;
