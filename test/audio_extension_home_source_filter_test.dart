@@ -1,11 +1,15 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_provider.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_registry.dart';
+import 'package:kikoeru_flutter/src/models/sort_options.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
+import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_library_provider.dart';
 import 'package:kikoeru_flutter/src/providers/works_provider.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart'
@@ -16,6 +20,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
+import 'package:kikoeru_flutter/src/widgets/sort_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Subtitles extends SubtitleLibraryNotifier {
@@ -25,6 +30,7 @@ class _Subtitles extends SubtitleLibraryNotifier {
 
 class _Api extends KikoeruApiService {
   bool fail = false;
+  final orders = <(String?, String?)>[];
 
   @override
   Future<Map<String, dynamic>> getWorks({
@@ -36,6 +42,7 @@ class _Api extends KikoeruApiService {
     int? seed,
   }) async {
     if (fail) throw StateError('offline');
+    orders.add((order, sort));
     return {
       'works': [
         {'id': 123456, 'title': 'Test'},
@@ -45,7 +52,157 @@ class _Api extends KikoeruApiService {
   }
 }
 
+ProviderContainer _home(_Api api, Dio dio) {
+  final container = ProviderContainer(
+    overrides: [
+      currentUserProvider.overrideWithValue(null),
+      kikoeruApiServiceProvider.overrideWithValue(api),
+      subtitleLibraryProvider.overrideWith((_) => _Subtitles()),
+      audioExtensionRegistryProvider.overrideWithValue(AudioExtensionRegistry([])),
+      unifiedSourceServiceProvider.overrideWithValue(
+        UnifiedSourceService(
+          adapters: [HentaiAsmrSourceAdapter(dio: dio)],
+          registry: UnifiedSourceRegistry.instance,
+        ),
+      ),
+    ],
+  );
+  addTearDown(container.dispose);
+  return container;
+}
+
+Future<void> _select(ProviderContainer container, HomeSourceFilter source) {
+  final ready = Completer<void>();
+  final listener = container.listen(worksProvider, (_, next) {
+    if (next.sourceFilter == source && next.hasLoaded && !next.isLoading && !ready.isCompleted) {
+      ready.complete();
+    }
+  });
+  container.read(worksProvider.notifier).setSourceFilter(source);
+  return ready.future.whenComplete(listener.close);
+}
+
 void main() {
+  for (final saved in [false, true]) {
+    testWidgets('ASMR.one requests and displays ${saved ? 'saved release' : 'Newest by default'}', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({
+        if (saved) 'default_sort_order': 'release',
+        if (saved) 'default_sort_direction': 'asc',
+      });
+      final api = _Api();
+      final container = _home(api, Dio());
+      final notifier = container.read(worksProvider.notifier);
+      await tester.pump();
+      notifier.setSourceFilter(HomeSourceFilter.asmrOne);
+      await tester.pump();
+      final feed = container.read(worksProvider);
+      expect(api.orders, [saved ? ('release', 'asc') : ('create_date', 'desc')]);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('default_sort_order'), saved ? 'release' : null);
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('id'),
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: MediaQuery(
+            data: const MediaQueryData(size: Size(390, 844)),
+            child: CommonSortDialog(
+              currentOption: feed.sortOption,
+              currentDirection: feed.sortDirection,
+              availableOptions: const [SortOrder.release, SortOrder.createDate],
+              onSort: (_, _) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final selected = find.byWidgetPredicate((w) => w is RadioListTile && w.selected);
+      expect(
+        find.descendant(
+          of: selected,
+          matching: find.text(saved ? 'Tanggal Rilis' : 'Tanggal Katalog'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: selected, matching: find.text(saved ? 'Menaik' : 'Menurun')),
+        findsOneWidget,
+      );
+    });
+  }
+
+  test('Changing preferences off ASMR.one cannot restore its old sort on return', () async {
+    SharedPreferences.setMockInitialValues({'default_sort_order': 'release'});
+    final api = _Api();
+    final dio = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (req, handler) {
+            handler.resolve(
+              Response<String>(
+                requestOptions: req,
+                statusCode: 200,
+                data: '<a href="/RJ100000.html">Audio</a>',
+              ),
+            );
+          },
+        ),
+      );
+    final container = _home(api, dio);
+    container.read(worksProvider);
+    await Future<void>.delayed(Duration.zero);
+    await _select(container, HomeSourceFilter.asmrOne);
+    await _select(container, HomeSourceFilter.hentaiAsmr);
+    await container
+        .read(defaultSortProvider.notifier)
+        .updateDefaultSort(SortOrder.createDate, SortDirection.desc);
+    await _select(container, HomeSourceFilter.asmrOne);
+    expect(api.orders, [('release', 'desc'), ('create_date', 'desc')]);
+    expect(container.read(worksProvider).sortOption, SortOrder.createDate);
+  });
+
+  test('A failed HentaiASMR next page retains the last successful page for retry', () async {
+    SharedPreferences.setMockInitialValues({});
+    var fail = true;
+    final dio = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (req, handler) {
+            final first = req.uri.path == '/';
+            if (!first && fail) return handler.reject(DioException(requestOptions: req));
+            final start = first ? 100000 : 100040;
+            handler.resolve(
+              Response<String>(
+                requestOptions: req,
+                statusCode: 200,
+                data:
+                    List.generate(40, (i) => '<a href="/RJ${start + i}.html">Audio</a>').join() +
+                    (first ? '<a href="/page/2">Next</a>' : ''),
+              ),
+            );
+          },
+        ),
+      );
+    final container = _home(_Api(), dio);
+    final notifier = container.read(worksProvider.notifier);
+    await Future<void>.delayed(Duration.zero);
+    await _select(container, HomeSourceFilter.hentaiAsmr);
+    WorksState feed() => container.read(worksProvider);
+    expect(feed().works, hasLength(40));
+    await notifier.nextPage();
+    expect(feed().currentPage, 1);
+    expect(feed().works.first.sourceId, 'RJ100000');
+    expect(feed().sourceHealth[UnifiedSourceKind.hentaiAsmr], UnifiedSourceHealth.degraded);
+    expect(feed().loadMoreError, isNotNull);
+    fail = false;
+    await notifier.nextPage();
+    expect(feed().currentPage, 2);
+    expect(feed().works.first.sourceId, 'RJ100040');
+    expect(feed().loadMoreError, isNull);
+  });
+
   for (final source in [HomeSourceFilter.hentaiAsmr, HomeSourceFilter.asmrOne]) {
     test('Home ${source.name} refresh replaces results and exposes failure', () async {
       SharedPreferences.setMockInitialValues({});
@@ -80,29 +237,10 @@ void main() {
             },
           ),
         );
-      final container = ProviderContainer(
-        overrides: [
-          currentUserProvider.overrideWithValue(null),
-          kikoeruApiServiceProvider.overrideWithValue(api),
-          subtitleLibraryProvider.overrideWith((_) => _Subtitles()),
-          audioExtensionRegistryProvider.overrideWithValue(AudioExtensionRegistry([])),
-          unifiedSourceServiceProvider.overrideWithValue(
-            UnifiedSourceService(
-              adapters: [HentaiAsmrSourceAdapter(dio: dio)],
-              registry: UnifiedSourceRegistry.instance,
-            ),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
+      final container = _home(api, dio);
       final notifier = container.read(worksProvider.notifier);
       await Future<void>.delayed(Duration.zero);
-      final ready = Completer<void>();
-      container.listen(worksProvider, (prev, next) {
-        if (prev?.isLoading == true && !next.isLoading && !ready.isCompleted) ready.complete();
-      });
-      notifier.setSourceFilter(source);
-      await ready.future;
+      await _select(container, source);
       WorksState feed() => container.read(worksProvider);
       expect(feed().works, isNotEmpty);
       if (source == HomeSourceFilter.hentaiAsmr) {

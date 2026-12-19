@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +21,27 @@ import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/utils/source_request_headers.dart';
 
 import 'fixtures/detail_pages.dart';
+
+// Exercise Dio's status validation rather than resolving a redirect as a success.
+class _ArchiveHttp implements HttpClientAdapter {
+  _ArchiveHttp(this.respond);
+
+  final ResponseBody Function(Uri) respond;
+  final requests = <RequestOptions>[];
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? body,
+    Future<void>? cancelFuture,
+  ) async {
+    requests.add(options);
+    return respond(options.uri);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
 
 Dio _catalogClient(String Function(Uri) read) {
   return Dio()
@@ -1303,7 +1325,109 @@ void main() {
     );
     final page = await adapter.search(keyword: '', page: 1, pageSize: 3);
     expect(page.items.map((c) => c.ref.canonicalId), ['RJ100001', 'RJ100002', 'RJ100003']);
-    expect(paths, ['/', '/page/2/', '/page/3/']);
+    expect(paths, ['/', '/page/2', '/page/3']);
+  });
+
+  test('HentaiASMR fills two 40-work pages without requesting redirecting archive URLs', () async {
+    final http = _ArchiveHttp((uri) {
+      if (uri.path != '/' && uri.path.endsWith('/')) {
+        return ResponseBody.fromString(
+          '',
+          301,
+          headers: {
+            'location': [uri.path.substring(0, uri.path.length - 1)],
+          },
+        );
+      }
+      final n = uri.path == '/' ? 1 : int.parse(uri.pathSegments.last);
+      final start = 100000 + (n - 1) * 13;
+      return ResponseBody.fromString(
+        '<a class="current">$n</a>'
+        '${List.generate(14, (i) => '<a href="/RJ${start + i}.html">Work</a>').join()}'
+        '<a href="/page/${n + 1}">Next</a>',
+        200,
+      );
+    });
+    final adapter = HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    final first = await adapter.search(keyword: '', page: 1, pageSize: 40);
+    expect(first.items, hasLength(40));
+    final next = await adapter.search(keyword: '', page: 2, pageSize: 40);
+    expect(
+      [...first.items, ...next.items].map((c) => c.ref.canonicalId),
+      List.generate(80, (i) => 'RJ${100000 + i}'),
+    );
+    expect(http.requests.map((r) => r.uri.path), ['/', for (var n = 2; n <= 7; n++) '/page/$n']);
+  });
+
+  test('HentaiASMR keyword pagination keeps the encoded query on canonical pages', () async {
+    final urls = <String>[];
+    final adapter = HentaiAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        urls.add(uri.toString());
+        return '<a href="/RJ100001.html">Work</a><a href="/page/2?s=x">Next</a>';
+      }),
+    );
+    await adapter.search(keyword: 'a & b', page: 1, pageSize: 15);
+    expect(urls, ['https://hentaiasmr.moe/?s=a+%26+b', 'https://hentaiasmr.moe/page/2?s=a+%26+b']);
+  });
+
+  test('HentaiASMR blocks unsafe redirects and marks an interrupted prefix degraded', () async {
+    for (final target in ['https://other.test/path', 'http://hentaiasmr.moe/page/2']) {
+      var redirectFirst = false;
+      final http = _ArchiveHttp((uri) {
+        if (uri.path == '/' && !redirectFirst) {
+          return ResponseBody.fromString(
+            '<a href="/RJ100000.html">Work</a><a href="/page/2">Next</a>',
+            200,
+          );
+        }
+        return ResponseBody.fromString(
+          '<a href="/RJ999999.html">Wrong</a>',
+          302,
+          headers: {
+            'location': [target],
+          },
+        );
+      });
+      final adapter = HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http);
+      final result = await adapter.search(keyword: '', page: 1, pageSize: 40);
+      expect(result.items.single.ref.canonicalId, 'RJ100000');
+      expect(result.isPartial, isTrue);
+      expect(result.hasMore, isFalse);
+      redirectFirst = true;
+      await expectLater(
+        adapter.search(keyword: '', page: 1, pageSize: 40),
+        throwsA(isA<DioException>()),
+      );
+      expect(http.requests.map((r) => r.uri.path), ['/', '/page/2', '/']);
+      for (final req in http.requests) {
+        expect(req.followRedirects, isFalse);
+        expect(req.uri.origin, HentaiAsmrSourceAdapter.baseUrl);
+        expect(req.headers.keys.map((k) => k.toLowerCase()), isNot(contains('authorization')));
+        expect(req.headers.keys.map((k) => k.toLowerCase()), isNot(contains('cookie')));
+      }
+    }
+  });
+
+  test('HentaiASMR bounds repeated numbered pages and rejects the wrong page', () async {
+    var repeats = true;
+    final paths = <String>[];
+    final adapter = HentaiAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        paths.add(uri.path);
+        final n = paths.length;
+        return '<a class="current">${repeats ? n : 1}</a>'
+            '<a href="/RJ100000.html">Work</a><a href="/page/${n + 1}">Next</a>';
+      }),
+    );
+    await expectLater(adapter.search(keyword: '', page: 1, pageSize: 40), throwsStateError);
+    expect(paths, hasLength(6));
+    paths.clear();
+    repeats = false;
+    final partial = await adapter.search(keyword: '', page: 1, pageSize: 40);
+    expect(partial.isPartial, isTrue);
+    expect(partial.items.single.ref.canonicalId, 'RJ100000');
+    expect(paths, ['/', '/page/2']);
   });
 
   test('JapaneseASMR cover host receives required source headers', () {

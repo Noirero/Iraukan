@@ -23,6 +23,7 @@ class CatalogPager {
     required int maxRounds,
     required Future<SourceSearchPage> Function(int) load,
     bool allowFullOverlap = false,
+    bool keepPartialOnError = false,
   }) async {
     if (page <= 1 || _current == null) _current = _Traversal(load);
     final cursor = _current!;
@@ -32,7 +33,22 @@ class CatalogPager {
         throw StateError('Catalog page exceeds the request budget');
       }
       final next = cursor.next;
-      final batch = await cursor.load(next);
+      final SourceSearchPage batch;
+      try {
+        batch = await cursor.load(next);
+      } on Exception {
+        if (!keepPartialOnError ||
+            cursor != _current ||
+            cursor.next != next ||
+            cursor.rows.length <= end - pageSize) {
+          rethrow;
+        }
+        // A short page cannot advance by a full pageSize without skipping
+        // works. Expose only the verified prefix until the next refresh.
+        cursor.partial = true;
+        cursor.more = false;
+        break;
+      }
       if (cursor != _current || cursor.next != next) {
         throw StateError('Catalog request superseded');
       }

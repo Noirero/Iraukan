@@ -47,6 +47,7 @@ class HentaiAsmrSourceAdapter
       // An 18-post page can be followed by a 15-post page containing only
       // already seen works. Keep the same request budget across the overlap.
       allowFullOverlap: true,
+      keepPartialOnError: true,
       load: (sitePage) async {
         final html = await _getHtml(_catalogUrl('', sitePage));
         final current = RegExp(r'''<a class=["']current["']>(\d+)</a>''').firstMatch(html);
@@ -185,13 +186,9 @@ class HentaiAsmrSourceAdapter
   }
 
   String _catalogUrl(String keyword, int sitePage) {
-    final encoded = Uri.encodeQueryComponent(keyword);
-    if (keyword.isEmpty) {
-      return sitePage <= 1 ? '$baseUrl/' : '$baseUrl/page/$sitePage/';
-    }
-    return sitePage <= 1
-        ? '$baseUrl/?s=$encoded'
-        : '$baseUrl/page/$sitePage/?s=$encoded';
+    // The archive redirects /page/N/ to /page/N, including keyword searches.
+    final url = sitePage <= 1 ? '$baseUrl/' : '$baseUrl/page/$sitePage';
+    return keyword.isEmpty ? url : '$url?s=${Uri.encodeQueryComponent(keyword)}';
   }
 
   int _parseLastSitePage(String html, {required int fallback}) {

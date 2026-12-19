@@ -191,7 +191,7 @@ class WorksState extends Equatable {
 
   const WorksState({
     this.layoutType = LayoutType.bigGrid,
-    this.sortOption = SortOrder.release,
+    this.sortOption = DefaultSortState.defaultOrder,
     this.sortDirection = SortDirection.desc,
     this.displayMode = DisplayMode.all,
     this.sourceFilter = HomeSourceFilter.all,
@@ -207,6 +207,7 @@ class WorksState extends Equatable {
 
   String get activeFeedKey {
     final key = '${displayMode.name}|${sourceFilter.name}';
+    if (canSortBrowse) return '$key|${sortOption.value}|${sortDirection.value}';
     return sourceFilter == HomeSourceFilter.all || sourceFilter == HomeSourceFilter.asmr18
         ? '$key|${asmr18Category.name}'
         : key;
@@ -304,7 +305,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
     this._apiService,
     this._ref, {
     int initialPageSize = 40,
-    SortOrder initialSortOption = SortOrder.release,
+    SortOrder initialSortOption = DefaultSortState.defaultOrder,
     SortDirection initialSortDirection = SortDirection.desc,
   }) : super(WorksState(
           basePageSize: initialPageSize,
@@ -545,16 +546,26 @@ class WorksNotifier extends StateNotifier<WorksState> {
       }
       _log.captureOutput('Failed to load works for $feedKey: $e');
       final message = '加载失败: ${e.toString()}';
+      final retainPage =
+          source == HomeSourceFilter.hentaiAsmr &&
+          page > previousPage &&
+          modeState.works.isNotEmpty;
+      if (retainPage) {
+        health = const {UnifiedSourceKind.hentaiAsmr: UnifiedSourceHealth.degraded};
+      }
+      final pageError = retainPage || (append && !isAllMode);
       _updateFeedState(
         feedKey,
-        (snapshot) => (isAllMode ? const WorksModeSnapshot(hasMore: false) : snapshot).copyWith(
-          sourceHealth: health,
-          isLoading: false,
-          isRefreshing: false,
-          isLoadingMore: false,
-          error: append && !isAllMode ? null : message,
-          loadMoreError: append && !isAllMode ? message : null,
-        ),
+        (snapshot) =>
+            (isAllMode && !retainPage ? const WorksModeSnapshot(hasMore: false) : snapshot)
+                .copyWith(
+                  sourceHealth: health,
+                  isLoading: false,
+                  isRefreshing: false,
+                  isLoadingMore: false,
+                  error: pageError ? null : message,
+                  loadMoreError: pageError ? message : null,
+                ),
       );
     } finally {
       requestGate.complete(requestToken);
