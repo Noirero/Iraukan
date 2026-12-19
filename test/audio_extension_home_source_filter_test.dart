@@ -9,9 +9,11 @@ import 'package:kikoeru_flutter/src/extensions/audio_extension_provider.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_registry.dart';
 import 'package:kikoeru_flutter/src/models/sort_options.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
+import 'package:kikoeru_flutter/src/providers/history_provider.dart';
 import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_library_provider.dart';
 import 'package:kikoeru_flutter/src/providers/works_provider.dart';
+import 'package:kikoeru_flutter/src/screens/works_screen.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart'
     hide kikoeruApiServiceProvider;
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
@@ -20,8 +22,19 @@ import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
-import 'package:kikoeru_flutter/src/widgets/sort_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _Auth extends StateNotifier<AuthState> implements AuthNotifier {
+  _Auth() : super(const AuthState());
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _History extends StateNotifier<HistoryState> implements HistoryNotifier {
+  _History() : super(const HistoryState());
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _Subtitles extends SubtitleLibraryNotifier {
   @override
@@ -30,6 +43,7 @@ class _Subtitles extends SubtitleLibraryNotifier {
 
 class _Api extends KikoeruApiService {
   bool fail = false;
+  bool empty = false;
   final orders = <(String?, String?)>[];
 
   @override
@@ -45,9 +59,9 @@ class _Api extends KikoeruApiService {
     orders.add((order, sort));
     return {
       'works': [
-        {'id': 123456, 'title': 'Test'},
+        if (!empty) {'id': 123456, 'title': 'Test'},
       ],
-      'pagination': {'totalCount': 1},
+      'pagination': {'totalCount': empty ? 0 : 1},
     };
   }
 }
@@ -55,6 +69,8 @@ class _Api extends KikoeruApiService {
 ProviderContainer _home(_Api api, Dio dio) {
   final container = ProviderContainer(
     overrides: [
+      authProvider.overrideWith((_) => _Auth()),
+      historyProvider.overrideWith((_) => _History()),
       currentUserProvider.overrideWithValue(null),
       kikoeruApiServiceProvider.overrideWithValue(api),
       subtitleLibraryProvider.overrideWith((_) => _Subtitles()),
@@ -83,46 +99,48 @@ Future<void> _select(ProviderContainer container, HomeSourceFilter source) {
 }
 
 void main() {
-  for (final saved in [false, true]) {
-    testWidgets('ASMR.one requests and displays ${saved ? 'saved release' : 'Newest by default'}', (
-      tester,
-    ) async {
+  for (final mode in ['Newest by default', 'saved release', 'custom server fallback']) {
+    testWidgets('ASMR.one requests and displays $mode', (tester) async {
+      final saved = mode == 'saved release';
+      final custom = mode == 'custom server fallback';
       SharedPreferences.setMockInitialValues({
         if (saved) 'default_sort_order': 'release',
         if (saved) 'default_sort_direction': 'asc',
       });
-      final api = _Api();
+      final api = _Api()
+        ..empty = true
+        ..init('', custom ? 'https://custom.test' : KikoeruApiService.remoteHost);
       final container = _home(api, Dio());
       final notifier = container.read(worksProvider.notifier);
       await tester.pump();
       notifier.setSourceFilter(HomeSourceFilter.asmrOne);
       await tester.pump();
-      final feed = container.read(worksProvider);
       expect(api.orders, [saved ? ('release', 'asc') : ('create_date', 'desc')]);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString('default_sort_order'), saved ? 'release' : null);
+      tester.view.physicalSize = const Size(540, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       await tester.pumpWidget(
-        MaterialApp(
-          locale: const Locale('id'),
-          localizationsDelegates: S.localizationsDelegates,
-          supportedLocales: S.supportedLocales,
-          home: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 844)),
-            child: CommonSortDialog(
-              currentOption: feed.sortOption,
-              currentDirection: feed.sortDirection,
-              availableOptions: const [SortOrder.release, SortOrder.createDate],
-              onSort: (_, _) {},
-            ),
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            locale: Locale('id'),
+            localizationsDelegates: S.localizationsDelegates,
+            supportedLocales: S.supportedLocales,
+            home: WorksScreen(),
           ),
         ),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.sort));
       await tester.pumpAndSettle();
       final selected = find.byWidgetPredicate((w) => w is RadioListTile && w.selected);
       expect(
         find.descendant(
           of: selected,
-          matching: find.text(saved ? 'Tanggal Rilis' : 'Tanggal Katalog'),
+          matching: find.text(saved || custom ? 'Tanggal Rilis' : 'Tanggal Katalog'),
         ),
         findsOneWidget,
       );
@@ -130,6 +148,17 @@ void main() {
         find.descendant(of: selected, matching: find.text(saved ? 'Menaik' : 'Menurun')),
         findsOneWidget,
       );
+      if (custom) {
+        expect(find.text('Tanggal Katalog'), findsNothing);
+        await tester.tap(find.text('Menaik'));
+        await tester.pumpAndSettle();
+        expect(api.orders, [('create_date', 'desc'), ('create_date', 'asc')]);
+      } else {
+        await tester.tap(find.text(saved ? 'Tanggal Katalog' : 'Tanggal Rilis'));
+        await tester.pumpAndSettle();
+        expect(api.orders.last, saved ? ('create_date', 'asc') : ('release', 'desc'));
+      }
+      expect(prefs.getString('default_sort_order'), saved ? 'release' : null);
     });
   }
 
