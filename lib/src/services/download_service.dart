@@ -176,8 +176,7 @@ class DownloadService {
         _allowedOrigin(uri, null);
   }
 
-  // Bundled extensions already namespace their hashes. This survives a
-  // restart and lets a queued link stay public even if the account changes.
+  // The provider prefix survives a restart and a change of account.
   bool _isExtensionTask(DownloadTask task) => UnifiedSourceKind.values.any(
     (source) => source != UnifiedSourceKind.asmrOne &&
         task.hash?.startsWith('${source.id}:') == true,
@@ -212,15 +211,18 @@ class DownloadService {
   Future<void> _downloadFile(
     Uri source,
     String path, {
+    bool publicFile = false,
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
   }) async {
     final server = _server;
-    final headers = source.origin == server?.origin ? StorageService.serverCookieHeaders : null;
+    final headers = !publicFile && source.origin == server?.origin
+        ? StorageService.serverCookieHeaders
+        : null;
     var uri = source;
     for (var redirects = 0; ; redirects++) {
       try {
-        await _dio.download(
+        final response = await _dio.download(
           uri.toString(),
           path,
           options: Options(
@@ -231,6 +233,19 @@ class DownloadService {
           cancelToken: cancelToken,
           onReceiveProgress: onReceiveProgress,
         );
+        if (publicFile && cancelToken?.isCancelled != true) {
+          // An interstitial can return 200 even though no file was served.
+          final type = response.headers.value('content-type')?.split(';').first.trim().toLowerCase();
+          final file = File(path);
+          const rejected = {
+            'text/html', 'application/xhtml+xml', 'application/json',
+            'application/vnd.apple.mpegurl', 'application/x-mpegurl',
+          };
+          if (rejected.contains(type) || await file.length() == 0) {
+            await file.delete();
+            throw const FormatException('No downloadable resource');
+          }
+        }
         return;
       } on DioException catch (error) {
         final response = error.response;
@@ -242,7 +257,11 @@ class DownloadService {
         final next = Uri.tryParse(location);
         if (next == null) rethrow;
         final target = _httpUri(uri.resolveUri(next).toString());
-        if (target == null || !_allowedOrigin(target, server, previous: source)) rethrow;
+        if (target == null ||
+            (publicFile && !acceptsPublicUrl(target.toString())) ||
+            !_allowedOrigin(target, server, previous: source)) {
+          rethrow;
+        }
         uri = target;
       }
     }
@@ -984,6 +1003,7 @@ class DownloadService {
       await _downloadFile(
         uri,
         tempFilePath,
+        publicFile: _isExtensionTask(task),
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
           if (total != -1) {

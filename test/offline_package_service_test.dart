@@ -61,6 +61,7 @@ class _Network implements HttpClientAdapter {
   final requests = <RequestOptions>[];
   final release = Completer<void>();
   int? firstStatus;
+  String? contentType;
   bool offline = false;
   bool echoUrlOnFailure = false;
   String? redirect;
@@ -97,6 +98,7 @@ class _Network implements HttpClientAdapter {
       200,
       headers: {
         'content-length': ['5'],
+        if (contentType != null) 'content-type': [contentType!],
       },
     );
   }
@@ -198,52 +200,179 @@ void main() {
     return result.results.single;
   }
 
-  testWidgets('Unified direct download uses the real queue and retries without account credentials', (tester) async {
-    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
-    final context = tester.element(find.byType(Scaffold));
-    await tester.runAsync(() async {
-      await StorageService.setString('server_cookie', 'test=private-fixture');
-      await restore([], ready: false);
-      service.updateSession(host:_host, token:'session-fixture');
-      network.firstStatus = 503;
-      const hash = 'hentai_asmr:RJ123456:0';
-      final files = UnifiedFiles(const ResolvedSourceTracks(
-        source: UnifiedSourceRef(source:UnifiedSourceKind.hentaiAsmr,
-          localId:'RJ123456',detailUrl:'https://hentaiasmr.moe/work'),
-        files: [
-          {'title':'a.mp3','hash':hash,'type':'audio','mediaStreamUrl':_cdn},
-          {'title':'b.mp3','hash':'b','type':'audio','mediaStreamUrl':'$_host/api/media/stream/b.mp3'},
-          {'title':'c.mp3','hash':'c','type':'audio','mediaStreamUrl':'$_cdn&other=session-fixture'},
-        ], usedFallback:false,
-      ), _work,service,_host);
-      expect(files.downloads.keys, [hash]);
-      final rejected = service.tasksStream.firstWhere((tasks) => tasks.any((t) => t.status == _failed));
-      await files.enqueue(context,[hash], () => true);
-      await rejected.timeout(const Duration(seconds: 5));
-      await files.enqueue(context,[hash], () => true);
-      await finish(1);
-      expect(service.tasks.single.status,_done);
-      expect(network.requests,hasLength(2));
-      for (final request in network.requests) {
-        expect(request.uri.toString(),_cdn);
-        expect(request.headers.keys.map((key) => key.toLowerCase()),isNot(contains('cookie')));
-      }
-      final path = await service.getDownloadedFilePath(42,hash);
-      expect(await File(path!).readAsString(),'audio');
-      await service.reloadMetadataFromDisk();
-      expect(await service.getDownloadedFilePath(42,hash), path);
-    });
-  });
+  testWidgets(
+    'Unified direct download uses the real queue and retries without account credentials',
+    (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+      final context = tester.element(find.byType(Scaffold));
+      await tester.runAsync(() async {
+        await StorageService.setString('server_cookie', 'test=private-fixture');
+        await restore([], ready: false);
+        service.updateSession(host: _host, token: 'session-fixture');
+        network.firstStatus = 503;
+        const hash = 'hentai_asmr:RJ123456:0';
+        final files = UnifiedFiles(
+          const ResolvedSourceTracks(
+            source: UnifiedSourceRef(
+              source: UnifiedSourceKind.hentaiAsmr,
+              localId: 'RJ123456',
+              detailUrl: 'https://hentaiasmr.moe/work',
+            ),
+            files: [
+              {'title': 'a.mp3', 'hash': hash, 'type': 'audio', 'mediaStreamUrl': _cdn},
+              {
+                'title': 'b.mp3',
+                'hash': 'b',
+                'type': 'audio',
+                'mediaStreamUrl': '$_host/api/media/stream/b.mp3',
+              },
+              {
+                'title': 'c.mp3',
+                'hash': 'c',
+                'type': 'audio',
+                'mediaStreamUrl': '$_cdn&other=session-fixture',
+              },
+            ],
+            usedFallback: false,
+          ),
+          _work,
+          service,
+          _host,
+        );
+        expect(files.downloads.keys, [hash]);
+        final rejected = service.tasksStream.firstWhere(
+          (tasks) => tasks.any((t) => t.status == _failed),
+        );
+        await files.enqueue(context, [hash], () => true);
+        await rejected.timeout(const Duration(seconds: 5));
+        await files.enqueue(context, [hash], () => true);
+        await finish(1);
+        expect(service.tasks.single.status, _done);
+        expect(network.requests, hasLength(2));
+        for (final request in network.requests) {
+          expect(request.uri.toString(), _cdn);
+          expect(request.headers.keys.map((key) => key.toLowerCase()), isNot(contains('cookie')));
+        }
+        final key = service.tasks.single.hash!;
+        final path = await service.getDownloadedFilePath(42, key);
+        expect(await File(path!).readAsString(), 'audio');
+        await service.reloadMetadataFromDisk();
+        expect(await service.getDownloadedFilePath(42, key), path);
+        // The adapter numbers links by document order. A newly inserted link
+        // at index zero must not inherit a.mp3, even after a disk rescan.
+        final reordered = UnifiedFiles(
+          ResolvedSourceTracks(
+            source: files.resolved.source,
+            files: const [
+              {
+                'title': 'new.mp3',
+                'hash': hash,
+                'type': 'audio',
+                'mediaStreamUrl': 'https://cdn.test/new.mp3',
+              },
+              {
+                'title': 'a.mp3',
+                'hash': 'hentai_asmr:RJ123456:1',
+                'type': 'audio',
+                'mediaStreamUrl': _cdn,
+              },
+            ],
+            usedFallback: false,
+          ),
+          _work,
+          service,
+          _host,
+        );
+        await reordered.enqueue(context, reordered.downloads.keys, () => true);
+        expect(service.tasks.where((t) => t.fileName.endsWith('/new.mp3')).single.hash, isNot(key));
+        expect(service.tasks.where((t) => t.fileName.endsWith('/a.mp3')).single.hash, key);
+      });
+    },
+  );
+
+  testWidgets(
+    'EroVoice URL-based local IDs can queue public files without embedding the page URL in task IDs',
+    (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+      final context = tester.element(find.byType(Scaffold));
+      await tester.runAsync(() async {
+        await restore([]);
+        const page = 'https://e.erovoice.us/2026/12/example.html';
+        const hash = 'ero_voice:$page:0';
+        final files = UnifiedFiles(
+          const ResolvedSourceTracks(
+            source: UnifiedSourceRef(
+              source: UnifiedSourceKind.eroVoice,
+              localId: page,
+              detailUrl: page,
+            ),
+            files: [
+              {'title': 'a.mp3', 'hash': hash, 'type': 'audio', 'mediaStreamUrl': _cdn},
+            ],
+            usedFallback: false,
+          ),
+          _work.copyWith(id: -42),
+          service,
+          _host,
+        );
+        expect(files.downloads.keys, [hash]);
+        await files.enqueue(context, [hash], () => true);
+        await finish(1);
+        final task = service.tasks.single;
+        expect(task.id, isNot(contains(page)));
+        expect(task.hash, startsWith('ero_voice:'));
+        await service.reloadMetadataFromDisk();
+        expect(await service.getDownloadedFilePath(-42, task.hash), isNotNull);
+      });
+    },
+  );
+
+  for (final redirect in [false, true]) {
+    test(
+      'Unified rejects ${redirect ? "an account redirect" : "a provider HTML response"}',
+      () async {
+        await restore([]);
+        if (redirect) {
+          network.redirect = '$_host/api/media/stream/a.mp3';
+        } else {
+          network.contentType = 'text/html; charset=utf-8';
+        }
+        const hash = 'hentai_asmr:RJ123456:0';
+        final finished = service.tasksStream.firstWhere(
+          (tasks) => tasks.any((t) => t.status == _failed || t.status == _done),
+        );
+        await service.addTask(
+          workId: 42,
+          workTitle: 'Example',
+          fileName: 'HentaiASMR/a.mp3',
+          downloadUrl: _cdn,
+          hash: hash,
+        );
+        network.release.complete();
+        expect((await finished.timeout(const Duration(seconds: 5))).single.status, _failed);
+        expect(network.requests.single.uri.toString(), _cdn);
+        expect(await service.getDownloadedFilePath(42, hash), isNull);
+      },
+    );
+  }
 
   test('restored provider-local files stay offline until the actual file disappears', () async {
     const hash = 'ero_voice:BJ123456:0';
-    final file = await File('${downloads.path}/-42/EroVoice/a.mp3').create(recursive:true);
+    final file = await File('${downloads.path}/-42/EroVoice/a.mp3').create(recursive: true);
     await file.writeAsString('audio');
     await restore([
-      DownloadTask(id:'local', workId:-42, workTitle:'Example', fileName:'EroVoice/a.mp3',
-        hash:hash, downloadUrl:_cdn, createdAt:DateTime(2026), status:_done),
+      DownloadTask(
+        id: 'local',
+        workId: -42,
+        workTitle: 'Example',
+        fileName: 'EroVoice/a.mp3',
+        hash: hash,
+        downloadUrl: _cdn,
+        createdAt: DateTime(2026),
+        status: _done,
+      ),
     ]);
-    expect(await service.getDownloadedFilePath(-42,hash), file.path);
+    expect(await service.getDownloadedFilePath(-42, hash), file.path);
     await file.delete();
     await service.reloadMetadataFromDisk();
     expect(service.tasks, isEmpty);
@@ -252,14 +381,17 @@ void main() {
 
   test('an extension URL cannot acquire credentials on a session switch', () async {
     await StorageService.setString('server_cookie', 'test=private-fixture');
-    service.updateSession(host:'https://cdn.test', token:'session-fixture');
-    await restore([_task('hentai_asmr:RJ123456:0',_pending,url:_cdn)], ready:false);
-    expect(service.tasks.single.status,_pending);
+    service.updateSession(host: 'https://cdn.test', token: 'session-fixture');
+    await restore([_task('hentai_asmr:RJ123456:0', _pending, url: _cdn)], ready: false);
+    expect(service.tasks.single.status, _pending);
     expect(network.requests, isEmpty);
-    service.updateSession(host:_host, token:'session-fixture');
+    service.updateSession(host: _host, token: 'session-fixture');
     await finish(1);
     expect(network.requests.single.uri.toString(), _cdn);
-    expect(network.requests.single.headers.keys.map((key) => key.toLowerCase()), isNot(contains('cookie')));
+    expect(
+      network.requests.single.headers.keys.map((key) => key.toLowerCase()),
+      isNot(contains('cookie')),
+    );
   });
 
   Future<void> legacy(DownloadStatus status, {bool ready = true}) async {

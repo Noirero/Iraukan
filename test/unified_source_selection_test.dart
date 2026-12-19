@@ -146,6 +146,7 @@ class _Queue extends Fake implements DownloadService {
   List<DownloadTask> tasks = [];
   final paths = <String, String>{};
   final queued = <String>[];
+  final keys = <String, String>{};
   @override
   Stream<List<DownloadTask>> get tasksStream => changes.stream;
   @override
@@ -167,7 +168,8 @@ class _Queue extends Fake implements DownloadService {
     String? coverUrl,
     String? relativePath,
   }) async {
-    queued.add('$workId:$hash:$fileName');
+    queued.add('$workId:$fileName');
+    keys[fileName] = hash!;
     return EnqueueResult.added;
   }
 
@@ -636,8 +638,8 @@ void main() {
       expect(find.text('stream.mp3'), findsOneWidget);
       await t.tap(find.text('Download (1)'));
       await t.pumpAndSettle();
-      expect(queue.queued, ['123456:shared:JapaneseASMR/stream.mp3']);
-      queue.paths['shared'] = '/download/stream.mp3';
+      expect(queue.queued, ['123456:JapaneseASMR/stream.mp3']);
+      queue.paths[queue.keys.values.single] = '/download/stream.mp3';
       queue.emit(DownloadStatus.completed);
       await t.pumpAndSettle();
       expect(find.text('Available offline'), findsNWidgets(2));
@@ -684,8 +686,6 @@ void main() {
           ),
         );
       });
-      queue.paths['readme.txt'] = text.path;
-      queue.paths['extra.png'] = image.path;
       a.tracks = () async => [
         direct('one.mp3'),
         direct('readme.txt', type: 'text'),
@@ -712,12 +712,14 @@ void main() {
       await t.pump();
       await t.tap(find.text('Unduh (1)'));
       await t.pumpAndSettle();
-      expect(queue.queued, ['123456:one.mp3:HentaiASMR/one.mp3']);
+      expect(queue.queued, ['123456:HentaiASMR/one.mp3']);
       await t.tap(find.byTooltip('Unduh file'));
       await t.pumpAndSettle();
       await t.tap(find.text('Unduh (3)'));
       await t.pumpAndSettle();
       expect(queue.queued.length, 4);
+      queue.paths[queue.keys['HentaiASMR/readme.txt']!] = text.path;
+      queue.paths[queue.keys['HentaiASMR/extra.png']!] = image.path;
       queue.emit(DownloadStatus.downloading);
       await t.pumpAndSettle();
       expect(find.text('Mengunduh · 25%'), findsNWidgets(2));
@@ -1171,19 +1173,22 @@ void main() {
       }
     },
   );
-  test('automatic fallback cannot borrow the account cover or another source’s credits', () async {
-    a.tracks = () async => [];
-    final resolved = await service.resolveTracks(
-      work.copyWith(name: 'Primary circle', sourceUrl: '$host/primary'),
-      host: host,
-      token: 'session-fixture',
-    );
-    final track = resolved.tracks.single;
-    expect(resolved.source.source, second);
-    expect(track.artworkUrl, isNull);
-    expect(track.artist, isNull);
-    expect(track.album, work.sourceId);
-  });
+  test(
+    'automatic fallback cannot borrow the account cover or another source’s credits',
+    () async {
+      a.tracks = () async => [];
+      final resolved = await service.resolveTracks(
+        work.copyWith(name: 'Primary circle', sourceUrl: '$host/primary'),
+        host: host,
+        token: 'session-fixture',
+      );
+      final track = resolved.tracks.single;
+      expect(resolved.source.source, second);
+      expect(track.artworkUrl, isNull);
+      expect(track.artist, isNull);
+      expect(track.album, work.sourceId);
+    },
+  );
   test('security: session must stay off an unrelated media origin', () async {
     final random = Random.secure();
     final token = List.generate(

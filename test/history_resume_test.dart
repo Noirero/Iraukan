@@ -218,7 +218,12 @@ void main() {
     adapters = {for (final kind in _urls.keys) kind: _Adapter(kind)};
   });
 
-  Future<void> showCard(WidgetTester tester, Work work, AudioTrack track, {bool shelf = false}) async {
+  Future<void> showCard(
+    WidgetTester tester,
+    Work work,
+    AudioTrack track, {
+    bool shelf = false,
+  }) async {
     final record = HistoryRecord(
       work: work,
       lastPlayedTime: DateTime(2026),
@@ -248,7 +253,9 @@ void main() {
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,
           navigatorObservers: [routes],
-          home: Scaffold(body: shelf ? const ContinueListeningSection() : HistoryWorkCard(record: restored!)),
+          home: Scaffold(
+            body: shelf ? const ContinueListeningSection() : HistoryWorkCard(record: restored!),
+          ),
         ),
       ),
     );
@@ -266,19 +273,29 @@ void main() {
   }
 
   for (final shelf in [false, true]) {
-    testWidgets('${shelf ? "Continue Listening" : "History"} opens the saved local Mark on its recorded mirror', (tester) async {
-      final marks = LocalWorkMarkService.instance;
-      await marks.setStatus([], _work.copyWith(sourceUrl: _urls[UnifiedSourceKind.hentaiAsmr]), LocalMarkStatus.replay);
-      registry.clear();
-      await showCard(tester, _work.copyWith(sourceUrl:_urls[_japanese]), _saved, shelf:shelf);
-      await tester.tap(find.text(_work.title));
-      await tester.pumpAndSettle();
-      expect(find.byType(UnifiedWorkDetailScreen), findsOneWidget);
-      expect(find.descendant(of:find.byType(AppBar), matching:find.byIcon(Icons.replay)),findsOneWidget);
-      expect(api.requests, isEmpty);
-      expect(adapters[_one]!.calls, 0);
-      await marks.save([]);
-    });
+    testWidgets(
+      '${shelf ? "Continue Listening" : "History"} opens the saved local Mark on its recorded mirror',
+      (tester) async {
+        final marks = LocalWorkMarkService.instance;
+        await marks.setStatus(
+          [],
+          _work.copyWith(sourceUrl: _urls[UnifiedSourceKind.hentaiAsmr]),
+          LocalMarkStatus.replay,
+        );
+        registry.clear();
+        await showCard(tester, _work.copyWith(sourceUrl: _urls[_japanese]), _saved, shelf: shelf);
+        await tester.tap(find.text(_work.title));
+        await tester.pumpAndSettle();
+        expect(find.byType(UnifiedWorkDetailScreen), findsOneWidget);
+        expect(
+          find.descendant(of: find.byType(AppBar), matching: find.byIcon(Icons.replay)),
+          findsOneWidget,
+        );
+        expect(api.requests, isEmpty);
+        expect(adapters[_one]!.calls, 0);
+        await marks.save([]);
+      },
+    );
   }
 
   for (final kind in _urls.keys.where((kind) => kind != _one)) {

@@ -328,7 +328,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   void _message(String message) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 
-  Future<void> _play(int index, {Duration? resume, bool all = false}) async {
+  Future<void> _play(UnifiedFiles files, int index, {Duration? resume, bool all = false}) async {
+    if (_resolved != files.resolved) return;
     final generation = _generation;
     final request = ++_playRequest;
     final tracks = _tracks;
@@ -338,17 +339,20 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       final player = ref.read(audioPlayerControllerProvider.notifier);
       final downloads = ref.read(unifiedDownloadsProvider);
       final offline = <String, String>{};
-      final hashes = tracks.map((track) => track.hash).toSet();
+      final hashes = {
+        for (final track in tracks)
+          if (files.taskHash(track.hash) case final key?) key: track.hash!,
+      };
       for (final task in downloads.tasks) {
         if (task.workId != widget.work.id ||
             task.status != DownloadStatus.completed ||
             task.hash == null ||
-            !hashes.contains(task.hash)) {
+            !hashes.containsKey(task.hash)) {
           continue;
         }
         try {
           final path = await downloads.getDownloadedFilePath(task.workId, task.hash);
-          if (path != null) offline[task.hash!] = path;
+          if (path != null) offline[hashes[task.hash]!] = path;
         } catch (_) {
           // Storage can be unmounted. The validated source is still playable.
         }
@@ -363,7 +367,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
               artist: work.name,
               album: work.title,
               artworkUrl: work.images?.firstOrNull,
-              url: offline.containsKey(track.hash) ? LocalFileUrl.fromPath(offline[track.hash]!) : null,
+              url: offline.containsKey(track.hash)
+                  ? LocalFileUrl.fromPath(offline[track.hash]!)
+                  : null,
               playbackHeaders: offline.containsKey(track.hash) ? const {} : null,
             ),
         ],
@@ -630,10 +636,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     'Your choice: ${_preferredSource!.label}. Unavailable here. Your preference is saved.',
                   ),
                 ),
-              if (resume != null) ...[
+              if (resume != null && files != null) ...[
                 const SizedBox(height: 8),
                 FilledButton.icon(
-                  onPressed: () => _play(resume.index, resume: resume.position),
+                  onPressed: () => _play(files, resume.index, resume: resume.position),
                   icon: const Icon(Icons.play_arrow),
                   label: Text(
                     '${_text("Lanjutkan mendengarkan", "Continue listening")}\n'
@@ -651,8 +657,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                   key: ObjectKey(resolved),
                   files: files,
                   progress: _progress,
-                  onPlay: _play,
-                  onPlayAll: () => _play(0, all: true),
+                  onPlay: (index) => _play(files, index),
+                  onPlayAll: () => _play(files, 0, all: true),
                 )
               else
                 Text(resourceHeading(context, only), style: style.titleMedium),

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -42,7 +43,7 @@ String _type(Map file) => file['type']?.toString().toLowerCase() ?? '';
 String _url(Map file) =>
     (file['mediaDownloadUrl'] ?? file['mediaStreamUrl'] ?? file['url'] ?? '').toString().trim();
 
-typedef _Download = ({String hash, String url, String path});
+typedef _Download = ({String hash, String taskHash, String url, String path});
 
 /// One physical file may serve multiple chapters. Only the download picker
 /// groups by hash; playback and progress always use the resolver's queue.
@@ -70,7 +71,6 @@ class UnifiedFiles {
             source == UnifiedSourceKind.asmrOne ||
             hash == null ||
             hash.isEmpty ||
-            hash.contains(RegExp(r'[/\\?\x00-\x1f]')) ||
             _name(file).isEmpty ||
             !paths.containsKey(hash) ||
             !queue.acceptsPublicUrl(url, host: host)) {
@@ -92,7 +92,17 @@ class UnifiedFiles {
         final path = segmented
             ? DownloadFilePathService.safePathSegment(uri.pathSegments.last)
             : paths[hash]!;
-        downloads.putIfAbsent(hash, () => (hash: hash, url: url, path: path));
+        // Some adapter hashes are list positions or contain the page URL.
+        // Keep them for playback, but identify the queued file by its own URL.
+        downloads.putIfAbsent(
+          hash,
+          () => (
+            hash: hash,
+            taskHash: '${source.id}:${work.id}:${sha256.convert(utf8.encode(url))}',
+            url: url,
+            path: path,
+          ),
+        );
       }
     }
 
@@ -104,6 +114,8 @@ class UnifiedFiles {
   final DownloadService queue;
   final String? host;
   final downloads = <String, _Download>{};
+  String? taskHash(String? hash) =>
+      resolved.source.source == UnifiedSourceKind.asmrOne ? hash : downloads[hash]?.taskHash;
   bool hasSubtitle = false;
   final subtitleLanguages = <String>{};
 
@@ -191,15 +203,18 @@ class UnifiedFiles {
         continue;
       }
       try {
-        final existing = queue.tasks
-            .where((t) => t.workId == work.id && t.hash == hash)
+        final tasks = queue.tasks;
+        final existing = tasks
+            .where((t) => t.workId == work.id && t.hash == item.taskHash)
             .firstOrNull;
         if (existing?.status == DownloadStatus.paused) {
           await queue.resumeTasks([existing!.id]);
           continue;
         }
         final path = '${resolved.source.source.label}/${item.path}';
-        if (queue.tasks.any((t) => t.workId == work.id && t.hash != hash && t.fileName == path)) {
+        if (tasks.any(
+          (t) => t.workId == work.id && t.hash != item.taskHash && t.fileName == path,
+        )) {
           failed++;
           continue;
         }
@@ -208,7 +223,7 @@ class UnifiedFiles {
           workTitle: work.title,
           fileName: path,
           downloadUrl: item.url,
-          hash: hash,
+          hash: item.taskHash,
         );
         if (result == EnqueueResult.unavailable) failed++;
       } catch (_) {
@@ -399,7 +414,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                   : (elapsed.inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0);
               final hash = file['hash']?.toString().trim();
               final item = files.downloads[hash];
-              final task = tasks[hash];
+              final task = tasks[files.taskHash(hash)];
               final preview =
                   (FileTreeUtils.isImage(file) ||
                       FileTreeUtils.isText(file) ||
