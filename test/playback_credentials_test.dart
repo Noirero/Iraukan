@@ -91,6 +91,8 @@ class _Player extends Fake implements AudioPlayer {
 
   final positions = StreamController<Duration>.broadcast();
   @override
+  Stream<PlaybackEvent> get playbackEventStream => const Stream.empty();
+  @override
   Stream<PlayerState> get playerStateStream => const Stream.empty();
   @override
   Stream<Duration> get positionStream => positions.stream;
@@ -132,6 +134,56 @@ class _Player extends Fake implements AudioPlayer {
     received = url;
     if (failure != null) throw failure!;
     return duration;
+  }
+}
+
+class _OpusPlayer extends _Player {
+  final events = StreamController<PlaybackEvent>.broadcast(sync: true);
+  final directPlay = Completer<void>();
+  final retried = Completer<void>();
+  final loading = Completer<void>();
+  Completer<void>? loadGate;
+  CachingStreamAudioSource? fallback;
+  @override
+  Stream<PlaybackEvent> get playbackEventStream => events.stream;
+  @override
+  bool playing = false;
+  @override
+  Future<void> play() {
+    playing = true;
+    if (++starts == 1) return directPlay.future;
+    retried.complete();
+    return Future.value();
+  }
+
+  @override
+  Future<void> stop() async {
+    playing = false;
+    directPlay.completeError(PlatformException(code: '0'));
+  }
+
+  @override
+  Future<void> pause() async {
+    playing = false;
+  }
+
+  @override
+  Future<Duration?> setAudioSource(
+    AudioSource source, {
+    bool preload = true,
+    int? initialIndex,
+    Duration? initialPosition,
+  }) async {
+    fallback = source as CachingStreamAudioSource;
+    loading.complete();
+    await loadGate?.future;
+    return duration;
+  }
+
+  @override
+  Future<void> dispose() async {
+    await events.close();
+    await super.dispose();
   }
 }
 
@@ -358,6 +410,61 @@ void main() {
     expect(service.currentTrack?.id, 'vpn');
     expect(player.starts, 0);
   });
+
+  const opus = AudioTrack(
+    id: 'a_cpz',
+    title: 'Opus',
+    url: 'https://newapi.asmrhentai.net/storage/RJ244551/a_cpz.opus',
+    hash: 'asmr_hentai_net:RJ244551:a_cpz',
+    sourceKey: 'asmr_hentai_net',
+    playbackHeaders: {'Referer': 'https://asmrhentai.net', 'Origin': 'https://asmrhentai.net'},
+  );
+
+  test('RJ244551 retries a native stream error while play is still pending', () async {
+    final player = _OpusPlayer();
+    final service = AudioPlayerService.forTesting(player);
+    addTearDown(service.dispose);
+    await service.updateQueue([opus]);
+    await service.play();
+    expect(player.received, opus.url);
+    expect(player.directPlay.isCompleted, isFalse);
+    player.events.addError(PlatformException(code: '0', message: 'private error'));
+    expect(player.directPlay.isCompleted, isTrue);
+    await player.retried.future;
+    expect(player.fallback!.uri.toString(), opus.url);
+    expect(player.fallback!.headers, opus.playbackHeaders);
+    expect(player.fallback!.contentTypeOverride, 'audio/ogg');
+    player.events.addError(PlatformException(code: '0'));
+    expect(player.starts, 2);
+    expect(player.playing, isFalse);
+    expect(LogService.instance.logs.any((e) => e.message.contains('private error')), isFalse);
+  });
+
+  for (final interruption in ['pause', 'new queue', 'lost VPN']) {
+    test('$interruption during Opus recovery cancels the pending restart', () async {
+      final player = _OpusPlayer()..loadGate = Completer<void>();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      addTearDown(() => VpnRoute.blocked = false);
+      await service.updateQueue([opus]);
+      await service.play();
+      player.events.addError(PlatformException(code: '0'));
+      await player.loading.future;
+      switch (interruption) {
+        case 'pause':
+          await service.pause();
+        case 'new queue':
+          await service.updateQueue([opus.copyWith(id: 'other')]);
+        case 'lost VPN':
+          VpnRoute.close();
+      }
+      player.loadGate!.complete();
+      await player.loadGate!.future;
+      await service.persistPlaybackPosition();
+      expect(player.starts, 1);
+      expect(player.playing, isFalse);
+    });
+  }
 
   test('a lost VPN blocks HLS start and replay', () async {
     final player = _Player();

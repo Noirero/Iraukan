@@ -207,6 +207,8 @@ class _Fallback extends Fake implements AudioPlayerService {
 
 class _Backend extends Fake implements AudioPlayer {
   @override
+  Stream<PlaybackEvent> get playbackEventStream => const Stream.empty();
+  @override
   Stream<PlayerState> get playerStateStream => const Stream.empty();
   @override
   Stream<Duration> get positionStream => const Stream.empty();

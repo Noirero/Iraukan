@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -92,7 +93,7 @@ class AudioPlayerService {
   bool _isRestoringSession = false;
   bool _sessionCompleted = false;
   bool _handlingTrackCompletion = false;
-  bool _headerAwareRecoveryInProgress = false;
+  Object? _opusAttempt;
   String? _headerAwareFallbackTrackId;
   int _pauseGeneration = 0;
   String? _sessionOwnerKey;
@@ -299,6 +300,14 @@ class AudioPlayerService {
   }
 
   void _setupPlayerListeners() {
+    // On Android a post-prepare ExoPlayer failure is sent on the event
+    // channel. play() can still be pending and playerStateStream omits errors.
+    _player.playbackEventStream.listen(null, onError: (Object error) {
+      final track = currentTrack;
+      if (track == null || _opusAttempt == null || !_player.playing) return;
+      unawaited(_recoverHeaderAwarePlayback(track, error));
+    });
+
     // 预加载下一首：当前剩余时长低于阈值时，后台提前缓存队列中下一首
     _player.positionStream.listen((absolutePosition) {
       final logicalPosition = _logicalPosition(absolutePosition);
@@ -310,6 +319,9 @@ class AudioPlayerService {
 
     // Listen to player state changes
     _player.playerStateStream.listen((state) {
+      if (_opusAttempt != null) {
+        _log.info('ASMR Hentai Opus ${state.processingState.name}, playing=${state.playing}', tag: 'Audio');
+      }
       if (state.playing && state.processingState == ProcessingState.completed) {
         if (Platform.isMacOS) {
           // macOS: Use dedicated handler to prevent duplicate triggers
@@ -470,6 +482,7 @@ class AudioPlayerService {
 
     // 换曲目后清空预加载标记，让新的"下一首"可重新触发预取
     _prefetchedNextHash = null;
+    _opusAttempt = null;
     _headerAwareFallbackTrackId = null;
     _sessionCompleted = false;
     _lastSessionPositionMs = 0;
@@ -906,12 +919,14 @@ class AudioPlayerService {
     // just_audio can fail before the position write completes. Observe it
     // immediately, without awaiting the lifetime of the playing track.
     final track = currentTrack;
+    final attempt = !_isSwitchingTrack && track != null && AudioStreamStrategy.shouldTryHeaderAwareFallback(track)
+        ? Object()
+        : null;
+    _opusAttempt = attempt;
     unawaited(
       Future<void>.sync(_player.play).catchError((Object error) {
         _log.captureOutput('[Audio] Playback failed: ${error.runtimeType}');
-        if (track != null &&
-            identical(track, currentTrack) &&
-            AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
+        if (track != null && attempt != null && identical(attempt, _opusAttempt)) {
           unawaited(_recoverHeaderAwarePlayback(track, error));
         }
       }),
@@ -938,23 +953,36 @@ class AudioPlayerService {
     AudioTrack track,
     Object originalError,
   ) async {
-    if (_headerAwareRecoveryInProgress ||
-        _headerAwareFallbackTrackId == track.id ||
-        currentTrack?.id != track.id) {
-      return;
-    }
+    if (!identical(track, currentTrack) || VpnRoute.blocked) return;
     final hash = track.hash;
     if (hash == null || hash.isEmpty) return;
 
-    _headerAwareRecoveryInProgress = true;
+    // The original play Future may fail as well. Only this attempt may
+    // resume after stopping; pause, a new load or a route stop cancels it.
+    final recovery = Object();
+    _opusAttempt = recovery;
+    bool current() => identical(recovery, _opusAttempt) &&
+        identical(track, currentTrack) && !VpnRoute.blocked;
+    final code = switch (originalError) {
+      PlatformException(:final code) => int.tryParse(code),
+      PlayerException(:final code) => code,
+      _ => null,
+    };
+    final fallback = _headerAwareFallbackTrackId == track.id;
+    _log.warning(
+      'ASMR Hentai Opus ${fallback ? 'range' : 'direct'}: ${code ?? originalError.runtimeType}',
+      tag: 'Audio',
+    );
     final resumePosition = _logicalPosition(_player.position);
     try {
-      _log.captureOutput(
-        '[Audio] Retrying protected Opus through header-aware range source '
-        'after runtime playback error: ${originalError.runtimeType}',
-      );
+      if (fallback) {
+        await pause();
+        return;
+      }
       await _player.stop();
+      if (!current()) return;
       await CacheService.resetAudioCachePartial(hash);
+      if (!current()) return;
       final source = CachingStreamAudioSource(
         uri: Uri.parse(track.url),
         hash: hash,
@@ -962,37 +990,31 @@ class AudioPlayerService {
         contentTypeOverride: 'audio/ogg',
       );
       VpnRoute.requireOpen();
-      await _player.setAudioSource(source);
       _headerAwareFallbackTrackId = track.id;
+      await _player.setAudioSource(source);
+      if (!current()) return;
 
       final absolutePosition = track.isSegmented
           ? track.toAbsolutePosition(resumePosition)
           : resumePosition;
       if (absolutePosition > Duration.zero) {
         await _player.seek(absolutePosition);
+        if (!current()) return;
       }
 
       VpnRoute.requireOpen();
-      final retryPlayback = _player.play();
-      _updatePlaybackState();
-      unawaited(
-        retryPlayback.catchError((Object error, StackTrace stackTrace) {
-          _log.captureOutput(
-            '[Audio] Header-aware runtime retry failed: ${error.runtimeType}',
-          );
-        }),
-      );
+      await play();
     } catch (error) {
-      _headerAwareFallbackTrackId = null;
+      if (!current()) return;
+      _opusAttempt = null;
       _log.captureOutput(
         '[Audio] Header-aware runtime recovery failed: ${error.runtimeType}',
       );
-    } finally {
-      _headerAwareRecoveryInProgress = false;
     }
   }
 
   Future<void> pause() async {
+    _opusAttempt = null;
     _pauseGeneration++;
     await _player.pause();
     _updatePlaybackState();
@@ -1001,6 +1023,7 @@ class AudioPlayerService {
   }
 
   Future<void> stop() async {
+    _opusAttempt = null;
     _pauseGeneration++;
     await _player.stop();
     _updatePlaybackState();
@@ -1478,6 +1501,7 @@ class AudioPlayerService {
 
   // Cleanup
   Future<void> dispose() async {
+    _opusAttempt = null;
     await persistPlaybackPosition();
     _completionCheckTimer?.cancel();
     await _hapticsService.stop();

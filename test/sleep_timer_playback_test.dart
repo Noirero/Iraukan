@@ -24,6 +24,8 @@ const _second = AudioTrack(
 
 class _Player extends Fake implements AudioPlayer {
   @override
+  Stream<PlaybackEvent> get playbackEventStream => const Stream.empty();
+  @override
   AudioSource? get audioSource => null;
   final states = StreamController<PlayerState>.broadcast();
   int plays = 0;

@@ -38,6 +38,7 @@ class HentaiAsmrSourceAdapter
     required int pageSize,
     required String feed,
   }) {
+    final reader = feed == 'reader';
     // Mixed video/audio archives have a variable number of RJ links. A
     // fixed offset into 15 results repeats or drops works at page boundaries.
     return pagerFor(feed).read(
@@ -49,20 +50,20 @@ class HentaiAsmrSourceAdapter
       allowFullOverlap: true,
       // A single-source page can retry in place. Combined results can
       // advance on other providers, so keep any verified rows there.
-      keepPartialOnError: page == 1 || feed != 'single',
+      keepPartialOnError: page == 1 || feed.startsWith('combined:'),
       load: (sitePage) async {
         final String html;
         try {
-          html = await _getHtml(_catalogUrl('', sitePage));
+          html = reader ? await _readArchive(sitePage) : await _getHtml(_catalogUrl('', sitePage));
         } on DioException catch (error) {
-          reportCatalogFailure(kind, sitePage, error);
+          reportCatalogFailure(kind, sitePage, error, reader: reader);
           rethrow;
         }
         final current = RegExp(r'''<a class=["']current["']>(\d+)</a>''').firstMatch(html);
-        if (current != null && int.tryParse(current[1]!) != sitePage) {
+        if ((reader || current != null) && current?[1] != '$sitePage') {
           throw const FormatException('Unexpected HentaiASMR page');
         }
-        final items = _parseCatalogPage(html);
+        final items = _parseCatalogPage(html, reader: reader);
         if (items.isEmpty && !html.contains('data-video-uid')) {
           throw const FormatException('No HentaiASMR catalog found');
         }
@@ -73,6 +74,30 @@ class HentaiAsmrSourceAdapter
         );
       },
     );
+  }
+
+  // Only a numbered public archive can go to the reader. Never forward a
+  // search, detail URL, provider defaults, or credentials to another origin.
+  Future<String> _readArchive(int page) async {
+    final url = _catalogUrl('', page);
+    final response = await _dio.fetch<String>(RequestOptions(
+      path: 'https://r.jina.ai/$url',
+      connectTimeout: _dio.options.connectTimeout,
+      receiveTimeout: _dio.options.receiveTimeout,
+      followRedirects: false,
+      responseType: ResponseType.plain,
+      headers: const {
+        'User-Agent': 'Hiraukan/3.8 UnifiedSources',
+        'Accept': 'text/html',
+        'X-Return-Format': 'html',
+      },
+    ));
+    final html = response.data ?? '';
+    final canonical = page == 1 ? baseUrl : url;
+    if (!html.contains('<link rel="canonical" href="$canonical">')) {
+      throw const FormatException('Unexpected HentaiASMR archive');
+    }
+    return html;
   }
 
   @override
@@ -212,7 +237,7 @@ class HentaiAsmrSourceAdapter
     return lastPage;
   }
 
-  List<SourceWorkCandidate> _parseCatalogPage(String html) {
+  List<SourceWorkCandidate> _parseCatalogPage(String html, {bool reader = false}) {
     final base = Uri.parse(baseUrl);
     final anchorPattern = RegExp(
       r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>''',
@@ -239,10 +264,12 @@ class HentaiAsmrSourceAdapter
       final localId = canonical.toUpperCase();
       final detailUrl =
           SourceHtmlParser.resolveUrl(rawUrl, base: base) ?? rawUrl;
+      if (reader && !detailUrl.startsWith('$baseUrl/')) continue;
       final plain = SourceHtmlParser.stripTags(body);
       final candidateTitle = _cleanCatalogTitle(plain, canonical);
       final duration = SourceHtmlParser.parseDurationSeconds(plain);
-      final cover = SourceHtmlParser.extractFirstImage(body, base: base);
+      var cover = SourceHtmlParser.extractFirstImage(body, base: base);
+      if (reader && cover != null && !cover.startsWith('$baseUrl/')) cover = null;
 
       final existing = entries[localId];
       if (existing == null) {

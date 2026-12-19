@@ -92,12 +92,15 @@ List<HomeSourceFilter> availableHomeSourceFilters(
       .toList(growable: false);
 }
 
+enum HentaiCatalogAccess { direct, denied, reader }
+
 class WorksModeSnapshot extends Equatable {
   static const _noValue = Object();
 
   final List<Work> works;
   final List<Work> rawWorks;
   final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
+  final HentaiCatalogAccess hentaiAccess;
   final bool isLoading;
   final bool isRefreshing;
   final bool isLoadingMore;
@@ -113,6 +116,7 @@ class WorksModeSnapshot extends Equatable {
     this.works = const [],
     this.rawWorks = const [],
     this.sourceHealth = const {},
+    this.hentaiAccess = HentaiCatalogAccess.direct,
     this.isLoading = false,
     this.isRefreshing = false,
     this.isLoadingMore = false,
@@ -129,6 +133,7 @@ class WorksModeSnapshot extends Equatable {
     List<Work>? works,
     List<Work>? rawWorks,
     Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
+    HentaiCatalogAccess? hentaiAccess,
     bool? isLoading,
     bool? isRefreshing,
     bool? isLoadingMore,
@@ -144,6 +149,7 @@ class WorksModeSnapshot extends Equatable {
       works: works ?? this.works,
       rawWorks: rawWorks ?? this.rawWorks,
       sourceHealth: sourceHealth ?? this.sourceHealth,
+      hentaiAccess: hentaiAccess ?? this.hentaiAccess,
       isLoading: isLoading ?? this.isLoading,
       isRefreshing: isRefreshing ?? this.isRefreshing,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
@@ -164,6 +170,7 @@ class WorksModeSnapshot extends Equatable {
     works,
     rawWorks,
     sourceHealth,
+    hentaiAccess,
     isLoading,
     isRefreshing,
     isLoadingMore,
@@ -185,6 +192,7 @@ class WorksState extends Equatable {
   final HomeSourceFilter sourceFilter;
   final Asmr18CatalogCategory asmr18Category;
   Map<UnifiedSourceKind, UnifiedSourceHealth> get sourceHealth => _currentModeState.sourceHealth;
+  HentaiCatalogAccess get hentaiAccess => _currentModeState.hentaiAccess;
   final int subtitleFilter;
   final int basePageSize;
   final Map<String, WorksModeSnapshot> modeStates;
@@ -395,6 +403,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
     int? targetPage,
     bool append = false,
     bool supersede = false,
+    bool? useHentaiReader,
   }) async {
     final mode = state.displayMode;
     final source = state.sourceFilter;
@@ -416,6 +425,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
     bool isCurrent() =>
         mounted && generation == _catalogGeneration && requestGate.isCurrent(requestToken);
     var health = modeState.sourceHealth;
+    final reader = source == HomeSourceFilter.hentaiAsmr &&
+        (useHentaiReader ?? modeState.hentaiAccess == HentaiCatalogAccess.reader);
+    var access = reader ? HentaiCatalogAccess.reader : HentaiCatalogAccess.direct;
 
     _updateFeedState(
       feedKey,
@@ -447,10 +459,14 @@ class WorksNotifier extends StateNotifier<WorksState> {
               pageSize: pageSize,
               enabledSources: _enabledUnifiedSources(source),
               asmr18Category: state.asmr18Category,
+              useHentaiReader: reader,
               shouldRegisterResults: isCurrent,
             );
         health = result.health;
         if (result.status == UnifiedSearchStatus.failed) {
+          if (!reader && source == HomeSourceFilter.hentaiAsmr && result.catalogDenied) {
+            access = HentaiCatalogAccess.denied;
+          }
           throw StateError('${source.label}: catalog unavailable');
         }
         incomingWorks = result.works;
@@ -527,6 +543,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
           works: filteredWorks,
           rawWorks: newRawWorks,
           sourceHealth: health,
+          hentaiAccess: access,
           isLoading: false,
           isRefreshing: false,
           isLoadingMore: false,
@@ -545,7 +562,13 @@ class WorksNotifier extends StateNotifier<WorksState> {
         health = const {UnifiedSourceKind.asmrOne: UnifiedSourceHealth.broken};
       }
       _log.captureOutput('Failed to load works for $feedKey: $e');
-      final message = '加载失败: ${e.toString()}';
+      final message = switch (access) {
+        HentaiCatalogAccess.denied =>
+          'HentaiASMR menolak permintaan katalog (HTTP 403). Coba lagi atau buka katalog publik melalui Jina.',
+        HentaiCatalogAccess.reader =>
+          'Katalog HentaiASMR tidak tersedia melalui Jina. Coba lagi atau kembali ke sumber langsung.',
+        HentaiCatalogAccess.direct => '加载失败: ${e.toString()}',
+      };
       final retainPage = isAllMode &&
           page == previousPage + 1 &&
           modeState.hasMore &&
@@ -560,6 +583,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
             (isAllMode && !retainPage ? const WorksModeSnapshot(hasMore: false) : snapshot)
                 .copyWith(
                   sourceHealth: health,
+                  hentaiAccess: access,
                   isLoading: false,
                   isRefreshing: false,
                   isLoadingMore: false,
@@ -574,6 +598,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
   Future<void> refresh({bool resetPage = false}) async {
     await loadWorks(
+      useHentaiReader: false,
       targetPage: resetPage || state.displayMode == DisplayMode.all ? 1 : state.currentPage,
       supersede: true,
     );

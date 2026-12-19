@@ -1436,6 +1436,39 @@ void main() {
     }
   });
 
+  test('HentaiASMR reader isolates headers and rejects redirects, challenges and wrong pages', () async {
+    const root = '<link rel="canonical" href="https://hentaiasmr.moe">';
+    const first = '<a class="current">1</a>';
+    const work = '<a href="/RJ100000.html"><img src="https://other.test/img.jpg">A</a>';
+    final replies = [
+      ResponseBody.fromString('$root$first$work', 302, headers: {
+        'location': ['https://other.test/'],
+      }),
+      ResponseBody.fromString('Just a moment...', 200),
+      ResponseBody.fromString('$root<a class="current">2</a>$work', 200),
+      ResponseBody.fromString('$first$work', 200),
+      ResponseBody.fromString('$root$first$work<a href="https://other.test/RJ100001.html">B</a>', 200),
+    ];
+    final http = _ArchiveHttp((uri) => replies.removeAt(0));
+    final dio = Dio(BaseOptions(headers: {'X-Provider-Only': 'fixture'}))..httpClientAdapter = http;
+    final adapter = HentaiAsmrSourceAdapter(dio: dio);
+    Future<SourceSearchPage> read() => adapter.browse(page: 1, pageSize: 40, feed: 'reader');
+    await expectLater(read(), throwsA(isA<DioException>()));
+    for (var i = 0; i < 3; i++) {
+      await expectLater(read(), throwsFormatException);
+    }
+    final item = (await read()).items.single;
+    expect(item.ref.detailUrl, 'https://hentaiasmr.moe/RJ100000.html');
+    expect(item.ref.coverUrl, isNull);
+    for (final request in http.requests) {
+      expect(request.uri.toString(), 'https://r.jina.ai/https://hentaiasmr.moe/');
+      expect(request.followRedirects, isFalse);
+      expect(request.headers.keys.map((k) => k.toLowerCase()),
+          unorderedEquals(['user-agent', 'accept', 'x-return-format']));
+      expect(request.headers['X-Return-Format'], 'html');
+    }
+  });
+
   test('HentaiASMR retries the public root after a challenge and only logs the status', () async {
     var blocked = true;
     final http = _ArchiveHttp((uri) => blocked

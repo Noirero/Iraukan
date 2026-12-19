@@ -256,12 +256,14 @@ class UnifiedWorkBundle {
 enum UnifiedSearchStatus { complete, partialFailure, failed, noSources }
 
 class UnifiedSearchPage {
+  final bool catalogDenied;
   final List<Work> works;
   final int totalCount;
   final bool hasMore;
   final Map<UnifiedSourceKind, UnifiedSourceHealth> health;
 
   const UnifiedSearchPage({
+    this.catalogDenied = false,
     required this.works,
     required this.totalCount,
     required this.hasMore,

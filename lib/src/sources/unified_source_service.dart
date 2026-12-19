@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart';
+
 import '../models/audio_track.dart';
 import '../models/work.dart';
 import '../services/audio_file_url_resolver.dart';
@@ -7,6 +9,7 @@ import '../utils/source_request_headers.dart';
 import 'source_adapter.dart';
 import 'asmr18_source_adapter.dart';
 import 'catalog_pager.dart';
+import 'hentai_asmr_source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 import 'unified_source_preferences.dart';
@@ -27,6 +30,7 @@ class UnifiedSourceService {
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
+    bool useHentaiReader = false,
     bool Function()? shouldRegisterResults,
   }) async {
     final enabled = enabledSources ?? UnifiedSourceKind.values.toSet();
@@ -34,12 +38,16 @@ class UnifiedSourceService {
         adapters.where((adapter) => enabled.contains(adapter.kind)).toList();
     final health = <UnifiedSourceKind, UnifiedSourceHealth>{};
     final pages = <SourceSearchPage>[];
+    final singleArchive = enabled.length == 1 && keyword.trim().isEmpty;
+    var catalogDenied = false;
 
     await Future.wait(
       selected.map((adapter) async {
         try {
           final SourceSearchPage result;
-          if (adapter is Asmr18SourceAdapter) {
+          if (singleArchive && useHentaiReader && adapter is HentaiAsmrSourceAdapter) {
+            result = await adapter.browse(page: page, pageSize: pageSize, feed: 'reader');
+          } else if (adapter is Asmr18SourceAdapter) {
             result = await adapter.searchWithCategory(
               keyword: keyword,
               page: page,
@@ -60,7 +68,8 @@ class UnifiedSourceService {
           health[adapter.kind] = result.isSnapshot || result.isPartial
               ? UnifiedSourceHealth.degraded
               : UnifiedSourceHealth.healthy;
-        } catch (_) {
+        } catch (error) {
+          catalogDenied = singleArchive && error is DioException && error.response?.statusCode == 403;
           health[adapter.kind] = UnifiedSourceHealth.broken;
         }
       }),
@@ -109,6 +118,7 @@ class UnifiedSourceService {
       totalCount: totalCount,
       hasMore: hasMore,
       health: health,
+      catalogDenied: catalogDenied,
     );
   }
 

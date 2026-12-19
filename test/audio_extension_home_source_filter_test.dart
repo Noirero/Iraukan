@@ -195,6 +195,70 @@ void main() {
     expect(container.read(worksProvider).sortOption, SortOrder.createDate);
   });
 
+  testWidgets('HentaiASMR explains a 403 and only reads public pages on request', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final requests = <RequestOptions>[];
+    var deny = true;
+    final dio = Dio()
+      ..interceptors.add(InterceptorsWrapper(onRequest: (req, handler) {
+        requests.add(req);
+        final reader = req.uri.host == 'r.jina.ai';
+        if (!reader && deny) {
+          return handler.reject(DioException(
+            requestOptions: req,
+            response: Response(requestOptions: req, statusCode: 403, data: 'private text'),
+          ));
+        }
+        final page = req.path.endsWith('/page/2') ? 2 : 1;
+        final start = reader ? page * 100000 : 300000;
+        final canonical = 'https://hentaiasmr.moe${page == 1 ? '' : '/page/2'}';
+        handler.resolve(Response<String>(
+          requestOptions: req,
+          statusCode: 200,
+          data: '<link rel="canonical" href="$canonical"><a class="current">$page</a>'
+              '<a href="/page/2">2</a>'
+              '${List.generate(40, (i) => '<a href="/RJ${start + i}.html">Work</a>').join()}',
+        ));
+      }));
+    final container = _home(_Api(), dio);
+    final notifier = container.read(worksProvider.notifier);
+    await tester.pump();
+    notifier.setSourceFilter(HomeSourceFilter.hentaiAsmr);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(
+        locale: Locale('id'),
+        localizationsDelegates: S.localizationsDelegates,
+        supportedLocales: S.supportedLocales,
+        home: WorksScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('HTTP 403'), findsOneWidget);
+    expect(find.textContaining('private text'), findsNothing);
+    expect(requests.every((r) => r.uri.host == 'hentaiasmr.moe'), isTrue);
+    await tester.ensureVisible(find.text('Coba pembaca publik (Jina)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Coba pembaca publik (Jina)'));
+    await tester.pumpAndSettle();
+    expect(container.read(worksProvider).works.first.sourceId, 'RJ100000');
+    final next = notifier.nextPage();
+    await tester.pumpAndSettle();
+    await next;
+    expect(container.read(worksProvider).works.first.sourceId, 'RJ200000');
+    expect(requests.where((r) => r.uri.host == 'r.jina.ai').map((r) => r.uri.toString()), [
+      'https://r.jina.ai/https://hentaiasmr.moe/',
+      'https://r.jina.ai/https://hentaiasmr.moe/page/2',
+    ]);
+    deny = false;
+    final fresh = notifier.refresh();
+    await tester.pumpAndSettle();
+    await fresh;
+    expect(requests.last.uri.host, 'hentaiasmr.moe');
+    expect(container.read(worksProvider).works.first.sourceId, 'RJ300000');
+  });
+
   test('A failed HentaiASMR next page retains the last successful page for retry', () async {
     SharedPreferences.setMockInitialValues({});
     var fail = true;
