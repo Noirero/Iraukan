@@ -13,6 +13,8 @@ import '../models/sort_options.dart';
 import '../providers/proxy_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/proxy_config.dart';
+import '../services/vpn_controller.dart';
+import 'vpn_screen.dart';
 import '../services/subtitle_language_settings.dart';
 import '../utils/l10n_extensions.dart';
 import '../utils/snackbar_util.dart';
@@ -615,7 +617,26 @@ class PreferencesScreen extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 16),
-          SettingsSectionCard(child: _buildProxySettings(context, ref)),
+          SettingsSectionCard(
+            child: Theme.of(context).platform != TargetPlatform.android
+                ? _buildProxySettings(context, ref)
+                : ListenableBuilder(
+                    listenable: VpnController.instance,
+                    child: _buildProxySettings(context, ref),
+                    builder: (context, proxy) => Column(children: [
+                      if (!VpnController.instance.wanted)
+                        proxy!
+                      else
+                        SettingsListTile(
+                          icon: Icons.vpn_lock_outlined,
+                          title: S.of(context).proxySettingsOptional,
+                          subtitle: vpnProxyNotice(context),
+                          enabled: false,
+                        ),
+                      const VpnTile(),
+                    ]),
+                  ),
+          ),
         ],
       ),
     );

@@ -67,6 +67,7 @@ class LogService {
   }
 
   void _addEntry(LogEntry entry) {
+    if (containsVpnSecret(entry.message) || containsVpnSecret(entry.tag ?? '')) return;
     // 截断过长的消息
     final truncated = entry.message.length > _maxMessageLength
         ? LogEntry(

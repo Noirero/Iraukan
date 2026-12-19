@@ -20,6 +20,7 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var audioHapticsBridge: AudioHapticsBridge? = null
     private var subtitleDirectoryPicker: SubtitleDirectoryPicker? = null
     private var documentExporter: DocumentExporter? = null
+    private var vpn: VpnBridge? = null
     private val screenAwakeChannelName = "com.meteor.kikoeruflutter/screen_awake"
     private val systemProxyChannelName = "com.meteor.kikoeruflutter/system_proxy"
     private val aiBenchmarkChannelName = "com.meteor.kikoeruflutter/ai_benchmark"
@@ -44,6 +45,7 @@ class MainActivity : AudioServiceFragmentActivity() {
             messenger = flutterEngine.dartExecutor.binaryMessenger
         )
         documentExporter = DocumentExporter(this, flutterEngine.dartExecutor.binaryMessenger)
+        vpn = VpnBridge(this, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -87,6 +89,8 @@ class MainActivity : AudioServiceFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        vpn?.dispose()
+        vpn = null
         documentExporter?.dispose()
         documentExporter = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -192,6 +196,7 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (vpn?.handleActivityResult(requestCode, resultCode, data) == true) return
         if (subtitleDirectoryPicker?.handleActivityResult(requestCode, resultCode, data) == true) {
             return
         }

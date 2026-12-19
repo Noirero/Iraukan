@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'log_export_redactor.dart';
 
 class PortableBackupSanitizer {
   const PortableBackupSanitizer();
@@ -23,6 +24,9 @@ class PortableBackupSanitizer {
     'secret',
     'secretkey',
     'privatekey',
+    'presharedkey',
+    'wireguardconfig',
+    'vpnconfig',
     'clientsecret',
     'credential',
     'credentials',
@@ -98,6 +102,7 @@ class PortableBackupSanitizer {
         normalized.endsWith('password') ||
         normalized.endsWith('secret') ||
         normalized.endsWith('secretkey') ||
+        normalized.endsWith('presharedkey') ||
         normalized.endsWith('privatekey');
   }
 
@@ -116,10 +121,12 @@ class PortableBackupSanitizer {
         normalized.contains('accesskey') ||
         normalized.contains('secret') ||
         normalized.contains('privatekey') ||
+        normalized.contains('presharedkey') ||
         normalized.contains('password');
   }
 
   String _sanitizeUrl(String raw, {bool relative = false}) {
+    if (containsVpnSecret(raw)) return '[redacted]';
     final trimmed = raw.trim();
     final uri = Uri.tryParse(trimmed);
     if (uri == null ||

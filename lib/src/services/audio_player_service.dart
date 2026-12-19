@@ -22,6 +22,7 @@ import 'playback_session_store.dart';
 import 'track_playback_progress_store.dart';
 import 'download_path_service.dart';
 import 'storage_service.dart';
+import 'vpn_route.dart';
 import '../utils/image_blur_util.dart';
 import '../utils/local_file_url.dart';
 
@@ -31,6 +32,16 @@ class AudioPlayerService {
   static AudioPlayerService? _instance;
   static AudioPlayerService get instance =>
       _instance ??= AudioPlayerService._();
+
+  static Future<void> stopForRouteChange() async {
+    final service = _instance;
+    if (service != null && !service._localSource) await service.stop();
+  }
+
+  bool get _localSource {
+    final source = _player.audioSource;
+    return source is UriAudioSource && source.uri.scheme == 'file';
+  }
 
   AudioPlayerService._() {
     if (Platform.isAndroid) {
@@ -359,8 +370,9 @@ class AudioPlayerService {
   void _updatePlaybackState() {
     if (_audioHandler == null) return;
 
-    final playing = _player.playing;
-    final processingState = _player.processingState;
+    final blocked = VpnRoute.blocked && !_localSource;
+    final playing = !blocked && _player.playing;
+    final processingState = blocked ? ProcessingState.idle : _player.processingState;
 
     // Determine the effective processing state
     // If we are switching tracks, force buffering state to keep system controls active
@@ -443,7 +455,9 @@ class AudioPlayerService {
     if (_audioHandler case final _AudioPlayerHandler handler) {
       handler.mediaItem.add(null);
     }
-    await _clearPlaybackSession();
+    // A closed VPN gate during cold start is temporary. Keep the saved
+    // queue and position for the next restore, but expose no loaded track.
+    if (!_isRestoringSession || !VpnRoute.blocked) await _clearPlaybackSession();
   }
 
   Future<void> _loadTrack(
@@ -534,6 +548,7 @@ class AudioPlayerService {
               hash: track.hash!,
               headers: track.playbackHeaders,
             );
+            VpnRoute.requireOpen();
             await _player.setAudioSource(source);
             unawaited(_hapticsService.prepareForTrack(track));
             _log.captureOutput('[Audio] Streaming with cache');
@@ -551,6 +566,7 @@ class AudioPlayerService {
           streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
         }
         try {
+          VpnRoute.requireOpen();
           await _player.setUrl(
             streamUrl,
             headers: track.playbackHeaders.isEmpty
@@ -576,6 +592,7 @@ class AudioPlayerService {
             headers: track.playbackHeaders,
             contentTypeOverride: 'audio/ogg',
           );
+          VpnRoute.requireOpen();
           await _player.setAudioSource(source);
           _headerAwareFallbackTrackId = track.id;
           _log.captureOutput(
@@ -727,6 +744,7 @@ class AudioPlayerService {
 
   // Handle track completion logic
   Future<void> _handleTrackCompletion() async {
+    if (VpnRoute.blocked && !_localSource) return;
     if (!_player.playing || _sessionCompleted || _handlingTrackCompletion) {
       return;
     }
@@ -876,6 +894,7 @@ class AudioPlayerService {
 
   // Playback controls
   Future<void> play() async {
+    if (VpnRoute.blocked && !_localSource) return;
     _sessionCompleted = false;
 
     // macOS specific: Ensure completion check timer is running
@@ -942,6 +961,7 @@ class AudioPlayerService {
         headers: track.playbackHeaders,
         contentTypeOverride: 'audio/ogg',
       );
+      VpnRoute.requireOpen();
       await _player.setAudioSource(source);
       _headerAwareFallbackTrackId = track.id;
 
@@ -952,6 +972,7 @@ class AudioPlayerService {
         await _player.seek(absolutePosition);
       }
 
+      VpnRoute.requireOpen();
       final retryPlayback = _player.play();
       _updatePlaybackState();
       unawaited(

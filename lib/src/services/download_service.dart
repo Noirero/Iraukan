@@ -17,6 +17,7 @@ import 'download_file_path_service.dart';
 import 'ero_voice_file.dart';
 import 'local_work_metadata_service.dart';
 import 'log_service.dart';
+import 'vpn_route.dart';
 
 final _log = LogService.instance;
 
@@ -237,6 +238,14 @@ class DownloadService {
           cancelToken: cancelToken,
           onReceiveProgress: onReceiveProgress,
         );
+        if (cancelToken?.isCancelled == true) return;
+        VpnRoute.requireOpen();
+        final length = response.headers.value('content-encoding') == null
+            ? int.tryParse(response.headers.value('content-length') ?? '')
+            : null;
+        if (response.statusCode == 206 || (length != null && await File(path).length() != length)) {
+          throw const FormatException('Incomplete download');
+        }
         if (publicFile && cancelToken?.isCancelled != true) {
           // An interstitial can return 200 even though no file was served.
           final type = response.headers
@@ -849,7 +858,7 @@ class DownloadService {
 
   /// 处理下载队列：确保活跃下载数不超过上限
   Future<void> _processQueue() async {
-    if (!_initialized || _server == null || _isDisposing || _isProcessingQueue) return;
+    if (VpnRoute.blocked || !_initialized || _server == null || _isDisposing || _isProcessingQueue) return;
     _isProcessingQueue = true;
     try {
       // 获取所有等待中的任务
@@ -1079,6 +1088,7 @@ class DownloadService {
 
       // 下载完成，重命名临时文件为最终文件
       if (cancelToken.isCancelled) return;
+      VpnRoute.requireOpen();
       await tempFile.rename(filePath);
       final localBytes = _eroVoice(task.hash) ? await file.length() : null;
       if (cancelToken.isCancelled) return;

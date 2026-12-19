@@ -1,6 +1,7 @@
 /// Treat URLs and the rest of a credential-bearing entry as private.
 /// Legacy header dumps aren't always quoted or confined to one line.
 String redactLogForExport(String entry) {
+  if (containsVpnSecret(entry)) return '[redacted]';
   var end = _credentialValue.firstMatch(entry)?.start ?? entry.length;
   final url = _urlOrQuery.firstMatch(entry);
   if (url != null && url.start < end) end = url.start;
@@ -22,6 +23,13 @@ String redactLogForExport(String entry) {
   }
   return end == entry.length ? entry : '${entry.substring(0, end)}[redacted]';
 }
+
+final _vpnSecret = RegExp(
+  r'\[Interface\]|(?:private|pre[-_ ]?shared)[-_ ]?key["\x27]?\s*[:=]|(?:wireguard|vpn)[_-]?config["\x27]?\s*[:=]',
+  caseSensitive: false,
+);
+
+bool containsVpnSecret(String text) => _vpnSecret.hasMatch(text);
 
 final _urlOrQuery = RegExp(
   r'''(?:\b[a-z][a-z0-9+.-]*(?::(?:\\?/){2}|%3a%2f%2f)|//|\?|%3f)[^\s<>"']+''',
@@ -79,4 +87,5 @@ bool _isSensitive(String name) =>
     name.endsWith('secret') ||
     name.endsWith('secretkey') ||
     name.endsWith('privatekey') ||
+    name.endsWith('presharedkey') ||
     name.endsWith('signature');

@@ -19,6 +19,8 @@ import 'package:ffi/ffi.dart';
 import 'package:sqlite3/open.dart' as sqlite3_open;
 
 import 'src/screens/main_screen.dart';
+import 'src/screens/vpn_screen.dart';
+import 'src/services/vpn_controller.dart';
 import 'src/widgets/desktop_floating_lyric.dart';
 import 'src/utils/theme.dart';
 import 'src/services/storage_service.dart';
@@ -29,6 +31,7 @@ import 'src/services/download_service.dart';
 import 'src/services/audio_haptics_service.dart';
 import 'src/services/floating_lyric_service.dart';
 import 'src/services/log_service.dart';
+import 'src/services/log_export_redactor.dart';
 import 'src/services/audio_player_service.dart';
 import 'src/services/playback_history_service.dart';
 import 'src/services/platform_appearance_service.dart';
@@ -254,6 +257,7 @@ void main(List<String> args) async {
   // 初始化代理配置，并让所有 HttpClient（API/下载/音频流）走代理
   await ProxyConfig.init();
   HttpOverrides.global = KikoFluHttpOverrides();
+  if (Platform.isAndroid) await VpnController.instance.initialize();
 
   // 初始化日志系统，拦截 print/debugPrint 输出
   setupLogCapture();
@@ -358,6 +362,7 @@ void main(List<String> args) async {
     },
     zoneSpecification: ZoneSpecification(
       print: (self, parent, zone, line) {
+        if (containsVpnSecret(line)) return;
         parent.print(zone, line);
         LogService.instance.captureOutput(line);
       },
@@ -378,6 +383,31 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
   StreamSubscription<ConnectivityResult>? _connectivity;
   bool _online = false;
   int _networkRevision = 0;
+  final _navigator = GlobalKey<NavigatorState>();
+  bool _notified = false;
+
+  void _vpnChanged() {
+    final failed = VpnController.instance.phase == VpnPhase.failed;
+    if (failed && !_notified) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = _navigator.currentContext;
+        if (!mounted || ctx == null || VpnController.instance.phase != VpnPhase.failed) return;
+        final id = Localizations.localeOf(ctx).languageCode == 'id';
+        rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
+          content: Text(id ? 'VPN gagal. Koneksi Iraukan dihentikan.' : 'VPN failed. Iraukan traffic is blocked.'),
+          action: SnackBarAction(
+            label: 'VPN',
+            onPressed: () => _navigator.currentState?.push(MaterialPageRoute(builder: (_) => const VpnScreen())),
+          ),
+        ));
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+    _notified = failed;
+    if (VpnController.instance.phase case VpnPhase.off || VpnPhase.connected) {
+      _syncDownloads(ref.read(authProvider));
+    }
+  }
 
   void _syncDownloads(AuthState auth) {
     final host = _online ? auth.readyHost : null;
@@ -412,6 +442,10 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     ref.listenManual(authProvider, (_, auth) => _syncDownloads(auth));
+    if (Platform.isAndroid) {
+      VpnController.instance.addListener(_vpnChanged);
+      _vpnChanged();
+    }
     _connectivity = Connectivity().onConnectivityChanged.listen(
       _networkChanged,
       onError: (Object _) => unawaited(_checkNetwork()),
@@ -461,6 +495,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
 
   @override
   void dispose() {
+    VpnController.instance.removeListener(_vpnChanged);
     _connectivity?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isMacOS) {
@@ -477,6 +512,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     super.didChangeAppLifecycleState(state);
     final isForegroundActive = state == AppLifecycleState.resumed;
     if (isForegroundActive) unawaited(_checkNetwork());
+    if (isForegroundActive && Platform.isAndroid) unawaited(VpnController.instance.refresh());
     AudioHapticsService.instance.setForegroundActive(isForegroundActive);
 
     // 应用进入后台时立即 flush 播放历史
@@ -568,6 +604,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
             : requestedMode;
 
         return MaterialApp(
+          navigatorKey: _navigator,
           scaffoldMessengerKey: rootScaffoldMessengerKey,
           title: 'Kikoeru',
           debugShowCheckedModeBanner: false,
