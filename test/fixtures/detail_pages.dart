@@ -1,4 +1,6 @@
 import 'package:dio/dio.dart';
+import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 
 // Synthetic pages using the same audio links and timestamp anchors as the
 // parser fixtures. Neither page is a capture of a particular provider work.
@@ -33,6 +35,102 @@ Dio fixtureClient(String html) {
             requestOptions: request,
             statusCode: 200,
             data: request.path.endsWith('.m3u8') ? '#EXTM3U' : html,
+          ),
+        );
+      },
+    ),
+  );
+  return dio;
+}
+
+const japaneseRef = UnifiedSourceRef(
+  source: UnifiedSourceKind.japaneseAsmr,
+  localId: 'RJ123456',
+  canonicalId: 'RJ123456',
+  detailUrl: 'https://japaneseasmr.com/123456/',
+);
+const netRef = UnifiedSourceRef(
+  source: UnifiedSourceKind.asmrHentaiNet,
+  localId: 'RJ123456',
+  canonicalId: 'RJ123456',
+  detailUrl: 'https://asmrhentai.net/RJ123456',
+);
+
+// The hidden clock used to occupy chapter-2. Its removal must not change
+// saved progress for the real second chapter.
+const japanesePage = '''
+  <title>[260910][Studio A] Evening rain [RJ123456] – Japanese ASMR</title>
+  <meta name="description" content="[260910][Studio A] Evening rain [RJ123456] | CV: Nara | A quiet evening.">
+  <script>
+    const ad = "00:00:01 GMT")}}function m(b){ea(b)&&window.location.hostname";
+    const tags = '<a href="/tag/ad/">Promo</a>';
+    CV: Unrelated
+  </script>
+  <article>
+    <p>[260910][Studio A] Evening rain [RJ123456]</p>
+    <p>CV：<a href="/tag/nara/">Nara</a></p>
+    <a href="/tag/lick/">Ear Licking</a><a href="/tag/ear/">耳舐め</a>
+    <a href="/tag/whisper/">ささやき</a><a href="/tag/soft/">Whispering</a>
+    <a href="/tag/heal/">Healing</a><a href="/tag/rest/">癒し</a>
+    <a href="/tag/clean/">Ear Cleaning</a>
+    <p>Rating: R15</p><p>総再生時間: 12分30秒</p>
+    <audio src="https://v.weeab0o.xyz/RJ123456.m3u8"></audio>
+    <table>
+      <tr><td>00:04:00</td><td><b>Garden</b></td></tr>
+      <tr><td>00:00:00</td><td>Rain</td></tr>
+      <tr><td>00:08:00</td><td>Wind</td></tr>
+    </table>
+  </article>
+  <nav><a href="/tag/nav/">More</a>00:10:00 Next</nav>
+  <aside><a href="/tag/ad/">Ad</a></aside>
+''';
+
+const netInfo = {
+  'b': 'Rain at dusk',
+  'c': 'Studio B',
+  'd': 'R15',
+  'e': 1788825600,
+  'f': ['Rain', 'Stereo', 'Rain'],
+  'g':
+      'Circle: Studio B<br>Voice Actors: Nara、Aoi<br>Tags: Rain, Stereo<br>字幕：日本語<br>'
+      'The rain falls softly on the garden path. The distant sound of the wind '
+      'slowly fades as evening arrives. A small bell rings by the window.',
+  'h': [
+    {
+      'a': '',
+      'b': [
+        {'a': 'a_one', 'b': 'Dusk', 'c': 120},
+        {'a': 'a_nk0', 'b': '', 'c': 180},
+        {'a': 'a_end', 'b': 'Bell &amp; wind', 'c': 60},
+      ],
+    },
+  ],
+};
+
+const netTranscript = {
+  'a': false,
+  'b': [
+    {'a': 0, 'b': '静かな雨です。'},
+  ],
+};
+
+Dio netClient({
+  Map<String, Object> info = netInfo,
+  Future<Map<String, Object>> Function(String media)? transcript,
+}) {
+  final dio = Dio();
+  dio.interceptors.add(
+    InterceptorsWrapper(
+      onRequest: (request, handler) async {
+        final payload = AsmrHentaiApiCodec.decode(request.data as List<int>) as Map;
+        final result = request.path.endsWith('/Core/Info')
+            ? info
+            : await transcript?.call(payload['c'] as String) ?? {'b': []};
+        handler.resolve(
+          Response<List<int>>(
+            requestOptions: request,
+            statusCode: 200,
+            data: AsmrHentaiApiCodec.encode(result),
           ),
         );
       },

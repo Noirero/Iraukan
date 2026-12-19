@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
+import '../utils/age_rating.dart';
+import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
@@ -52,12 +54,12 @@ class AsmrHentaiApiParser {
     return int.tryParse(raw?.toString() ?? '') ?? 0;
   }
 
-  static List<dynamic> buildTrackTree(String workId, Object? rawTree) {
+  static List<dynamic> buildTrackTree(String workId, Object? rawTree, {String? subtitleLanguage}) {
     if (rawTree is! List) return const [];
     final result = <dynamic>[];
     for (final raw in rawTree) {
       if (raw is! Map) continue;
-      result.addAll(_nodeTracks(workId, Map<String, dynamic>.from(raw)));
+      result.addAll(_nodeTracks(workId, Map<String, dynamic>.from(raw), subtitleLanguage));
     }
     return result;
   }
@@ -65,6 +67,7 @@ class AsmrHentaiApiParser {
   static List<dynamic> _nodeTracks(
     String workId,
     Map<String, dynamic> node,
+    String? subtitleLanguage,
   ) {
     final children = <dynamic>[];
     final direct = node['b'];
@@ -72,18 +75,22 @@ class AsmrHentaiApiParser {
       for (final raw in direct) {
         if (raw is! Map) continue;
         final track = Map<String, dynamic>.from(raw);
-        final mediaId = track['a']?.toString().trim();
-        if (mediaId == null || mediaId.isEmpty) continue;
-        final title = track['b']?.toString().trim();
+        final mediaId = track['a'];
+        if (mediaId is! String && mediaId is! int) continue;
+        final id = mediaId.toString().trim();
+        if (id.isEmpty || id.contains(RegExp(r'[/\\?#\x00-\x1f]'))) continue;
+        final title = _text(track['b']);
         final duration = track['c'];
-        final durationSeconds = duration is num ? duration.toInt() : null;
+        final durationSeconds = duration is num && duration.isFinite && duration >= 1
+            ? duration.toInt()
+            : null;
         children.add(<String, dynamic>{
-          'title': title == null || title.isEmpty ? mediaId : title,
+          'title': title ?? id,
           'type': 'audio',
-          'hash': 'asmr_hentai_net:$workId:$mediaId',
-          'sourceTrackId': mediaId,
-          'mediaStreamUrl':
-              '${AsmrHentaiNetSourceAdapter.apiBaseUrl}/storage/$workId/$mediaId.opus',
+          'hash': 'asmr_hentai_net:$workId:$id',
+          'sourceTrackId': id,
+          if (subtitleLanguage != null) 'declaredSubtitleLanguage': subtitleLanguage,
+          'mediaStreamUrl': '${AsmrHentaiNetSourceAdapter.apiBaseUrl}/storage/$workId/$id.opus',
           'startOffset': 0,
           if (durationSeconds != null) ...<String, dynamic>{
             'duration': durationSeconds,
@@ -102,15 +109,13 @@ class AsmrHentaiApiParser {
     if (nested is List) {
       for (final raw in nested) {
         if (raw is! Map) continue;
-        children.addAll(
-          _nodeTracks(workId, Map<String, dynamic>.from(raw)),
-        );
+        children.addAll(_nodeTracks(workId, Map<String, dynamic>.from(raw), subtitleLanguage));
       }
     }
 
     if (children.isEmpty) return const [];
-    final title = node['a']?.toString().trim() ?? '';
-    if (title.isEmpty) return children;
+    final title = _text(node['a']);
+    if (title == null) return children;
     return [
       <String, dynamic>{
         'title': title,
@@ -120,38 +125,35 @@ class AsmrHentaiApiParser {
     ];
   }
 
-  static int? primaryDurationSeconds(Object? rawTree) {
-    if (rawTree is! List || rawTree.isEmpty) return null;
-    var best = 0;
-    for (final raw in rawTree) {
-      if (raw is! Map) continue;
-      final duration = _nodeDuration(Map<String, dynamic>.from(raw));
-      if (duration > best) best = duration;
-    }
-    return best == 0 ? null : best;
+  static String? _text(Object? raw) {
+    if (raw is! String) return null;
+    final value = SourceHtmlParser.decodeEntities(raw.trim());
+    return value.isNotEmpty && LabeledAudioMetadata.cleanText(value) ? value : null;
   }
 
-  static int _nodeDuration(Map<String, dynamic> node) {
-    var directTotal = 0;
-    final direct = node['b'];
-    if (direct is List) {
-      for (final raw in direct) {
-        if (raw is Map && raw['c'] is num) {
-          directTotal += (raw['c'] as num).toInt();
-        }
-      }
-    }
+  static String? _age(Object? raw) {
+    final value = raw?.toString().trim();
+    return AgeRatingFormatter.level(value) == AgeRatingLevel.unknown ? null : value;
+  }
 
-    var longestChild = 0;
-    final nested = node['c'];
-    if (nested is List) {
-      for (final raw in nested) {
-        if (raw is! Map) continue;
-        final value = _nodeDuration(Map<String, dynamic>.from(raw));
-        if (value > longestChild) longestChild = value;
+  // The API can expose alternative versions as folders. Only report an
+  // unambiguous, complete runtime from the same files the player receives.
+  static int? _duration(List<dynamic> files) {
+    var total = 0;
+    final versions = <int>{};
+    for (final file in files) {
+      final children = file['children'];
+      final seconds = children is List ? _duration(children) : file['duration'] as int?;
+      if (seconds == null) return null;
+      if (children is List) {
+        versions.add(seconds);
+      } else {
+        total += seconds;
       }
     }
-    return directTotal + longestChild;
+    if (versions.length > 1) return null;
+    total += versions.firstOrNull ?? 0;
+    return total > 0 ? total : null;
   }
 }
 
@@ -295,13 +297,9 @@ class AsmrHentaiNetSourceAdapter
     if (id == null) return null;
     final rawTitle = entry['b']?.toString().trim() ?? '';
     final rawCircle = entry['c']?.toString().trim() ?? '';
-    final title = SourceHtmlParser.decodeEntities(
-      rawTitle.isEmpty ? id : rawTitle,
-    );
-    final circle = rawCircle.isEmpty
-        ? null
-        : SourceHtmlParser.decodeEntities(rawCircle);
-    final age = entry['d']?.toString();
+    final title = SourceHtmlParser.decodeEntities(rawTitle.isEmpty ? id : rawTitle);
+    final circle = rawCircle.isEmpty ? null : SourceHtmlParser.decodeEntities(rawCircle);
+    final age = AsmrHentaiApiParser._age(entry['d']);
     final detailUrl = baseUrl + '/' + id;
     final cover = _coverUrl(id);
     final ref = UnifiedSourceRef(
@@ -317,7 +315,7 @@ class AsmrHentaiNetSourceAdapter
       id: SourceHtmlParser.stableNegativeId('asmrhentai-net:$id'),
       title: title,
       name: circle,
-      age: age?.isEmpty == true ? null : age,
+      age: age,
       images: [cover],
       sourceUrl: detailUrl,
       sourceId: id,
@@ -329,31 +327,25 @@ class AsmrHentaiNetSourceAdapter
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
     final workId = _workIdFromRef(ref);
     final info = await _loadInfo(workId);
-    final title = SourceHtmlParser.decodeEntities(
-      info['b']?.toString().trim().isNotEmpty == true
-          ? info['b'].toString().trim()
-          : (ref.title ?? workId),
+    final title = AsmrHentaiApiParser._text(info['b']) ?? ref.title ?? workId;
+    final notes = LabeledAudioMetadata.detail(
+      source: kind.id,
+      title: title,
+      summary: info['g'] is String ? info['g'] as String : null,
     );
-    final rawCircle = info['c']?.toString().trim() ?? '';
-    final circle = rawCircle.isEmpty
-        ? ref.circle
-        : SourceHtmlParser.decodeEntities(rawCircle);
+    final circle = AsmrHentaiApiParser._text(info['c']) ?? notes.circle ?? ref.circle;
     final rawTags = info['f'];
     final tags = rawTags is List
         ? rawTags
-            .map((value) => value.toString().trim())
-            .where((value) => value.isNotEmpty)
-            .map(
-              (name) => Tag(
-                id: SourceHtmlParser.stableNegativeId(
-                  'asmrhentai-tag:$name',
-                ),
-                name: name,
-              ),
-            )
-            .toList(growable: false)
+              .map(AsmrHentaiApiParser._text)
+              .whereType<String>()
+              .toSet()
+              .map(
+                (name) =>
+                    Tag(id: SourceHtmlParser.stableNegativeId('asmrhentai-tag:$name'), name: name),
+              )
+              .toList(growable: false)
         : null;
-    final description = info['g']?.toString().trim();
     final rawTree = info['h'];
     final trackMaps = AsmrHentaiApiParser.buildTrackTree(workId, rawTree);
 
@@ -361,13 +353,13 @@ class AsmrHentaiNetSourceAdapter
       id: SourceHtmlParser.stableNegativeId('asmrhentai-net:$workId'),
       title: title,
       name: circle,
-      tags: tags,
-      age: info['d']?.toString(),
-      release: _releaseDate(info['e']),
-      duration: AsmrHentaiApiParser.primaryDurationSeconds(rawTree),
+      tags: tags?.isNotEmpty == true ? tags : notes.tags,
+      vas: notes.vas,
+      age: AsmrHentaiApiParser._age(info['d']) ?? notes.age,
+      release: _releaseDate(info['e']) ?? notes.release,
+      duration: notes.duration ?? AsmrHentaiApiParser._duration(trackMaps),
       images: [_coverUrl(workId)],
-      description:
-          description == null || description.isEmpty ? null : description,
+      description: notes.description,
       children: _audioFilesFromMaps(trackMaps),
       sourceUrl: baseUrl + '/' + workId,
       sourceId: workId,
@@ -378,7 +370,16 @@ class AsmrHentaiNetSourceAdapter
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
     final workId = _workIdFromRef(ref);
     final info = await _loadInfo(workId);
-    return AsmrHentaiApiParser.buildTrackTree(workId, info['h']);
+    final notes = LabeledAudioMetadata.detail(
+      source: kind.id,
+      title: info['b']?.toString() ?? '',
+      summary: info['g'] is String ? info['g'] as String : null,
+    );
+    return AsmrHentaiApiParser.buildTrackTree(
+      workId,
+      info['h'],
+      subtitleLanguage: notes.subtitleLanguage,
+    );
   }
 
   @override
@@ -430,12 +431,9 @@ class AsmrHentaiNetSourceAdapter
       data: AsmrHentaiApiCodec.encode(payload),
       options: Options(
         responseType: ResponseType.bytes,
-        headers: const {
-          'Content-Type': 'f/s',
-          'Accept-Language': '',
-        },
-        validateStatus: (status) =>
-            status != null && status >= 200 && status < 300,
+        followRedirects: false,
+        headers: const {'Content-Type': 'f/s', 'Accept-Language': ''},
+        validateStatus: (status) => status != null && status >= 200 && status < 300,
       ),
     );
     final raw = response.data;
@@ -473,14 +471,10 @@ class AsmrHentaiNetSourceAdapter
       apiBaseUrl + '/storage/' + workId + '/cover.avif';
 
   String? _releaseDate(Object? raw) {
-    final seconds = raw is num
-        ? raw.toInt()
-        : int.tryParse(raw?.toString() ?? '');
-    if (seconds == null || seconds <= 0) return null;
-    final date = DateTime.fromMillisecondsSinceEpoch(
-      seconds * 1000,
-      isUtc: true,
-    );
+    if (raw is num && !raw.isFinite) return null;
+    final seconds = raw is num ? raw.toInt() : int.tryParse(raw?.toString() ?? '');
+    if (seconds == null || seconds <= 0 || seconds > 253402300799) return null;
+    final date = DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true);
     final month = date.month.toString().padLeft(2, '0');
     final day = date.day.toString().padLeft(2, '0');
     return date.year.toString() + '-' + month + '-' + day;

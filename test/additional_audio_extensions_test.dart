@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kikoeru_flutter/src/extensions/asmr18_audio_extension.dart';
 import 'package:kikoeru_flutter/src/extensions/asmr_hentai_net_audio_extension.dart';
@@ -294,6 +295,252 @@ void main() {
     );
   });
 
+  test('JapaneseASMR excludes page clocks but preserves saved chapter slots', () async {
+    final adapter = JapaneseAsmrSourceAdapter(dio: fixtureClient(japanesePage));
+    final files = await adapter.loadTracks(japaneseRef);
+    expect(files.map((f) => f['title']), ['Rain', 'Garden', 'Wind']);
+    expect(files.map((f) => f['sourceTrackId']), ['chapter-1', 'chapter-3', 'chapter-4']);
+    expect(files.map((f) => f['startOffset']), [0, 240, 480]);
+    expect(files.map((f) => f['duration']), [240, 240, 270]);
+    expect(files.map((f) => f['hash']).toSet(), hasLength(1));
+    expect(files.first['headers'], {
+      'Referer': japaneseRef.detailUrl,
+      'Origin': JapaneseAsmrSourceAdapter.baseUrl,
+      'User-Agent': 'Hiraukan/3.8 UnifiedSources',
+    });
+  });
+
+  test('JapaneseASMR accepts a real one-second chapter, not an orphan timestamp', () {
+    const html = '''
+      <style>
+        /* 00:00:02 stylesheet */
+      </style>
+      <p>00:00:03</p><div>Next post</div>
+      <p>00:00:04 Subscribe</p>
+      <table>
+        <tr><td>00:00:00</td><td>Chime</td></tr>
+        <tr><td>00:00:01</td><td>River</td></tr>
+        <tr><td>00:00:05</td><td></td></tr>
+        <tr><td>00:00:06</td><td>GMT")}}function m(b){window.location.hostname</td></tr>
+        <tr><td>00:00:07</td><td>&lt;script&gt;bad()&lt;/script&gt;</td></tr>
+        <tr hidden><td>00:00:08</td><td>Hidden</td></tr>
+        <tr><td>00:00:09</td><td>Third</td></tr>
+        <tr><td>00:00:12</td><td>Past the end</td></tr>
+      </table>
+      <div class="ad"><table><tr><td>00:00:10</td><td>Sale</td></tr></table></div>
+      <p>Total duration: 00:00:11</p>
+    ''';
+    final chapters = JapaneseAsmrPageParser.chapters(html, totalDurationSeconds: 11);
+    expect(chapters.map((c) => c.title), ['Chime', 'River', 'Third']);
+    expect(chapters.map((c) => c.durationSeconds), [1, 8, 2]);
+  });
+
+  test('JapaneseASMR reads paired player links and ignores empty controls', () {
+    const html = '''
+      <div class="plyr-chapter-playlist">
+        <a href="#">00:00:00</a><a href="#">Dawn</a>
+        <a href="#">00:01:00</a><a href="#">Morning</a>
+        <a href="#">00:02:00</a>
+      </div>
+      <footer>Newsletter</footer>
+    ''';
+    final chapters = JapaneseAsmrPageParser.chapters(html);
+    expect(chapters.map((c) => c.title), ['Dawn', 'Morning']);
+    expect(chapters.last.durationSeconds, isNull);
+  });
+
+  test('JapaneseASMR deduplicates only known tag pairs and strips repeated credits', () async {
+    final detail = await JapaneseAsmrSourceAdapter(
+      dio: fixtureClient(japanesePage),
+    ).loadDetail(japaneseRef);
+    expect((detail.title, detail.description), ('Evening rain', 'A quiet evening.'));
+    expect((detail.age, detail.duration), ('R15', 750));
+    expect((detail.name, detail.release), ('Studio A', '2026-09-10'));
+    expect(detail.vas!.single.name, 'Nara');
+    expect(detail.tags!.map((tag) => tag.name), [
+      'Ear Licking',
+      'Whispering',
+      'Healing',
+      'Ear Cleaning',
+    ]);
+  });
+
+  test(
+    'JapaneseASMR skips script metadata and does not name a stream after its playlist',
+    () async {
+      const html = '''
+      <title>Still water</title>
+      <meta name="description" content="window.location.hostname">
+      <script>
+        [260913][Fake] Fake
+        CV: Fake
+      </script>
+      <p>[260231][River] Still water [RJ123456]</p><p>CV:</p>
+      <div>Player 1</div>
+      <audio src="https://v.weeab0o.xyz/RJ123456.m3u8"></audio>
+    ''';
+      final adapter = JapaneseAsmrSourceAdapter(dio: fixtureClient(html));
+      final detail = await adapter.loadDetail(japaneseRef);
+      expect([
+        detail.release,
+        detail.vas,
+        detail.description,
+        detail.duration,
+        detail.age,
+      ], everyElement(isNull));
+      final files = await adapter.loadTracks(japaneseRef);
+      expect((files.single['title'], files.single['sourceTrackId']), ('Still water', 'full'));
+    },
+  );
+
+  test('JapaneseASMR ignores foreign media before sending provider headers', () async {
+    final dio = fixtureClient('''
+      <p>RJ123456</p>
+      <audio src="https://v.weeab0o.xyz.invalid/offer.mp3"></audio>
+      <audio src="https://v.weeab0o.xyz/real.mp3"></audio>
+    ''');
+    final requests = <RequestOptions>[];
+    dio.interceptors.insert(
+      0,
+      InterceptorsWrapper(
+        onRequest: (request, handler) {
+          requests.add(request);
+          handler.next(request);
+        },
+      ),
+    );
+    final files = await JapaneseAsmrSourceAdapter(dio: dio).loadTracks(japaneseRef);
+    expect(files.single['mediaStreamUrl'], 'https://v.weeab0o.xyz/real.mp3');
+    expect(requests.map((r) => r.uri.host), ['japaneseasmr.com', 'v.weeab0o.xyz']);
+    for (final request in requests) {
+      expect(request.followRedirects, isFalse);
+      expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('authorization')));
+      expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('cookie')));
+    }
+  });
+
+  test('JapaneseASMR keeps the matching player URL when it is only in script', () async {
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: fixtureClient(r'''
+      <p>RJ123456</p>
+      <script>
+        var ad = "https://v.weeab0o.xyz/RJ654321.m3u8";
+        var src = "https:\/\/v.weeab0o.xyz\/RJ123456.m3u8";
+      </script>
+    '''),
+    );
+    final files = await adapter.loadTracks(japaneseRef);
+    expect(files.single['mediaStreamUrl'], 'https://v.weeab0o.xyz/RJ123456.m3u8');
+  });
+
+  test('JapaneseASMR snapshot RJ01683949 supplies credits and a single stream offline', () async {
+    final item = JapaneseAsmrLastKnownGood.candidates().singleWhere(
+      (item) => item.ref.localId == 'RJ01683949',
+    );
+    final adapter = JapaneseAsmrSourceAdapter(dio: fixtureClient(''));
+    final detail = await adapter.loadDetail(item.ref);
+    expect((detail.name, detail.release), ('オトヨメ', '2026-09-12'));
+    expect(detail.vas!.single.name, 'Yuka Hinata');
+    expect([detail.age, detail.description, detail.duration], everyElement(isNull));
+    final files = await adapter.loadTracks(item.ref);
+    expect(files.single['mediaStreamUrl'], 'https://v.weeab0o.xyz/RJ01683949.m3u8');
+    expect(files.single['sourceTrackId'], 'full');
+    expect(files.single['title'], detail.title);
+    expect(files.single['headers']['Referer'], item.ref.detailUrl);
+  });
+
+  test('ASMR Hentai separates labeled credits without changing media IDs', () async {
+    final adapter = AsmrHentaiNetSourceAdapter(dio: netClient());
+    final detail = await adapter.loadDetail(netRef);
+    expect(detail.vas!.map((v) => v.name), ['Nara', 'Aoi']);
+    expect(detail.description, (netInfo['g'] as String).split('<br>').last);
+    expect(detail.tags!.map((t) => t.name), ['Rain', 'Stereo']);
+    expect(
+      (detail.release, detail.age, detail.name, detail.duration),
+      ('2026-09-08', 'R15', 'Studio B', 360),
+    );
+    final files = await adapter.loadTracks(netRef);
+    expect(files.map((f) => f['title']), ['Dusk', 'a_nk0', 'Bell & wind']);
+    expect(files.map((f) => f['sourceTrackId']), ['a_one', 'a_nk0', 'a_end']);
+    expect(files[1]['hash'], 'asmr_hentai_net:RJ123456:a_nk0');
+    expect(files[1]['mediaStreamUrl'], endsWith('/RJ123456/a_nk0.opus'));
+    expect(files[1]['headers'].keys, unorderedEquals(['Referer', 'Origin', 'User-Agent']));
+  });
+
+  test('ASMR Hentai keeps unlabeled narrative and omits incomplete totals', () async {
+    const story = 'A voice actor reads a story. She writes CV: Nara in a notebook.';
+    final adapter = AsmrHentaiNetSourceAdapter(
+      dio: netClient(
+        info: {
+          'b': 'Short story',
+          'g': story,
+          'h': [
+            {
+              'b': [
+                {'a': 'a_nk0', 'b': 'The book', 'c': 35},
+                {'a': 'a_two', 'c': -1},
+                {'a': '', 'c': 100},
+              ],
+            },
+          ],
+        },
+      ),
+    );
+    final detail = await adapter.loadDetail(netRef);
+    expect(detail.description, story);
+    expect([
+      detail.vas,
+      detail.age,
+      detail.release,
+      detail.duration,
+      detail.tags,
+    ], everyElement(isNull));
+    final tracks = await adapter.loadTracks(netRef);
+    expect(tracks.map((f) => f['title']), ['The book', 'a_two']);
+    expect(tracks.first['sourceTrackId'], 'a_nk0');
+    expect(tracks.last.containsKey('duration'), isFalse);
+  });
+
+  test('ASMR Hentai recognizes explicit Japanese credits without swallowing the story', () async {
+    final detail = await AsmrHentaiNetSourceAdapter(
+      dio: netClient(info: {'b': 'Rain', 'g': '雨の音。\n声優：葵\n\n雨の後。'}),
+    ).loadDetail(netRef);
+    expect(detail.vas!.single.name, '葵');
+    expect(detail.description, '雨の音。\n\n雨の後。');
+  });
+
+  test('ASMR Hentai does not guess a total across alternative folders', () async {
+    final adapter = AsmrHentaiNetSourceAdapter(
+      dio: netClient(
+        info: {
+          'b': 'Rain',
+          'd': 'unknown',
+          'e': 1788825600000,
+          'g': 'VA: Aoi<br>A quiet room.',
+          'h': [
+            {
+              'a': 'Mix A',
+              'b': [
+                {'a': 'a_1', 'c': 100},
+              ],
+            },
+            {
+              'a': 'Mix B',
+              'b': [
+                {'a': 'a_2', 'c': 110},
+              ],
+            },
+          ],
+        },
+      ),
+    );
+    final detail = await adapter.loadDetail(netRef);
+    expect([detail.age, detail.release, detail.duration], everyElement(isNull));
+    expect(detail.vas!.single.name, 'Aoi');
+    expect(detail.description, 'A quiet room.');
+    expect(detail.children!.map((c) => c.title), ['Mix A', 'Mix B']);
+  });
+
   test('JapaneseASMR parser reads real chapter-style metadata', () {
     const html = '''
       <html>
@@ -442,6 +689,10 @@ CV: Kosuzu Momoka
     const detailMarkdown = '''
 Title: Gateway Work – Japanese ASMR
 
+<script>
+CV: Fake
+[00:00:01](https://japaneseasmr.com/150698/#)[Ad](https://japaneseasmr.com/150698/#)
+</script>
 **[260913][Another] Gateway Work [RJ01717942]**
 CV: Kosuzu Momoka
 
@@ -465,6 +716,7 @@ CV: Kosuzu Momoka
     );
     expect(JapaneseAsmrPageParser.circle(normalized), 'Another');
     expect(JapaneseAsmrPageParser.releaseDate(normalized), '2026-09-13');
+    expect(JapaneseAsmrPageParser.voiceActors(normalized), ['Kosuzu Momoka']);
 
     final chapters = JapaneseAsmrPageParser.chapters(
       normalized,
@@ -675,16 +927,16 @@ CV: Kosuzu Momoka
       endOffset: Duration(seconds: 178),
     );
 
-    final result = SourceSubtitleService.parseAsmrHentaiTranscript(
-      const <String, dynamic>{
-        'a': false,
-        'b': <dynamic>[
-          <String, dynamic>{'a': 0.5, 'b': 'First line'},
-          <String, dynamic>{'a': 4, 'b': 'Second line'},
-        ],
-      },
-      track: track,
-    );
+    final result = SourceSubtitleService.parseAsmrHentaiTranscript(const <String, dynamic>{
+      'a': false,
+      'b': <dynamic>[
+        {'a': 'NaN', 'b': 'Invalid time'},
+        {'a': 0, 'b': false},
+        {'a': 1, 'b': ' '},
+        <String, dynamic>{'a': 0.5, 'b': 'First line'},
+        <String, dynamic>{'a': 4, 'b': 'Second line'},
+      ],
+    }, track: track);
 
     expect(result, isNotNull);
     expect(result!.lyrics, hasLength(2));

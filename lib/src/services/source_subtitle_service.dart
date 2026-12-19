@@ -28,7 +28,7 @@ class SourceSubtitleService {
 
   final Dio _dio;
 
-  Future<SourceSubtitleResult?> load(AudioTrack track) async {
+  Future<SourceSubtitleResult?> load(AudioTrack track, {CancelToken? cancelToken}) async {
     if (track.sourceKey != UnifiedSourceKind.asmrHentaiNet.id) {
       return null;
     }
@@ -44,15 +44,11 @@ class SourceSubtitleService {
 
     final response = await _dio.post<List<int>>(
       '${AsmrHentaiNetSourceAdapter.apiBaseUrl}/Core/Transcript',
-      data: AsmrHentaiApiCodec.encode(
-        <String, dynamic>{
-          'a': 'ja',
-          'b': workId,
-          'c': mediaId,
-        },
-      ),
+      cancelToken: cancelToken,
+      data: AsmrHentaiApiCodec.encode(<String, dynamic>{'a': 'ja', 'b': workId, 'c': mediaId}),
       options: Options(
         responseType: ResponseType.bytes,
+        followRedirects: false,
         headers: const <String, String>{
           'Content-Type': 'f/s',
           'Accept-Language': '',
@@ -88,14 +84,15 @@ class SourceSubtitleService {
       final seconds = entry['a'] is num
           ? (entry['a'] as num).toDouble()
           : double.tryParse(entry['a']?.toString() ?? '');
-      final text = entry['b']?.toString().trim() ?? '';
-      if (seconds == null || seconds < 0 || text.isEmpty) continue;
-      points.add(
-        (
-          start: Duration(milliseconds: (seconds * 1000).round()),
-          text: text,
-        ),
-      );
+      final text = entry['b'];
+      if (seconds == null ||
+          !seconds.isFinite ||
+          seconds < 0 ||
+          text is! String ||
+          text.trim().isEmpty) {
+        continue;
+      }
+      points.add((start: Duration(milliseconds: (seconds * 1000).round()), text: text.trim()));
     }
     if (points.isEmpty) return null;
 

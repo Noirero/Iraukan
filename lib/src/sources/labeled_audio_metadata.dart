@@ -1,8 +1,10 @@
+import 'package:html/dom.dart' as dom;
+
 import '../models/work.dart';
 import 'source_html_parser.dart';
 
-/// Credits embedded in HentaiASMR and ASMR+18 detail pages. A time in a
-/// playlist or a number in a title is not a work duration or an age rating.
+/// Credits embedded in audio detail pages. A time in a playlist or a number
+/// in a title is not a work duration or an age rating.
 class LabeledAudioMetadata {
   LabeledAudioMetadata(String html, {required String source}) {
     final body = visibleMarkup(html)
@@ -28,6 +30,106 @@ class LabeledAudioMetadata {
       if (remaining.isNotEmpty) description = remaining;
     }
     release ??= dateRow;
+    _finish(source);
+  }
+
+  // Unlike the short catalog blurbs, these can be long stories. Only consume
+  // a complete credit row, never a mention of an actor in a sentence.
+  LabeledAudioMetadata.detail({
+    required String source,
+    required String title,
+    required String? summary,
+    Iterable<String> rows = const [],
+  }) {
+    bool credit(String line) {
+      final match = RegExp(
+        r'^(?:【(CV|声優|出演)】\s*|'
+        r'(CV|VA|声優|出演|Voice Actors?|Circle|サークル|Tags?|Genres?|ジャンル|'
+        r'Release Date|発売日|販売日|Age Rating|Rating|対象年齢|年齢指定|Duration|総再生時間|再生時間)'
+        r'\s*[:：]\s*)(.+)$',
+        caseSensitive: false,
+      ).firstMatch(line);
+      if (match == null || !cleanText(line)) return false;
+      final label = (match[1] ?? match[2])!.toLowerCase();
+      final value = match[3]!.trim();
+      if (value.isEmpty || value.length > 200) return false;
+      if (const {'cv', 'va', '声優', '出演', 'voice actor', 'voice actors'}.contains(label)) {
+        if (value.contains(RegExp(r'[。！？!?:：]|[.]($|\s)'))) return false;
+        final names = value
+            .split(RegExp(r'[,、，/／]'))
+            .map((s) => s.trim())
+            .where((s) => s.isNotEmpty);
+        if (names.isEmpty) return false;
+        (_voices ??= {}).addAll(names);
+        return true;
+      }
+      return _store(label, value);
+    }
+
+    for (final row in rows) {
+      credit(row);
+    }
+    if (summary != null) {
+      final fragment = dom.Element.tag('div')..innerHtml = summary;
+      removeNonContent(fragment);
+      for (final node in fragment.querySelectorAll('br,p,div,li')) {
+        node.nodes.add(dom.Text('\n'));
+      }
+      final remaining = <String>[];
+      for (final raw in fragment.text.split(RegExp(r'\n|[|｜]'))) {
+        final line = raw.trim();
+        if (!cleanText(line) || line == title || credit(line)) continue;
+        if (source == 'asmr_hentai_net') {
+          final subtitle = RegExp(
+            r'^(?:字幕|Subtitles?)\s*[:：]\s*(.+)$',
+            caseSensitive: false,
+          ).firstMatch(line);
+          if (subtitle != null) {
+            subtitleLanguage = switch (subtitle[1]!.toLowerCase()) {
+              '日本語' || 'japanese' || 'ja' => 'ja',
+              'indonesian' || 'bahasa indonesia' || 'id' => 'id',
+              'english' || 'en' => 'en',
+              _ => null,
+            };
+            if (subtitleLanguage != null) continue;
+          }
+        }
+        if (source == 'japaneseasmr' &&
+            (RegExp(r'^\[\d{6}\]\[[^\]]+\]').hasMatch(line) ||
+                RegExp(
+                  r'^(?:総再生時間|再生時間|収録時間|Total (?:time|duration))\s*[:：]',
+                  caseSensitive: false,
+                ).hasMatch(line))) {
+          continue;
+        }
+        remaining.add(line);
+      }
+      final text = remaining.join('\n').trim();
+      if (text.isNotEmpty) description = text;
+    }
+    _finish(source);
+  }
+
+  static void removeNonContent(dom.Element root) {
+    for (final node in root.querySelectorAll(
+      'script, style, template, noscript, nav, footer, aside, form, iframe, '
+      '[hidden], [aria-hidden="true"], [role="navigation"], .menu, .navigation, '
+      '.ad, .ads, .adsbygoogle, .advertisement, .related, .related-posts, .comments, #comments',
+    )) {
+      node.remove();
+    }
+  }
+
+  static final _nonContent = RegExp(
+    r'<[/!a-z][^>]*>|[{}]|(?:window|document|location)\s*\.\w|function\s*\w*\s*\(|'
+    r'javascript:|=>|^(?:var|let|const)\s+[\w$]+\s*=|'
+    r'^(?:HLS|Chapter|Player [12]|Video Ads|Advertisement|Next post|Previous post)$',
+    caseSensitive: false,
+  );
+
+  static bool cleanText(String value) => !_nonContent.hasMatch(value);
+
+  void _finish(String source) {
     vas = _voices
         ?.map(
           (name) =>
@@ -39,7 +141,7 @@ class LabeledAudioMetadata {
         .toList(growable: false);
   }
 
-  String? circle, release, age, description;
+  String? circle, release, age, description, subtitleLanguage;
   int? duration;
   Set<String>? _voices, _genres;
   List<Va>? vas;
