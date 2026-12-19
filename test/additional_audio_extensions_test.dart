@@ -240,6 +240,8 @@ void main() {
       if (source == directRef) {
         expect(files.single['hash'], 'hentai_asmr:RJ123456:1');
         expect((await adapter.loadDetail(source)).children!.single.title, 'rain.mp3');
+      } else {
+        expect(files.single['sourceTrackId'], 'media-2');
       }
     });
   }

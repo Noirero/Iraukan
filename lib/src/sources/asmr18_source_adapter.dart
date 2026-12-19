@@ -467,23 +467,23 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     // Multiple direct audio files on ASMR+18 are distinct tracks, not mirrors.
     // Keep all of them. Chapter segmentation is only meaningful when the page
     // resolves to one continuous media stream.
-    if (media.length > 1) {
-      return media.asMap().entries.map((entry) {
-        final url = entry.value;
+    if (media.length > 1 || (media.single.slot != null && chapters.isEmpty)) {
+      return media.map((entry) {
+        final url = entry.url;
         final mediaHash =
             'asmr18:${ref.localId}:media:${SourceHtmlParser.stableNegativeId(url).abs()}';
         return <String, dynamic>{
-          'title': SourceHtmlParser.basenameFromUrl(url, entry.key),
+          'title': SourceHtmlParser.basenameFromUrl(url, entry.slot! - 1),
           'type': 'audio',
           'hash': mediaHash,
-          'sourceTrackId': 'media-${entry.key + 1}',
+          'sourceTrackId': 'media-${entry.slot}',
           'mediaStreamUrl': url,
           'headers': headers,
         };
       }).toList(growable: false);
     }
 
-    final selectedMedia = media.single;
+    final selectedMedia = media.single.url;
     final mediaHash =
         'asmr18:${ref.localId}:media:${SourceHtmlParser.stableNegativeId(selectedMedia).abs()}';
 
@@ -523,7 +523,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     }).toList(growable: false);
   }
 
-  Future<List<String>> _resolveMediaCandidates(
+  Future<List<({String url, int? slot})>> _resolveMediaCandidates(
     String html,
     Uri pageUri, {
     required String? canonical,
@@ -543,27 +543,32 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     }
 
     final key = SourceHtmlParser.canonicalMatchKey(canonical ?? pageUri.path);
-    final unique = <String>{...candidates}
-      ..removeWhere((url) => SourceHtmlParser.conflictsWithWork(key, Uri.tryParse(url)?.path));
+    final unique = candidates.toSet();
     final direct = unique.where((url) => !_looksHls(url)).toList();
     final hls = unique.where(_looksHls).toList();
 
-    final reachableDirect = <String>[];
-    for (final candidate in direct) {
-      if (await _probe(candidate, pageUri)) reachableDirect.add(candidate);
+    // Saved media-N progress uses the original direct-file order, before filtering.
+    final reachableDirect = <({String url, int? slot})>[];
+    for (final (index, candidate) in direct.indexed) {
+      if (await _probe(candidate, pageUri, key)) {
+        reachableDirect.add((url: candidate, slot: direct.length > 1 ? index + 1 : null));
+      }
     }
     if (reachableDirect.isNotEmpty) return reachableDirect;
 
     // HLS entries are commonly alternate mirrors of the same continuous
     // player. Use the first reachable HLS to avoid duplicate logical tracks.
     for (final candidate in hls) {
-      if (await _probe(candidate, pageUri)) return <String>[candidate];
+      if (await _probe(candidate, pageUri, key)) return [(url: candidate, slot: null)];
     }
-    return const <String>[];
+    return const [];
   }
 
-  Future<bool> _probe(String url, Uri referer) async {
-    if (!isPlayerOrigin(kind, url)) return false;
+  Future<bool> _probe(String url, Uri referer, String? key) async {
+    final uri = Uri.tryParse(url);
+    if (playerSourceFor(uri) != kind || SourceHtmlParser.conflictsWithWork(key, uri?.path)) {
+      return false;
+    }
     final headers = <String, String>{
       'Referer': referer.toString(),
       'Origin': baseUrl,

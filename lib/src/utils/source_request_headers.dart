@@ -1,16 +1,13 @@
 import '../sources/unified_source_models.dart';
 
 // Probes, resolved playback and restored History must agree on media origins.
-bool isPlayerOrigin(UnifiedSourceKind? source, String url) {
-  final uri = Uri.tryParse(url);
-  if (uri == null || uri.scheme != 'https' || uri.hasPort || uri.userInfo.isNotEmpty) return false;
-  return switch (source) {
-    UnifiedSourceKind.japaneseAsmr =>
-      const {'japaneseasmr.com', 'www.japaneseasmr.com', 'v.weeab0o.xyz'}.contains(uri.host),
-    UnifiedSourceKind.asmr18 =>
-      const {'asmr18.fans', 'www.asmr18.fans', 'cdn3.cloudintech.net'}.contains(uri.host),
-    UnifiedSourceKind.asmrHentaiNet => uri.host == 'newapi.asmrhentai.net',
-    _ => false,
+UnifiedSourceKind? playerSourceFor(Uri? uri) {
+  if (uri == null || uri.scheme != 'https' || uri.hasPort || uri.userInfo.isNotEmpty) return null;
+  return switch (uri.host) {
+    'japaneseasmr.com' || 'www.japaneseasmr.com' || 'v.weeab0o.xyz' => UnifiedSourceKind.japaneseAsmr,
+    'asmr18.fans' || 'www.asmr18.fans' || 'cdn3.cloudintech.net' => UnifiedSourceKind.asmr18,
+    'newapi.asmrhentai.net' => UnifiedSourceKind.asmrHentaiNet,
+    _ => null,
   };
 }
 
@@ -19,7 +16,9 @@ Map<String, String> publicPlaybackHeaders(
   String url,
   Map<String, String> headers,
 ) {
-  if (headers.isEmpty || !isPlayerOrigin(source, url)) return const {};
+  if (headers.isEmpty || source == null || playerSourceFor(Uri.tryParse(url)) != source) {
+    return const {};
+  }
   final result = <String, String>{};
   for (final entry in headers.entries) {
     final name = entry.key.toLowerCase();
@@ -28,7 +27,7 @@ Map<String, String> publicPlaybackHeaders(
     } else if (name == 'origin' || name == 'referer') {
       final uri = Uri.tryParse(entry.value);
       if (uri == null ||
-          !(isPlayerOrigin(source, entry.value) ||
+          !(playerSourceFor(uri) == source ||
               (source == UnifiedSourceKind.asmrHentaiNet && entry.value == 'https://asmrhentai.net'))) {
         continue;
       }

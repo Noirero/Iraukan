@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import '../utils/source_request_headers.dart';
 import 'audio_file_url_resolver.dart';
 import 'storage_service.dart';
 
@@ -73,15 +74,11 @@ class PlaybackRequest {
         throw invalid;
       }
       if (next.origin != uri.origin) {
-        headers.removeWhere(
-          (name, _) => !const {
-            'accept',
-            'origin',
-            'referer',
-            'user-agent',
-            'range',
-          }.contains(name.toLowerCase()),
-        );
+        final provider = playerSourceFor(uri);
+        final allowed = provider != null && playerSourceFor(next) != provider
+            ? const {'accept', 'range'}
+            : const {'accept', 'origin', 'referer', 'user-agent', 'range'};
+        headers.removeWhere((name, _) => !allowed.contains(name.toLowerCase()));
       }
       _checkCredentials(next);
       uri = next;

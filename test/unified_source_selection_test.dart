@@ -753,6 +753,37 @@ void main() {
     expect(find.byTooltip('Unduh file'), findsNothing);
   });
 
+  testWidgets('ASMR+18 resumes the original file after skipping a conflicting RJ', (t) async {
+    only(UnifiedSourceKind.asmr18);
+    final playback = _Playback();
+    await TrackPlaybackProgressStore.instance.save(
+      const AudioTrack(
+        id: 'saved',
+        title: 'rain.mp3',
+        url: 'https://asmr18.fans/file/RJ123456/rain.mp3',
+        sourceKey: 'asmr18',
+        sourceWorkId: '123456',
+        sourceTrackId: 'media-2',
+      ),
+      const Duration(seconds: 23),
+    );
+    await show(
+      t,
+      work,
+      playback: playback,
+      adapter: Asmr18SourceAdapter(dio: fixtureClient('''
+        <h1>RJ123456</h1>
+        <audio src="/file/RJ654321/other.mp3"></audio>
+        <audio src="/file/RJ123456/rain.mp3"></audio>
+        <audio src="/file/RJ123456/wind.mp3"></audio>
+      ''')),
+    );
+    await t.tap(find.textContaining('Lanjutkan mendengarkan'));
+    await t.pump();
+    expect(playback.currentTrack?.url, endsWith('/rain.mp3'));
+    expect(playback.position, const Duration(seconds: 23));
+  });
+
   testWidgets('ASMR+18 renders parsed chapters and resumes without downloads', (
     t,
   ) async {
