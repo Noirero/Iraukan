@@ -15,9 +15,38 @@ import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/source_html_parser.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/utils/source_request_headers.dart';
 
 import 'fixtures/detail_pages.dart';
+
+Dio _catalogClient(String Function(Uri) read) {
+  return Dio()
+    ..interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (request, handler) {
+          final body = read(request.uri);
+          if (body.isEmpty) {
+            handler.reject(DioException(requestOptions: request));
+            return;
+          }
+          handler.resolve(Response<String>(requestOptions: request, statusCode: 200, data: body));
+        },
+      ),
+    );
+}
+
+String _japaneseCards(List<String> codes, {int? next}) =>
+    '''
+  <a href="/999999/">Sidebar RJ999999</a>
+  ${codes.map((code) => '''
+    <li class="site-archive-post">
+      <h2 class="entry-title"><a href="/${code.substring(2)}/">Work [$code]</a></h2>
+      <strong>[260910][Studio] Work [$code]</strong>
+    </li>''').join()}
+  ${next == null ? '' : '<a href="/page/$next/">Next</a>'}
+''';
 
 void main() {
   test('EroVoice rejects a different work returned at the same post URL', () async {
@@ -960,18 +989,247 @@ void main() {
     );
   });
 
-  test('JapaneseASMR browse paginates the full verified snapshot', () async {
-    final adapter = JapaneseAsmrSourceAdapter();
+  test('JapaneseASMR snapshot is only used after direct and gateway fail', () async {
+    final requests = <Uri>[];
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        requests.add(uri);
+        return '';
+      }),
+    );
 
     final first = await adapter.search(keyword: '', page: 1, pageSize: 40);
     final third = await adapter.search(keyword: '', page: 3, pageSize: 40);
 
+    expect(requests.first.toString(), 'https://japaneseasmr.com/');
+    expect(requests.last.host, 'r.jina.ai');
+    expect(first.isSnapshot, isTrue);
+    expect(third.isSnapshot, isTrue);
     expect(first.items, hasLength(40));
     expect(first.totalCount, 104);
     expect(first.hasMore, isTrue);
     expect(third.items, hasLength(24));
     expect(third.totalCount, 104);
     expect(third.hasMore, isFalse);
+  });
+
+  test('JapaneseASMR fills logical pages in card order across uneven pages', () async {
+    final requests = <String>[];
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        requests.add(uri.toString());
+        return switch (uri.path) {
+          '/' => _japaneseCards(['RJ100000', 'RJ100009', 'RJ100008'], next: 2),
+          '/page/2/' => _japaneseCards(['RJ00100008', 'RJ100007', 'RJ100006', 'RJ100005'], next: 3),
+          '/page/3/' => _japaneseCards(['RJ100004', 'RJ100003']),
+          _ => '',
+        };
+      }),
+    );
+    final a = await adapter.search(keyword: '', page: 1, pageSize: 5);
+    expect(a.isSnapshot, isFalse);
+    expect(a.items.map((c) => c.ref.canonicalId), [
+      'RJ100000',
+      'RJ100009',
+      'RJ100008',
+      'RJ100007',
+      'RJ100006',
+    ]);
+    expect(a.hasMore, isTrue);
+    expect(requests, ['https://japaneseasmr.com/', 'https://japaneseasmr.com/page/2/']);
+    final b = await adapter.search(keyword: '', page: 2, pageSize: 5);
+    expect(b.items.map((c) => c.ref.canonicalId), ['RJ100005', 'RJ100004', 'RJ100003']);
+    expect(requests, hasLength(3));
+    expect(b.hasMore, isFalse);
+    expect(b.totalCount, 8);
+  });
+
+  test('JapaneseASMR snapshot health and cursor are isolated from combined browse', () async {
+    var online = false;
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient(
+        (uri) => online ? _japaneseCards(['RJ100000', 'RJ100001', 'RJ100002']) : '',
+      ),
+    );
+    final service = UnifiedSourceService(
+      adapters: [adapter],
+      registry: UnifiedSourceRegistry.instance,
+    );
+    addTearDown(service.registry.clear);
+    Future<UnifiedSearchPage> read(int page, {bool combined = false}) => service.search(
+      keyword: '',
+      page: page,
+      pageSize: 2,
+      enabledSources: combined ? null : {adapter.kind},
+    );
+    final offline = await read(1);
+    expect(offline.health[adapter.kind], UnifiedSourceHealth.degraded);
+    online = true;
+    expect((await read(1, combined: true)).health[adapter.kind], UnifiedSourceHealth.healthy);
+    final continuation = await read(2);
+    expect(continuation.health[adapter.kind], UnifiedSourceHealth.degraded);
+    expect(continuation.works.first.sourceId, JapaneseAsmrLastKnownGood.entries[2].rj);
+    final fresh = await read(1);
+    expect(fresh.health[adapter.kind], UnifiedSourceHealth.healthy);
+    expect(fresh.works.first.sourceId, 'RJ100000');
+  });
+
+  test('JapaneseASMR keyword search requests the actual query URL', () async {
+    final requests = <Uri>[];
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        requests.add(uri);
+        return _japaneseCards(['RJ100123'], next: 2);
+      }),
+    );
+    final result = await adapter.search(keyword: 'a & b', page: 1, pageSize: 40);
+    expect(requests.single.toString(), 'https://japaneseasmr.com/?s=a+%26+b');
+    expect(result.items.single.ref.canonicalId, 'RJ100123');
+    expect(result.hasMore, isTrue);
+  });
+
+  test('JapaneseASMR cannot splice a snapshot into a live page or loop page one', () async {
+    var repeat = false;
+    final requests = <Uri>[];
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        requests.add(uri);
+        if (!repeat && uri.path != '/') return '';
+        return _japaneseCards(['RJ100000', 'RJ100001'], next: repeat && uri.path != '/' ? 3 : 2);
+      }),
+    );
+    final first = await adapter.search(keyword: '', page: 1, pageSize: 2);
+    expect(first.hasMore, isTrue);
+    await expectLater(adapter.search(keyword: '', page: 2, pageSize: 2), throwsStateError);
+    repeat = true;
+    await expectLater(adapter.search(keyword: '', page: 2, pageSize: 2), throwsStateError);
+    expect(requests.where((uri) => uri.path == '/'), hasLength(1));
+    expect(requests.last.path, '/page/2/');
+  });
+
+  test('JapaneseASMR gateway keeps bracketed and image-only archive cards', () async {
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient(
+        (uri) => uri.host != 'r.jina.ai'
+            ? ''
+            : '''
+## [Sample [A]](https://japaneseasmr.com/100000/)
+[![Image](https://pic.weeabo0.xyz/RJ100000_img_main.jpg)](https://japaneseasmr.com/100000/)
+**[260910][Studio] Work [RJ100000]**
+
+[![Image](https://pic.weeabo0.xyz/RJ100001_img_main.jpg)](https://japaneseasmr.com/100001/)
+**[260910][Studio] Other [RJ100001]**
+
+## Posts pagination
+[![Other](https://pic.weeabo0.xyz/RJ100002_img_main.jpg)](https://japaneseasmr.com/100002/)
+''',
+      ),
+    );
+    final page = await adapter.search(keyword: '', page: 1, pageSize: 40);
+    expect(page.items.map((c) => c.ref.canonicalId), ['RJ100000', 'RJ100001']);
+    expect(page.items.first.work.title, 'Sample [A]');
+    expect(page.items.last.ref.detailUrl, 'https://japaneseasmr.com/100001/');
+  });
+
+  test('ASMR+18 buffers unique category rows without rescanning the prefix', () async {
+    final paths = <String>[];
+    final adapter = Asmr18SourceAdapter(
+      dio: _catalogClient((uri) {
+        paths.add(uri.path);
+        final category = uri.pathSegments.first;
+        final n = int.tryParse(uri.pathSegments.elementAtOrNull(2) ?? '') ?? 1;
+        final codes = switch (category) {
+          'boys' => ['rj${100000 + n}', 'rj${200000 + n}'],
+          'girls' => ['rj00${100000 + n}', 'bj${200000 + n}'],
+          _ => ['rj${300000 + n}'],
+        };
+        return '${codes.map((id) => '<a href="/$category/$id/">Work</a>').join()}'
+            '<a href="/$category/page/${n + 1}/">Next</a>';
+      }),
+    );
+    for (var i = 1; i <= 12; i++) {
+      final page = await adapter.search(keyword: '', page: i, pageSize: 4);
+      expect(page.items.map((c) => c.ref.canonicalId), [
+        'RJ${100000 + i}',
+        'RJ${200000 + i}',
+        'BJ${200000 + i}',
+        'RJ${300000 + i}',
+      ]);
+      expect(page.hasMore, isTrue);
+    }
+    expect(paths.length, 36);
+    expect(paths.toSet(), hasLength(36));
+  });
+
+  test('ASMR+18 reports a missing category and bounds a cold deep jump', () async {
+    var requests = 0;
+    final adapter = Asmr18SourceAdapter(
+      dio: _catalogClient((uri) {
+        requests++;
+        if (uri.path.startsWith('/girls/')) return '';
+        final page = int.tryParse(uri.pathSegments.elementAtOrNull(2) ?? '') ?? 1;
+        return '<a href="/boys/rj${100000 + page}/">Work</a>'
+            '<a href="/boys/page/${page + 1}/">Next</a>';
+      }),
+    );
+    final first = await adapter.search(keyword: '', page: 1, pageSize: 1);
+    expect(first.isPartial, isTrue);
+    expect(requests, 3);
+    await expectLater(adapter.search(keyword: '', page: 900, pageSize: 40), throwsStateError);
+    expect(requests, lessThanOrEqualTo(11));
+  });
+
+  test('Discover refresh replaces the old count and rejects missing catalog data', () async {
+    var count = 1;
+    final client = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            handler.resolve(
+              Response<List<int>>(
+                requestOptions: request,
+                statusCode: 200,
+                data: AsmrHentaiApiCodec.encode({
+                  'b': [
+                    for (var i = 0; i < count; i++) {'a': 'RJ${100000 + i}'},
+                  ],
+                  'c': 1,
+                }),
+              ),
+            );
+          },
+        ),
+      );
+    final adapter = AsmrHentaiNetSourceAdapter(dio: client);
+    Future<SourceSearchPage> refresh() => adapter.search(keyword: '', page: 1, pageSize: 1);
+    expect((await refresh()).hasMore, isFalse);
+    count = 2;
+    expect((await refresh()).hasMore, isTrue);
+    count = 0;
+    await expectLater(refresh(), throwsFormatException);
+  });
+
+  test('EroVoice does not treat a missing feed as a successful refresh', () async {
+    final adapter = EroVoiceSourceAdapter(dio: fixtureClient('{}'));
+    await expectLater(adapter.search(keyword: '', page: 1, pageSize: 40), throwsFormatException);
+  });
+
+  test('HentaiASMR pages count usable works, not a fixed number of posts', () async {
+    final adapter = HentaiAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        final first = uri.path == '/';
+        return '<a href="/video-1.html">Video</a>'
+            '${List.generate(first ? 17 : 8, (i) => '<a href="/rj${100000 + i + (first ? 0 : 17)}.html">Work</a>').join()}'
+            '${first ? '<a href="/page/2/">Next</a>' : ''}';
+      }),
+    );
+    final a = await adapter.search(keyword: '', page: 1, pageSize: 20);
+    final b = await adapter.search(keyword: '', page: 2, pageSize: 20);
+    expect(
+      [...a.items, ...b.items].map((c) => c.ref.canonicalId),
+      List.generate(25, (i) => 'RJ${100000 + i}'),
+    );
+    expect(b.hasMore, isFalse);
   });
 
   test('JapaneseASMR cover host receives required source headers', () {

@@ -97,6 +97,7 @@ class WorksModeSnapshot extends Equatable {
 
   final List<Work> works;
   final List<Work> rawWorks;
+  final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
   final bool isLoading;
   final bool isRefreshing;
   final bool isLoadingMore;
@@ -111,6 +112,7 @@ class WorksModeSnapshot extends Equatable {
   const WorksModeSnapshot({
     this.works = const [],
     this.rawWorks = const [],
+    this.sourceHealth = const {},
     this.isLoading = false,
     this.isRefreshing = false,
     this.isLoadingMore = false,
@@ -126,6 +128,7 @@ class WorksModeSnapshot extends Equatable {
   WorksModeSnapshot copyWith({
     List<Work>? works,
     List<Work>? rawWorks,
+    Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
     bool? isLoading,
     bool? isRefreshing,
     bool? isLoadingMore,
@@ -140,6 +143,7 @@ class WorksModeSnapshot extends Equatable {
     return WorksModeSnapshot(
       works: works ?? this.works,
       rawWorks: rawWorks ?? this.rawWorks,
+      sourceHealth: sourceHealth ?? this.sourceHealth,
       isLoading: isLoading ?? this.isLoading,
       isRefreshing: isRefreshing ?? this.isRefreshing,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
@@ -157,19 +161,20 @@ class WorksModeSnapshot extends Equatable {
 
   @override
   List<Object?> get props => [
-        works,
-        rawWorks,
-        isLoading,
-        isRefreshing,
-        isLoadingMore,
-        hasLoaded,
-        error,
-        loadMoreError,
-        currentPage,
-        totalCount,
-        hasMore,
-        isLastPage,
-      ];
+    works,
+    rawWorks,
+    sourceHealth,
+    isLoading,
+    isRefreshing,
+    isLoadingMore,
+    hasLoaded,
+    error,
+    loadMoreError,
+    currentPage,
+    totalCount,
+    hasMore,
+    isLastPage,
+  ];
 }
 
 class WorksState extends Equatable {
@@ -179,7 +184,7 @@ class WorksState extends Equatable {
   final DisplayMode displayMode;
   final HomeSourceFilter sourceFilter;
   final Asmr18CatalogCategory asmr18Category;
-  final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
+  Map<UnifiedSourceKind, UnifiedSourceHealth> get sourceHealth => _currentModeState.sourceHealth;
   final int subtitleFilter;
   final int basePageSize;
   final Map<String, WorksModeSnapshot> modeStates;
@@ -191,7 +196,6 @@ class WorksState extends Equatable {
     this.displayMode = DisplayMode.all,
     this.sourceFilter = HomeSourceFilter.all,
     this.asmr18Category = Asmr18CatalogCategory.all,
-    this.sourceHealth = const {},
     this.subtitleFilter = 0,
     this.basePageSize = 40,
     Map<String, WorksModeSnapshot>? modeStates,
@@ -201,8 +205,12 @@ class WorksState extends Equatable {
       ? basePageSize * 2
       : basePageSize;
 
-  String get activeFeedKey =>
-      '${displayMode.name}|${sourceFilter.name}|${asmr18Category.name}';
+  String get activeFeedKey {
+    final key = '${displayMode.name}|${sourceFilter.name}';
+    return sourceFilter == HomeSourceFilter.all || sourceFilter == HomeSourceFilter.asmr18
+        ? '$key|${asmr18Category.name}'
+        : key;
+  }
 
   WorksModeSnapshot get _currentModeState =>
       modeStates[activeFeedKey] ?? const WorksModeSnapshot();
@@ -234,7 +242,6 @@ class WorksState extends Equatable {
     DisplayMode? displayMode,
     HomeSourceFilter? sourceFilter,
     Asmr18CatalogCategory? asmr18Category,
-    Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
     int? subtitleFilter,
     int? basePageSize,
     Map<String, WorksModeSnapshot>? modeStates,
@@ -246,7 +253,6 @@ class WorksState extends Equatable {
       displayMode: displayMode ?? this.displayMode,
       sourceFilter: sourceFilter ?? this.sourceFilter,
       asmr18Category: asmr18Category ?? this.asmr18Category,
-      sourceHealth: sourceHealth ?? this.sourceHealth,
       subtitleFilter: subtitleFilter ?? this.subtitleFilter,
       basePageSize: basePageSize ?? this.basePageSize,
       modeStates: modeStates ?? this.modeStates,
@@ -255,17 +261,16 @@ class WorksState extends Equatable {
 
   @override
   List<Object?> get props => [
-        layoutType,
-        sortOption,
-        sortDirection,
-        displayMode,
-        sourceFilter,
-        asmr18Category,
-        sourceHealth,
-        subtitleFilter,
-        basePageSize,
-        modeStates,
-      ];
+    layoutType,
+    sortOption,
+    sortDirection,
+    displayMode,
+    sourceFilter,
+    asmr18Category,
+    subtitleFilter,
+    basePageSize,
+    modeStates,
+  ];
 }
 
 class WorksNotifier extends StateNotifier<WorksState> {
@@ -405,9 +410,11 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
     final previousPage = modeState.currentPage;
     final isAllMode = mode == DisplayMode.all;
-    final page = targetPage ??
-        (isAllMode ? previousPage : (refresh ? 1 : previousPage + 1));
+    final page = targetPage ?? (isAllMode ? previousPage : (refresh ? 1 : previousPage + 1));
     final shouldAppend = !isAllMode && page > 1;
+    bool isCurrent() =>
+        mounted && generation == _catalogGeneration && requestGate.isCurrent(requestToken);
+    var health = modeState.sourceHealth;
 
     _updateFeedState(
       feedKey,
@@ -431,7 +438,6 @@ class WorksNotifier extends StateNotifier<WorksState> {
       int totalCount;
       int currentPage = page;
       bool hasMore;
-      late Map<UnifiedSourceKind, UnifiedSourceHealth> health;
 
       if (unifiedBrowse) {
         final result = await _ref.read(unifiedSourceServiceProvider).search(
@@ -440,11 +446,15 @@ class WorksNotifier extends StateNotifier<WorksState> {
               pageSize: pageSize,
               enabledSources: _enabledUnifiedSources(source),
               asmr18Category: state.asmr18Category,
+              shouldRegisterResults: isCurrent,
             );
+        health = result.health;
+        if (result.status == UnifiedSearchStatus.failed) {
+          throw StateError('${source.label}: catalog unavailable');
+        }
         incomingWorks = result.works;
         totalCount = result.totalCount;
         hasMore = result.hasMore;
-        health = result.health;
       } else {
         Map<String, dynamic> response;
         if (mode == DisplayMode.popular) {
@@ -484,15 +494,10 @@ class WorksNotifier extends StateNotifier<WorksState> {
         currentPage =
             (pagination?['currentPage'] as num?)?.toInt() ?? page;
         hasMore = (currentPage * pageSize) < totalCount;
-        health = Map<UnifiedSourceKind, UnifiedSourceHealth>.from(
-          state.sourceHealth,
-        )..[UnifiedSourceKind.asmrOne] = UnifiedSourceHealth.healthy;
+        health = const {UnifiedSourceKind.asmrOne: UnifiedSourceHealth.healthy};
       }
 
-      if (generation != _catalogGeneration ||
-          !requestGate.isCurrent(requestToken)) {
-        return;
-      }
+      if (!isCurrent()) return;
 
       final latestModeState = _getFeedState(feedKey);
       final newRawWorks = mergePagedItems<Work, int>(
@@ -520,6 +525,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
         (snapshot) => snapshot.copyWith(
           works: filteredWorks,
           rawWorks: newRawWorks,
+          sourceHealth: health,
           isLoading: false,
           isRefreshing: false,
           isLoadingMore: false,
@@ -532,33 +538,24 @@ class WorksNotifier extends StateNotifier<WorksState> {
           loadMoreError: null,
         ),
       );
-      if (state.activeFeedKey == feedKey) {
-        state = state.copyWith(sourceHealth: health);
-      }
     } catch (e) {
-      if (generation != _catalogGeneration ||
-          !requestGate.isCurrent(requestToken)) {
-        return;
+      if (!isCurrent()) return;
+      if (!_usesUnifiedBrowse(mode, source)) {
+        health = const {UnifiedSourceKind.asmrOne: UnifiedSourceHealth.broken};
       }
       _log.captureOutput('Failed to load works for $feedKey: $e');
       final message = '加载失败: ${e.toString()}';
       _updateFeedState(
         feedKey,
-        (snapshot) => snapshot.copyWith(
+        (snapshot) => (isAllMode ? const WorksModeSnapshot(hasMore: false) : snapshot).copyWith(
+          sourceHealth: health,
           isLoading: false,
           isRefreshing: false,
           isLoadingMore: false,
-          error: append ? null : message,
-          loadMoreError: append ? message : null,
+          error: append && !isAllMode ? null : message,
+          loadMoreError: append && !isAllMode ? message : null,
         ),
       );
-      if (state.activeFeedKey == feedKey &&
-          !_usesUnifiedBrowse(mode, source)) {
-        final health = Map<UnifiedSourceKind, UnifiedSourceHealth>.from(
-          state.sourceHealth,
-        )..[UnifiedSourceKind.asmrOne] = UnifiedSourceHealth.broken;
-        state = state.copyWith(sourceHealth: health);
-      }
     } finally {
       requestGate.complete(requestToken);
     }
@@ -566,7 +563,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
   Future<void> refresh({bool resetPage = false}) async {
     await loadWorks(
-      targetPage: resetPage ? 1 : state.currentPage,
+      targetPage: resetPage || state.displayMode == DisplayMode.all ? 1 : state.currentPage,
       supersede: true,
     );
   }
@@ -752,7 +749,6 @@ class WorksNotifier extends StateNotifier<WorksState> {
       sourceFilter: nextSource,
       displayMode: nextDisplayMode,
       modeStates: const {},
-      sourceHealth: const {},
     );
 
     if (nextSource != previousSource) {
@@ -764,7 +760,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
   void resetCatalogForUserChange() {
     _catalogGeneration++;
     _requestGates.clear();
-    state = state.copyWith(modeStates: const {}, sourceHealth: const {});
+    state = state.copyWith(modeStates: const {});
     unawaited(loadWorks(targetPage: 1, supersede: true));
   }
 }

@@ -1,12 +1,14 @@
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
+import 'catalog_pager.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
 class HentaiAsmrSourceAdapter
+    with PagedCatalog
     implements UnifiedSourceAdapter, CatalogCountAwareSourceAdapter {
   static const String baseUrl = 'https://hentaiasmr.moe';
   static const int _sitePageSize = 15;
@@ -31,6 +33,33 @@ class HentaiAsmrSourceAdapter
       _totalCountCache[keyword.trim().toLowerCase()];
 
   @override
+  Future<SourceSearchPage> browse({
+    required int page,
+    required int pageSize,
+    required String feed,
+  }) {
+    // Mixed video/audio archives have a variable number of RJ links. A
+    // fixed offset into 15 results repeats or drops works at page boundaries.
+    return pagerFor(feed).read(
+      page: page,
+      pageSize: pageSize,
+      maxRounds: (pageSize / 10).ceil() + 2,
+      load: (sitePage) async {
+        final html = await _getHtml(_catalogUrl('', sitePage));
+        final items = _parseCatalogPage(html);
+        if (items.isEmpty && !html.contains('data-video-uid')) {
+          throw const FormatException('No HentaiASMR catalog found');
+        }
+        return SourceSearchPage(
+          items: items,
+          totalCount: items.length,
+          hasMore: _parseLastSitePage(html, fallback: sitePage) > sitePage,
+        );
+      },
+    );
+  }
+
+  @override
   Future<SourceSearchPage> search({
     required String keyword,
     required int page,
@@ -40,6 +69,9 @@ class HentaiAsmrSourceAdapter
     final cacheKey = trimmedKeyword.toLowerCase();
     final logicalPage = page < 1 ? 1 : page;
     final logicalPageSize = pageSize < 1 ? 1 : pageSize;
+    if (trimmedKeyword.isEmpty) {
+      return browse(page: logicalPage, pageSize: logicalPageSize, feed: 'single');
+    }
     final startIndex = (logicalPage - 1) * logicalPageSize;
 
     final cachedTotal = _totalCountCache[cacheKey];

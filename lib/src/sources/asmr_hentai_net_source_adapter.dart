@@ -205,6 +205,12 @@ class AsmrHentaiNetSourceAdapter
     final offset = startIndex % _apiPageSize;
 
     final first = await _loadApiPage(trimmedKeyword, firstApiPage);
+    if (logicalPage == 1 && trimmedKeyword.isEmpty) {
+      _totalCountCache.remove(cacheKey);
+      if (first.pageCount <= 0 || first.entries.isEmpty) {
+        throw const FormatException('Empty ASMR Hentai Discover response');
+      }
+    }
     if (first.pageCount <= 0 || firstApiPage >= first.pageCount) {
       return SourceSearchPage(
         items: const [],

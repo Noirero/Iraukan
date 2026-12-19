@@ -1,9 +1,8 @@
-import 'dart:math' as math;
-
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
 import '../utils/source_request_headers.dart';
+import 'catalog_pager.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
@@ -290,6 +289,9 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
         );
 
   static const int _providerPageSize = 24;
+  final _browse = <(Asmr18CatalogCategory, bool), CatalogPager>{};
+  String? _query;
+  CatalogPager _search = CatalogPager();
 
   @override
   Future<SourceSearchPage> search({
@@ -310,6 +312,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     required int page,
     required int pageSize,
     required Asmr18CatalogCategory category,
+    bool combined = false,
   }) async {
     final logicalPage = page < 1 ? 1 : page;
     final logicalPageSize = pageSize < 1 ? 1 : pageSize;
@@ -317,63 +320,46 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
         ? const <String>['boys', 'girls', 'allages']
         : <String>[category.path!];
 
-    final requiredItems = logicalPage * logicalPageSize + 1;
-    final estimatedPerProviderPage =
-        _providerPageSize * categories.length;
-    final providerPagesNeeded =
-        (requiredItems / estimatedPerProviderPage).ceil().clamp(1, 200);
-
-    final requests = <Future<SourceSearchPage?>>[];
-    for (var providerPage = 1;
-        providerPage <= providerPagesNeeded;
-        providerPage++) {
-      for (final categoryPath in categories) {
-        requests.add(
-          _searchCategoryPage(
-            category: categoryPath,
-            keyword: keyword,
-            page: providerPage,
-          ),
+    final query = keyword.trim();
+    final CatalogPager pager;
+    if (query.isEmpty) {
+      pager = _browse.putIfAbsent((category, combined), CatalogPager.new);
+    } else {
+      final key = '${category.id}:$query';
+      if (_query != key) {
+        _search = CatalogPager();
+        _query = key;
+      }
+      pager = _search;
+    }
+    // The homepage has separate sections, not one chronological archive.
+    // Preserve site order within each category and round, not response timing.
+    var active = categories;
+    return pager.read(
+      page: logicalPage,
+      pageSize: logicalPageSize,
+      maxRounds: (logicalPageSize / _providerPageSize).ceil() + 2,
+      load: (providerPage) async {
+        final pages = await Future.wait([
+          for (final path in active)
+            _searchCategoryPage(category: path, keyword: query, page: providerPage),
+        ]);
+        final available = pages.whereType<SourceSearchPage>().toList();
+        if (available.isEmpty) {
+          throw StateError('ASMR+18 catalog categories are unavailable');
+        }
+        active = [
+          for (var i = 0; i < pages.length; i++)
+            if (pages[i]?.hasMore == true) active[i],
+        ];
+        final items = available.expand((page) => page.items).toList();
+        return SourceSearchPage(
+          items: items,
+          totalCount: items.length,
+          hasMore: active.isNotEmpty,
+          isPartial: pages.length != available.length,
         );
-      }
-    }
-
-    final pages = await Future.wait(requests);
-    final available = pages.whereType<SourceSearchPage>().toList();
-    if (available.isEmpty) {
-      throw StateError('ASMR+18 catalog categories are unavailable');
-    }
-
-    final merged = <SourceWorkCandidate>[];
-    final seen = <String>{};
-    for (final sourcePage in available) {
-      for (final candidate in sourcePage.items) {
-        final key = candidate.ref.canonicalId?.trim().toUpperCase() ??
-            candidate.ref.detailUrl.toLowerCase();
-        if (seen.add(key)) merged.add(candidate);
-      }
-    }
-
-    final start = (logicalPage - 1) * logicalPageSize;
-    final selected = start >= merged.length
-        ? const <SourceWorkCandidate>[]
-        : merged.skip(start).take(logicalPageSize).toList(growable: false);
-    final providerHasMore = available.any((sourcePage) => sourcePage.hasMore);
-    final bufferedHasMore = start + selected.length < merged.length;
-    final hasMore = bufferedHasMore || providerHasMore;
-
-    // The site does not expose a stable API total. Keep pagination open while
-    // any category advertises a next page, but never claim fewer items than
-    // we have already discovered.
-    final minimumKnown = merged.length;
-    final totalCount = hasMore
-        ? math.max(minimumKnown, (logicalPage + 1) * logicalPageSize)
-        : minimumKnown;
-
-    return SourceSearchPage(
-      items: selected,
-      totalCount: totalCount,
-      hasMore: hasMore,
+      },
     );
   }
 
@@ -392,11 +378,8 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
         detailUrlMatcher: _isDetailUrl,
         dio: _client,
       );
-      return await adapter.search(
-        keyword: keyword,
-        page: page,
-        pageSize: 200,
-      );
+      final result = await adapter.search(keyword: keyword, page: page, pageSize: 200);
+      return keyword.isEmpty && result.items.isEmpty ? null : result;
     } catch (_) {
       return null;
     }

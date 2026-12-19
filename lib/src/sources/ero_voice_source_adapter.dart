@@ -218,11 +218,7 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
 
     final feed = decoded['feed'];
     if (feed is! Map) {
-      return const SourceSearchPage(
-        items: [],
-        totalCount: 0,
-        hasMore: false,
-      );
+      throw const FormatException('Missing EroVoice feed');
     }
 
     final entries = (feed['entry'] as List?) ?? const [];

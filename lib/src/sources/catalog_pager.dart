@@ -1,0 +1,74 @@
+import 'source_html_parser.dart';
+import 'unified_source_models.dart';
+
+/// The same adapter can back both a single-source and a combined Home feed.
+/// Navigating or refreshing one must not advance or reset the other.
+mixin PagedCatalog {
+  final _feeds = <String, CatalogPager>{};
+
+  CatalogPager pagerFor(String feed) => _feeds.putIfAbsent(feed, CatalogPager.new);
+
+  Future<SourceSearchPage> browse({required int page, required int pageSize, required String feed});
+}
+
+/// A provider page is not an app page: it can have fewer usable rows, overlap
+/// its predecessor, or contain multiple categories. Keep the unread tail and
+/// first occurrences for navigation. Page one always starts a new traversal.
+class CatalogPager {
+  _Traversal? _current;
+
+  Future<SourceSearchPage> read({
+    required int page,
+    required int pageSize,
+    required int maxRounds,
+    required Future<SourceSearchPage> Function(int) load,
+  }) async {
+    if (page <= 1 || _current == null) _current = _Traversal(load);
+    final cursor = _current!;
+    final end = page * pageSize;
+    for (var round = 0; cursor.more && cursor.rows.length < end; round++) {
+      if (round >= maxRounds) {
+        throw StateError('Catalog page exceeds the request budget');
+      }
+      final next = cursor.next;
+      final batch = await cursor.load(next);
+      if (cursor != _current || cursor.next != next) {
+        throw StateError('Catalog request superseded');
+      }
+      final before = cursor.rows.length;
+      for (final candidate in batch.items) {
+        final key =
+            SourceHtmlParser.canonicalMatchKey(candidate.ref.canonicalId ?? candidate.work.title) ??
+            candidate.ref.localId;
+        if (cursor.seen.add(key)) cursor.rows.add(candidate);
+      }
+      if (cursor.rows.length == before && batch.items.isNotEmpty && batch.hasMore) {
+        throw StateError('Catalog did not advance');
+      }
+      cursor.next++;
+      cursor.more = batch.hasMore;
+      cursor.snapshot |= batch.isSnapshot;
+      cursor.partial |= batch.isPartial;
+    }
+    final rows = cursor.rows;
+    return SourceSearchPage(
+      items: rows.skip(end - pageSize).take(pageSize).toList(growable: false),
+      // Only advertise pages we can reach, not an extrapolated archive size.
+      totalCount: rows.length + (cursor.more ? 1 : 0),
+      hasMore: cursor.more || rows.length > end,
+      isSnapshot: cursor.snapshot,
+      isPartial: cursor.partial,
+    );
+  }
+}
+
+class _Traversal {
+  _Traversal(this.load);
+  final Future<SourceSearchPage> Function(int) load;
+  final rows = <SourceWorkCandidate>[];
+  final seen = <String>{};
+  int next = 1;
+  bool more = true;
+  bool snapshot = false;
+  bool partial = false;
+}
