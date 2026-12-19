@@ -21,7 +21,9 @@ import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show Kiko
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/offline_package_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/widgets/file_selection_dialog.dart';
+import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _host = 'https://server.test';
@@ -195,6 +197,70 @@ void main() {
     );
     return result.results.single;
   }
+
+  testWidgets('Unified direct download uses the real queue and retries without account credentials', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+    final context = tester.element(find.byType(Scaffold));
+    await tester.runAsync(() async {
+      await StorageService.setString('server_cookie', 'test=private-fixture');
+      await restore([], ready: false);
+      service.updateSession(host:_host, token:'session-fixture');
+      network.firstStatus = 503;
+      const hash = 'hentai_asmr:RJ123456:0';
+      final files = UnifiedFiles(const ResolvedSourceTracks(
+        source: UnifiedSourceRef(source:UnifiedSourceKind.hentaiAsmr,
+          localId:'RJ123456',detailUrl:'https://hentaiasmr.moe/work'),
+        files: [
+          {'title':'a.mp3','hash':hash,'type':'audio','mediaStreamUrl':_cdn},
+          {'title':'b.mp3','hash':'b','type':'audio','mediaStreamUrl':'$_host/api/media/stream/b.mp3'},
+          {'title':'c.mp3','hash':'c','type':'audio','mediaStreamUrl':'$_cdn&other=session-fixture'},
+        ], usedFallback:false,
+      ), _work,service,_host);
+      expect(files.downloads.keys, [hash]);
+      final rejected = service.tasksStream.firstWhere((tasks) => tasks.any((t) => t.status == _failed));
+      await files.enqueue(context,[hash], () => true);
+      await rejected.timeout(const Duration(seconds: 5));
+      await files.enqueue(context,[hash], () => true);
+      await finish(1);
+      expect(service.tasks.single.status,_done);
+      expect(network.requests,hasLength(2));
+      for (final request in network.requests) {
+        expect(request.uri.toString(),_cdn);
+        expect(request.headers.keys.map((key) => key.toLowerCase()),isNot(contains('cookie')));
+      }
+      final path = await service.getDownloadedFilePath(42,hash);
+      expect(await File(path!).readAsString(),'audio');
+      await service.reloadMetadataFromDisk();
+      expect(await service.getDownloadedFilePath(42,hash), path);
+    });
+  });
+
+  test('restored provider-local files stay offline until the actual file disappears', () async {
+    const hash = 'ero_voice:BJ123456:0';
+    final file = await File('${downloads.path}/-42/EroVoice/a.mp3').create(recursive:true);
+    await file.writeAsString('audio');
+    await restore([
+      DownloadTask(id:'local', workId:-42, workTitle:'Example', fileName:'EroVoice/a.mp3',
+        hash:hash, downloadUrl:_cdn, createdAt:DateTime(2026), status:_done),
+    ]);
+    expect(await service.getDownloadedFilePath(-42,hash), file.path);
+    await file.delete();
+    await service.reloadMetadataFromDisk();
+    expect(service.tasks, isEmpty);
+    expect(network.requests, isEmpty);
+  });
+
+  test('an extension URL cannot acquire credentials on a session switch', () async {
+    await StorageService.setString('server_cookie', 'test=private-fixture');
+    service.updateSession(host:'https://cdn.test', token:'session-fixture');
+    await restore([_task('hentai_asmr:RJ123456:0',_pending,url:_cdn)], ready:false);
+    expect(service.tasks.single.status,_pending);
+    expect(network.requests, isEmpty);
+    service.updateSession(host:_host, token:'session-fixture');
+    await finish(1);
+    expect(network.requests.single.uri.toString(), _cdn);
+    expect(network.requests.single.headers.keys.map((key) => key.toLowerCase()), isNot(contains('cookie')));
+  });
 
   Future<void> legacy(DownloadStatus status, {bool ready = true}) async {
     await StorageService.setString('server_cookie', 'test=private-fixture');

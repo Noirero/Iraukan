@@ -5,51 +5,70 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../l10n/app_localizations.dart';
+import '../models/audio_tap_playlist_mode.dart';
 import '../models/audio_track.dart';
+import '../models/download_task.dart';
+import '../models/local_work_mark.dart';
 import '../models/work.dart';
 import '../providers/audio_provider.dart';
 import '../providers/auth_provider.dart';
+import '../providers/local_work_marks_provider.dart';
+import '../providers/recommendation_provider.dart';
 import '../providers/subtitle_controller_provider.dart';
+import '../providers/work_detail_display_provider.dart';
+import '../services/audio_file_url_resolver.dart';
+import '../services/history_database.dart';
+import '../services/track_playback_progress_store.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/unified_source_preferences.dart';
 import '../sources/unified_source_provider.dart';
 import '../sources/unified_source_registry.dart';
+import '../utils/local_file_url.dart';
 import '../utils/source_request_headers.dart';
-import '../services/track_playback_progress_store.dart';
 import '../widgets/global_audio_player_wrapper.dart';
+import '../widgets/review_progress_dialog.dart';
+import '../widgets/unified_resource_files.dart';
 import '../widgets/unified_work_library_actions.dart';
+import 'work_detail_screen.dart';
 
 class UnifiedWorkDetailScreen extends ConsumerStatefulWidget {
   final Work work;
   final UnifiedSourceKind? historySource;
 
-  const UnifiedWorkDetailScreen({
-    super.key,
-    required this.work,
-    this.historySource,
-  });
+  const UnifiedWorkDetailScreen({super.key, required this.work, this.historySource});
 
   @override
-  ConsumerState<UnifiedWorkDetailScreen> createState() =>
-      _UnifiedWorkDetailScreenState();
+  ConsumerState<UnifiedWorkDetailScreen> createState() => _UnifiedWorkDetailScreenState();
 }
 
-class _UnifiedWorkDetailScreenState
-    extends ConsumerState<UnifiedWorkDetailScreen> {
-  Work? _detail;
+class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScreen> {
   UnifiedWorkBundle? _hydratedBundle;
+  UnifiedSourceRef? _source;
+  Work? _detail;
   ResolvedSourceTracks? _resolved;
-  ResolvedSourceDownloads? _resolvedDownloads;
   List<AudioTrack> get _tracks => _resolved?.tracks ?? const [];
-  List<_DownloadEntry> _downloadEntries = const [];
-  Map<UnifiedSourceKind, UnifiedSourceHealth> _health = const {};
   UnifiedSourceKind? _preferredSource;
   bool _fromHistory = false;
   bool _restoring = true;
+  bool _loadingDetail = false;
+  bool _loadingTracks = false;
+  bool _detailError = false;
+  bool _trackError = false;
   int _generation = 0;
   int _progressRequest = 0;
-  int _healthRequest = 0;
+  int _playRequest = 0;
+  Map<String, TrackPlaybackProgress> _progress = const {};
+  late final StreamSubscription<String> _progressSubscription;
+  final _store = TrackPlaybackProgressStore.instance;
   bool _active(int generation) => mounted && generation == _generation;
+  bool get _id => Localizations.localeOf(context).languageCode == 'id';
+  String _text(String id, String en) => _id ? id : en;
+
+  UnifiedWorkBundle? get _bundle =>
+      _hydratedBundle ??
+      UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
+      UnifiedSourceRegistry.instance.ensureFromWork(widget.work, origin: widget.historySource);
 
   UnifiedSourceKind? _manualSource(UnifiedWorkBundle bundle) {
     final preferred = _preferredSource;
@@ -59,35 +78,16 @@ class _UnifiedWorkDetailScreenState
         ? preferred
         : null;
   }
-  bool _loadingDetail = true;
-  bool _loadingTracks = true;
-  bool _loadingDownloads = false;
-  String? _detailError;
-  String? _trackError;
-  String? _downloadError;
-  Map<String, TrackPlaybackProgress> _trackProgress = const {};
-  StreamSubscription<String>? _trackProgressSubscription;
-
-  UnifiedWorkBundle? get _bundle => _hydratedBundle ??
-      UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
-      UnifiedSourceRegistry.instance.ensureFromWork(
-        widget.work,
-        origin: widget.historySource,
-      );
 
   @override
   void initState() {
     super.initState();
-    _trackProgressSubscription =
-        TrackPlaybackProgressStore.instance.changes.listen((identity) {
-      final relevant = _tracks.any(
-        (track) =>
-            TrackPlaybackProgressStore.instance.identityFor(track) == identity,
-      );
-      if (relevant) unawaited(_reloadTrackProgress(_generation));
+    _progressSubscription = _store.changes.listen((identity) {
+      if (_tracks.any((track) => _store.identityFor(track) == identity)) {
+        unawaited(_reloadProgress(_generation));
+      }
     });
     _restorePreferenceAndLoad();
-    _refreshHealth();
   }
 
   @override
@@ -96,24 +96,35 @@ class _UnifiedWorkDetailScreenState
     if (widget.work != oldWidget.work || widget.historySource != oldWidget.historySource) {
       _hydratedBundle = null;
       _preferredSource = null;
-      _restoring = true;
+      _fromHistory = false;
       _restorePreferenceAndLoad();
     }
   }
 
   @override
   void dispose() {
-    _trackProgressSubscription?.cancel();
+    _progressSubscription.cancel();
     super.dispose();
+  }
+
+  void _switchTo(UnifiedSourceRef? source) {
+    _source = source;
+    _detail = null;
+    _resolved = null;
+    _progress = const {};
+    _detailError = _trackError = false;
+    _loadingDetail = _loadingTracks = false;
   }
 
   Future<void> _restorePreferenceAndLoad() async {
     final generation = ++_generation;
-    final service = ref.read(unifiedSourceServiceProvider);
     final history = widget.historySource;
-    _resetContent();
+    _restoring = true;
+    _switchTo(null);
     try {
-      final bundle = await service.hydrateWork(widget.work, origin: history);
+      final bundle = await ref
+          .read(unifiedSourceServiceProvider)
+          .hydrateWork(widget.work, origin: history);
       if (!_active(generation)) return;
       final preferred = history ?? await UnifiedSourcePreferences.loadPreferredSource();
       if (!_active(generation)) return;
@@ -122,1340 +133,697 @@ class _UnifiedWorkDetailScreenState
       _fromHistory = history != null;
       _restoring = false;
     } catch (_) {
-      if (!_active(generation)) return;
-      setState(() {
-        _loadingDetail = _loadingTracks = false;
-        _trackError = 'Pilihan sumber belum dapat dimuat.';
-      });
+      if (_active(generation)) setState(() => _trackError = true);
       return;
     }
     await _loadContent();
   }
 
-  void _resetContent() {
-    _detail = null;
-    _resolved = null;
-    _trackProgress = const {};
-    _detailError = _trackError = _downloadError = null;
-    _loadingDetail = _loadingTracks = true;
-    _resolvedDownloads = null;
-    _downloadEntries = const [];
-    _loadingDownloads = false;
-  }
-
-  Future<void> _refresh() async {
-    await Future.wait([_loadContent(), _refreshHealth()]);
-  }
-
-  Future<void> _loadContent() async {
+  Future<void> _loadContent({UnifiedSourceKind? filesOnly}) async {
     if (_restoring) return _restorePreferenceAndLoad();
     final generation = ++_generation;
     final bundle = _bundle;
-    setState(_resetContent);
-    if (bundle == null) return;
-    final manual = _manualSource(bundle);
-    await Future.wait([
-      _loadDetail(generation, manual),
-      if (bundle.canPlay) _loadTracks(generation, manual),
-      if (bundle.downloadOnlySources.isNotEmpty) _loadDownloads(generation),
-    ]);
-  }
-
-  Future<void> _loadDetail(int generation, UnifiedSourceKind? manual) async {
-    try {
-      final detail = await ref.read(unifiedSourceServiceProvider).resolveDetail(
-            widget.work,
-            preferredSource: manual,
-            allowFallback: manual == null,
-          );
-      if (!_active(generation)) return;
-      setState(() {
-        _detail = detail;
-        _hydratedBundle =
-            UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
-                _hydratedBundle;
-        _loadingDetail = false;
-      });
-    } catch (_) {
-      if (!_active(generation)) return;
-      setState(() {
-        _detailError = 'Detail karya belum dapat dimuat.';
-        _loadingDetail = false;
-      });
-    }
-  }
-
-  Future<void> _loadTracks(int generation, UnifiedSourceKind? manual) async {
-    try {
-      final service = ref.read(unifiedSourceServiceProvider);
-      final auth = ref.read(authProvider);
-      final resolved = await service.resolveTracks(
-        widget.work,
-        preferredSource: manual,
-        allowFallback: manual == null,
-        host: auth.host ?? '',
-        token: auth.token ?? '',
-      );
-      if (!_active(generation)) return;
-      setState(() {
-        _resolved = resolved;
-        _hydratedBundle =
-            UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
-                _hydratedBundle;
-        _loadingTracks = false;
-      });
-    } catch (_) {
-      if (!_active(generation)) return;
-      setState(() {
-        _trackError = manual == null
-            ? 'Tidak ada audio yang dapat diputar dari sumber yang dicoba.'
-            : 'Tidak ada audio yang dapat diputar dari ${manual.label}. '
-                'Coba lagi atau pilih sumber lain.';
-        _loadingTracks = false;
-      });
+    if (bundle == null || bundle.sources.isEmpty) {
+      setState(() => _trackError = true);
       return;
     }
-    await _reloadTrackProgress(generation);
+    final manual = filesOnly ?? _manualSource(bundle);
+    final target = manual == null
+        ? (_source?.source.canPlay == true ? _source : null) ??
+              bundle.playableSources.firstOrNull ??
+              bundle.sources.first
+        : bundle.sources.where((s) => s.source == manual).firstOrNull;
+    setState(() {
+      if (_source != target) _switchTo(target);
+      _detailError = _trackError = false;
+      _loadingTracks = _loadingDetail = target != null;
+      if (target == null) _trackError = true;
+    });
+    if (target == null) return;
+    await Future.wait([_loadDetail(generation, target), _loadFiles(generation, target, manual)]);
   }
 
-  Future<void> _reloadTrackProgress(int generation) async {
-    final request = ++_progressRequest;
-    try {
-      final progress = await TrackPlaybackProgressStore.instance.loadForTracks(_tracks);
-      if (!_active(generation) || request != _progressRequest) return;
-      setState(() => _trackProgress = progress);
-    } catch (_) {
-      // Missing local progress must not turn a playable queue into an error.
+  // A merged search result may borrow a cover or duration from a mirror.
+  // Only use the active source's catalog fields as detail fallbacks.
+  Work _catalog(UnifiedSourceRef source) {
+    final work = widget.work;
+    final single = _bundle?.sources.length == 1;
+    final same = work.sourceUrl == source.detailUrl || (single && work.sourceUrl == null);
+    if (single && same) {
+      return work.copyWith(
+        sourceUrl: source.detailUrl,
+        sourceId: work.sourceId ?? source.canonicalId,
+      );
     }
+    return Work(
+      id: work.id,
+      title: source.title ?? (same ? work.title : work.sourceId ?? source.source.label),
+      name: source.circle ?? (same ? work.name : null),
+      duration: source.durationSeconds,
+      images: source.coverUrl != null ? [source.coverUrl!] : null,
+      sourceId: work.sourceId ?? source.canonicalId,
+      sourceUrl: source.detailUrl,
+    );
   }
 
-  Future<void> _loadDownloads(int generation) async {
-    _loadingDownloads = true;
+  Future<void> _loadDetail(int generation, UnifiedSourceRef source) async {
+    final catalog = _catalog(source);
     try {
-      final source = _bundle!.downloadOnlySources.first.source;
-      final resolved = await ref.read(unifiedSourceServiceProvider).resolveDownloads(
-            widget.work,
-            preferredSource: source,
+      final detail = await ref
+          .read(unifiedSourceServiceProvider)
+          .resolveDetail(catalog, preferredSource: source.source, allowFallback: false);
+      if (!_active(generation) || _source != source) return;
+      setState(() {
+        _detailError = identical(detail, catalog);
+        if (!_detailError) {
+          final previous = _detail ?? catalog;
+          _detail = detail.copyWith(
+            name: detail.name ?? previous.name,
+            release: detail.release ?? previous.release,
+            duration: detail.duration ?? previous.duration,
+            vas: detail.vas ?? previous.vas,
+            tags: detail.tags ?? previous.tags,
+            description: detail.description ?? previous.description,
+            images: detail.images ?? previous.images,
           );
-      if (!_active(generation)) return;
-      final entries = _extractDownloadEntries(resolved.files);
-      setState(() {
-        _resolvedDownloads = resolved;
-        _downloadEntries = entries;
-        _loadingDownloads = false;
-        if (entries.isEmpty) {
-          _downloadError = 'File unduhan belum dapat dibaca otomatis.';
         }
+        _loadingDetail = false;
       });
     } catch (_) {
-      if (!_active(generation)) return;
+      if (!_active(generation) || _source != source) return;
       setState(() {
-        _resolvedDownloads = null;
-        _downloadEntries = const [];
-        _downloadError = 'File unduhan belum dapat dibaca otomatis.';
-        _loadingDownloads = false;
+        _detailError = true;
+        _loadingDetail = false;
       });
     }
   }
 
-  List<_DownloadEntry> _extractDownloadEntries(List<dynamic> files) {
-    final result = <_DownloadEntry>[];
-
-    void visit(List<dynamic> items) {
-      for (final raw in items) {
-        if (raw is! Map) continue;
-        final file = Map<String, dynamic>.from(raw);
-        final children = file['children'];
-        if (children is List) visit(children);
-
-        final url = file['mediaDownloadUrl']?.toString().trim() ??
-            file['mediaStreamUrl']?.toString().trim() ??
-            file['url']?.toString().trim();
-        if (url == null || url.isEmpty) continue;
-        final uri = Uri.tryParse(url);
-        if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-          continue;
-        }
-        final title = file['title']?.toString().trim() ??
-            file['name']?.toString().trim() ??
-            uri.pathSegments.lastOrNull ??
-            'File unduhan';
-        result.add(_DownloadEntry(title: title, url: url));
-      }
-    }
-
-    visit(files);
-    return result;
-  }
-
-  Future<void> _refreshHealth() async {
-    final request = ++_healthRequest;
+  Future<void> _loadFiles(
+    int generation,
+    UnifiedSourceRef target,
+    UnifiedSourceKind? manual,
+  ) async {
+    final service = ref.read(unifiedSourceServiceProvider);
+    ResolvedSourceTracks? result;
     try {
-      final result = await ref.read(unifiedSourceServiceProvider).checkHealth();
-      if (mounted && request == _healthRequest) setState(() => _health = result);
+      if (target.source.isDownloadOnly) {
+        final downloads = await service.resolveDownloads(
+          widget.work,
+          preferredSource: target.source,
+          allowFallback: false,
+        );
+        result = ResolvedSourceTracks(
+          source: downloads.source,
+          files: downloads.files,
+          usedFallback: false,
+        );
+      } else {
+        final auth = ref.read(authProvider);
+        result = await service.resolveTracks(
+          widget.work,
+          preferredSource: manual,
+          allowFallback: manual == null,
+          host: auth.host ?? '',
+          token: auth.token ?? '',
+        );
+      }
+    } on SourcePlaybackUnavailableException catch (error) {
+      // Keep real bonus files even if no audio URL survived validation.
+      if (_resolved == null) result = error.resources;
     } catch (_) {
-      // Source health is advisory only; playback fallback remains independent.
+      // Keep the current source's last readable tree on a failed refresh.
     }
-  }
-
-  Future<void> _setPreferredSource(UnifiedSourceKind? source) async {
-    if (source?.canPlay == false) return;
-    if (!_fromHistory && _preferredSource == source && !_restoring) return;
-    _restoring = false;
-    _fromHistory = false;
-    _preferredSource = source;
+    if (!_active(generation)) return;
+    final source = result?.source ?? target;
+    final changed = source != target;
+    setState(() {
+      if (changed) {
+        _switchTo(source);
+        _loadingDetail = true;
+      }
+      if (result != null) _resolved = result;
+      _loadingTracks = false;
+      _trackError = result == null || (source.source.canPlay && _tracks.isEmpty);
+    });
     await Future.wait([
-      _loadContent(),
-      UnifiedSourcePreferences.savePreferredSource(source),
+      if (changed) _loadDetail(generation, source),
+      if (_tracks.isNotEmpty) _reloadProgress(generation),
     ]);
   }
 
-  Future<void> _playTrack(int index) async {
-    if (index < 0 || index >= _tracks.length) return;
+  Future<void> _reloadProgress(int generation) async {
+    final request = ++_progressRequest;
+    final tracks = _tracks;
+    try {
+      final progress = await _store.loadForTracks(tracks);
+      if (progress.isEmpty) {
+        // A restored history entry may predate per-chapter progress.
+        final history = await HistoryDatabase.instance.getHistoryByWorkId(widget.work.id);
+        final saved = history?.lastTrack;
+        if (saved != null && history!.lastPositionMs > 0) {
+          final key = _store.identityFor(saved);
+          final match = tracks.where((t) => _store.identityFor(t) == key).singleOrNull;
+          if (match != null) {
+            progress[key] = TrackPlaybackProgress(
+              position: Duration(milliseconds: history.lastPositionMs),
+              duration: match.segmentDuration,
+              completed: false,
+              updatedAt: history.lastPlayedTime,
+            );
+          }
+        }
+      }
+      if (!_active(generation) || request != _progressRequest || tracks != _tracks) return;
+      setState(() => _progress = progress);
+    } catch (_) {
+      // Missing optional history never blocks the source queue.
+    }
+  }
+
+  Future<void> _refresh() =>
+      _loadContent(filesOnly: _source?.source.isDownloadOnly == true ? _source!.source : null);
+
+  Future<void> _select(UnifiedSourceKind? source) async {
+    if (source?.isDownloadOnly == true) return _loadContent(filesOnly: source);
+    if (!_fromHistory &&
+        _preferredSource == source &&
+        !_restoring &&
+        _source?.source.isDownloadOnly != true) {
+      return;
+    }
+    _restoring = _fromHistory = false;
+    _preferredSource = source;
+    final load = _loadContent();
     final generation = _generation;
     try {
-      await ref.read(audioPlayerControllerProvider.notifier).playTracks(
-            _tracks,
-            startIndex: index,
-            work: _detail ?? widget.work,
-          );
+      await UnifiedSourcePreferences.savePreferredSource(source);
     } catch (_) {
-      if (!mounted || generation != _generation) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Audio gagal diputar. Coba lagi.')),
+      if (_active(generation)) {
+        _message(_text('Pilihan belum tersimpan.', 'Could not save your choice.'));
+      }
+    }
+    await load;
+  }
+
+  void _message(String message) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+
+  Future<void> _play(int index, {Duration? resume, bool all = false}) async {
+    final generation = _generation;
+    final request = ++_playRequest;
+    final tracks = _tracks;
+    bool current() => _active(generation) && request == _playRequest && tracks == _tracks;
+    if (index < 0 || index >= tracks.length) return;
+    try {
+      final player = ref.read(audioPlayerControllerProvider.notifier);
+      final downloads = ref.read(unifiedDownloadsProvider);
+      final offline = <String, String>{};
+      final hashes = tracks.map((track) => track.hash).toSet();
+      for (final task in downloads.tasks) {
+        if (task.workId != widget.work.id ||
+            task.status != DownloadStatus.completed ||
+            task.hash == null ||
+            !hashes.contains(task.hash)) {
+          continue;
+        }
+        try {
+          final path = await downloads.getDownloadedFilePath(task.workId, task.hash);
+          if (path != null) offline[task.hash!] = path;
+        } catch (_) {
+          // Storage can be unmounted. The validated source is still playable.
+        }
+        if (!current()) return;
+      }
+      if (!current()) return;
+      final work = _detail ?? _catalog(_source!);
+      await player.playTracks(
+        [
+          for (final track in tracks)
+            track.copyWith(
+              artist: work.name,
+              album: work.title,
+              artworkUrl: work.images?.firstOrNull,
+              url: offline.containsKey(track.hash) ? LocalFileUrl.fromPath(offline[track.hash]!) : null,
+              playbackHeaders: offline.containsKey(track.hash) ? const {} : null,
+            ),
+        ],
+        startIndex: index,
+        work: work,
+        playlistMode: resume == null && !all ? null : AudioTapPlaylistMode.replaceQueue,
       );
+      final active = resume == null ? null : player.currentTrack;
+      if (resume != null &&
+          current() &&
+          active != null &&
+          _store.identityFor(active) == _store.identityFor(tracks[index])) {
+        await player.seek(resume);
+      }
+    } catch (_) {
+      if (current()) {
+        _message(_text('Audio gagal diputar. Coba lagi.', 'Playback failed. Try again.'));
+      }
     }
   }
 
   Future<void> _openSource(UnifiedSourceRef source) async {
-    final uri = Uri.tryParse(source.detailUrl);
-    if (uri == null) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
-
-  Future<void> _openDownload(_DownloadEntry entry) async {
-    final uri = Uri.tryParse(entry.url);
-    if (uri == null) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
-
-  String _displayTitle(Work work) {
-    var title = work.title.trim();
-    final id = work.displayId.trim();
-    if (id.isNotEmpty) {
-      final escaped = RegExp.escape(id);
-      title = title
-          .replaceFirst(
-            RegExp(
-              '^\\s*[\\[]?\\s*$escaped\\s*[\\]]?\\s*[-:：|]?\\s*',
-              caseSensitive: false,
-            ),
-            '',
-          )
-          .trim();
+    final uri = AudioFileUrlResolver.httpUri(source.detailUrl);
+    try {
+      if (uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } catch (_) {
+      // No external handler.
     }
-    return title.isEmpty ? work.title : title;
+    if (mounted) _message(_text('Halaman tidak dapat dibuka.', 'Could not open the page.'));
+  }
+
+  String _markLabel(LocalMarkStatus status) => switch (status) {
+    LocalMarkStatus.listening when _id => 'Sedang didengarkan',
+    LocalMarkStatus.listened when _id => 'Sudah didengarkan',
+    LocalMarkStatus.replay when _id => 'Dengarkan ulang',
+    _ => ReviewProgressDialog.getProgressLabel(status.name, context),
+  };
+
+  Future<void> _mark(Work work, LocalMarkStatus? current) async {
+    final original = widget.work;
+    final s = S.of(context);
+    var selected = current;
+    final result = await showModalBottomSheet<({LocalMarkStatus? status})>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheet) => StatefulBuilder(
+        builder: (context, update) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(s.markWork, style: Theme.of(context).textTheme.titleMedium),
+                Text(_text('Disimpan di perangkat ini.', 'Saved on this device.')),
+                for (final status in LocalMarkStatus.values)
+                  ListTile(
+                    selected: selected == status,
+                    leading: Icon(ReviewProgressDialog.getProgressIcon(status.name)),
+                    title: Text(_markLabel(status)),
+                    trailing: selected == status ? const Icon(Icons.check) : null,
+                    onTap: () => update(() => selected = status),
+                  ),
+                if (current != null)
+                  ListTile(
+                    leading: const Icon(Icons.delete_outline),
+                    title: Text(s.remove),
+                    onTap: () => Navigator.pop(sheet, (status: null)),
+                  ),
+                Wrap(
+                  spacing: 12,
+                  children: [
+                    TextButton(onPressed: () => Navigator.pop(sheet), child: Text(s.cancel)),
+                    FilledButton(
+                      onPressed: selected == null
+                          ? null
+                          : () => Navigator.pop(sheet, (status: selected)),
+                      child: Text(s.confirm),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || result == null || original != widget.work) return;
+    try {
+      await ref.read(localWorkMarksProvider.notifier).setStatus(work, result.status);
+    } catch (_) {
+      if (mounted) {
+        _message(_text('Mark gagal disimpan. Coba lagi.', 'Could not save Mark. Try again.'));
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final bundle = _bundle;
-    final work = _detail ?? widget.work;
-    if (bundle == null) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Detail karya')),
-        body: const Center(
-          child: Text('Unified source metadata is unavailable.'),
-        ),
-      );
-    }
-
-    final scheme = Theme.of(context).colorScheme;
-    final showSourcePreference = bundle.hasPlaybackFallback || _preferredSource != null;
-    final activeTrack = ref.watch(currentTrackProvider).asData?.value;
-    final activePosition =
-        ref.watch(positionProvider).asData?.value ?? Duration.zero;
-    final activeDuration = ref.watch(durationProvider).asData?.value;
-    final activeSubtitle = ref.watch(currentTimedSubtitleProvider);
-    final primarySource = _resolved?.source.source ??
-        _manualSource(bundle) ??
-        (bundle.sources.isEmpty ? null : bundle.sources.first.source);
-    final hasHls = _tracks.any(
-      (track) =>
-          Uri.tryParse(track.url)?.path.toLowerCase().endsWith('.m3u8') == true,
-    );
-    final hasChapter = _tracks.any((track) => track.isSegmented);
-    final hasSubtitleCapability = work.hasSubtitle == true ||
-        bundle.sources.any((source) => source.source.canProvideSubtitles);
-
+    final source = _source;
+    final work = _detail ?? (source == null ? widget.work : _catalog(source));
+    final s = S.of(context);
+    final auth = ref.watch(authProvider);
+    final style = Theme.of(context).textTheme;
+    final loading = ref.watch(localWorkMarksProvider).isLoading;
+    final status = ref.read(localWorkMarksProvider.notifier).markFor(work)?.status;
+    final code = work.sourceId?.trim();
+    final label = code != null && code.isNotEmpty && !code.contains('://')
+        ? code
+        : (source?.localId.contains('://') == false
+              ? source!.localId
+              : _text('Detail karya', 'Work details'));
+    final title = work.title
+        .trim()
+        .replaceFirst(
+          RegExp('^\\[?${RegExp.escape(label)}\\]?\\s*[-:：|]?\\s*', caseSensitive: false),
+          '',
+        )
+        .trim();
+    final resolved = _resolved;
+    final files = resolved == null
+        ? null
+        : UnifiedFiles(resolved, work, ref.watch(unifiedDownloadsProvider), auth.host);
+    final active = ref.watch(currentTrackProvider).valueOrNull;
+    final subtitle = ref.watch(currentTimedSubtitleProvider);
+    final activeSubtitle =
+        active != null &&
+        subtitle != null &&
+        !subtitle.isEmpty &&
+        subtitle.trackId == active.id &&
+        (subtitle.sourceKey == null || subtitle.sourceKey == active.sourceKey) &&
+        (subtitle.sourceWorkId == null || subtitle.sourceWorkId == active.sourceWorkId) &&
+        (subtitle.workId == null || subtitle.workId == work.id) &&
+        _tracks.any((track) => _store.identityFor(track) == _store.identityFor(active));
+    final languages = {
+      ...?files?.subtitleLanguages,
+      if (activeSubtitle && subtitle.language?.trim().isNotEmpty == true) subtitle.language!.trim(),
+    };
+    final resume = _resume();
+    final only = source?.source.isDownloadOnly == true;
+    final manual = bundle == null ? null : _manualSource(bundle);
+    final auto = _text('Otomatis', 'Automatic');
+    final download = _text('Unduh file', 'Download files');
+    final refresh = _text('Refresh semua sumber', 'Refresh all sources');
+    final details = [
+      if (work.rateAverage != null && work.rateAverage! > 0) '★ ${work.rateAverage}',
+      if ((work.duration ?? 0) > 0) unifiedTime(Duration(seconds: work.duration!)),
+      if ((work.price ?? -1) >= 0) '¥${work.price}',
+      if ((work.dlCount ?? -1) >= 0) '${work.dlCount} ${_text("terjual", "sold")}',
+      if (work.age?.trim().isNotEmpty == true &&
+          source?.source != UnifiedSourceKind.hentaiAsmr &&
+          source?.source != UnifiedSourceKind.eroVoice)
+        work.age!.trim(),
+    ];
+    // Only already resolved recommendations for a verified native mirror
+    // apply here. External tag and actor IDs are not Kikoeru IDs.
+    final related =
+        bundle?.hasSource(UnifiedSourceKind.asmrOne) == true &&
+            bundle?.canonicalKey == 'id:RJ${work.id}' &&
+            work.id > 0 &&
+            ref.watch(workDetailDisplayProvider).showRecommendations
+        ? ref
+              .watch(recommendationProvider(work.id))
+              .recommendations
+              .where((item) => item.id != work.id && item.title.trim().isNotEmpty)
+        : const <Work>[];
     return GlobalAudioPlayerWrapper(
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('Detail karya'),
+          leading: const BackButton(),
+          title: Tooltip(
+            message: label,
+            child: Text(label, style: const TextStyle(fontSize: 18)),
+          ),
           actions: [
+            if (files != null && files.downloads.isNotEmpty)
+              IconButton(
+                tooltip: download,
+                icon: const Icon(Icons.download_outlined),
+                onPressed: () => files.choose(context, () => mounted && _resolved == resolved),
+              ),
             IconButton(
-              onPressed: _refresh,
-              icon: const Icon(Icons.refresh),
-              tooltip: 'Refresh semua sumber',
+              tooltip: status == null ? s.markWork : '${s.markButton} · ${_markLabel(status)}',
+              icon: Icon(
+                ReviewProgressDialog.getProgressIcon(status?.name),
+                color: status == null ? null : Theme.of(context).colorScheme.primary,
+              ),
+              onPressed: loading ? null : () => _mark(work, status),
             ),
           ],
         ),
-        body: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                scheme.primary.withValues(alpha: 0.06),
-                scheme.surface.withValues(alpha: 0),
-              ],
-              stops: const [0, 0.30],
-            ),
-          ),
-          child: RefreshIndicator(
-            onRefresh: _refresh,
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
-              children: [
-                _buildHero(work, bundle),
-                const SizedBox(height: 18),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    _PillBadge(
-                      icon: Icons.confirmation_number_outlined,
-                      label: work.displayId,
-                      emphasized: true,
+        body: RefreshIndicator(
+          onRefresh: _refresh,
+          child: ListView(
+            key: ValueKey(widget.work.id),
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
+            children: [
+              _cover(work),
+              const SizedBox(height: 12),
+              Text(
+                title.isEmpty ? work.title : title,
+                style: style.titleMedium?.copyWith(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+              if (details.isNotEmpty)
+                Padding(padding: const EdgeInsets.only(top: 6), child: Text(details.join('  ·  '))),
+              if (_loadingDetail) const LinearProgressIndicator(),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      [
+                        '${_text("Sumber", "Source")}: ${only ? source!.source.label : manual?.label ?? auto}',
+                        if (source != null && manual == null && !only) source.source.label,
+                        if (!only &&
+                            (activeSubtitle ||
+                                work.hasSubtitle == true ||
+                                files?.hasSubtitle == true))
+                          [s.subtitleBadge, ...languages].join(' · '),
+                      ].join(' · '),
+                      style: style.labelLarge,
                     ),
-                    if (primarySource != null)
-                      _PillBadge(
-                        icon: Icons.language_rounded,
-                        label: primarySource.label,
-                        emphasized: true,
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  _displayTitle(work),
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontSize: 25,
-                        height: 1.16,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.35,
-                      ),
-                ),
-                if (work.name?.trim().isNotEmpty == true) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    work.name!,
-                    style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          fontWeight: FontWeight.w600,
-                        ),
                   ),
+                  IconButton(
+                    onPressed: _refresh,
+                    tooltip: refresh,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                  if (source != null)
+                    IconButton(
+                      onPressed: () => _openSource(source),
+                      tooltip: '${_text("Buka", "Open")} ${source.source.label}',
+                      icon: const Icon(Icons.open_in_new),
+                    ),
                 ],
-                const SizedBox(height: 14),
-                _buildPrimaryMetadata(work),
-                const SizedBox(height: 12),
+              ),
+              if (bundle != null && (bundle.sources.length > 1 || _preferredSource != null))
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                  spacing: 6,
+                  runSpacing: 4,
                   children: [
                     if (bundle.canPlay)
-                      const _CapabilityBadge(
-                        icon: Icons.play_arrow_rounded,
-                        label: 'Play',
+                      ChoiceChip(
+                        label: Text(auto),
+                        selected: _preferredSource == null && !only,
+                        onSelected: (_) => _select(null),
                       ),
-                    if (bundle.canDownload)
-                      const _CapabilityBadge(
-                        icon: Icons.download_outlined,
-                        label: 'Download',
-                      ),
-                    if (hasSubtitleCapability)
-                      const _CapabilityBadge(
-                        icon: Icons.subtitles_outlined,
-                        label: 'Subtitle',
-                      ),
-                    if (hasHls)
-                      const _CapabilityBadge(
-                        icon: Icons.stream_rounded,
-                        label: 'HLS',
-                      ),
-                    if (hasChapter)
-                      const _CapabilityBadge(
-                        icon: Icons.segment_rounded,
-                        label: 'Chapter',
-                      ),
+                    for (final item in bundle.sources)
+                      if (item.source.isDownloadOnly ||
+                          ref
+                              .read(unifiedSourceServiceProvider)
+                              .availableForPlayback(bundle, item.source))
+                        ChoiceChip(
+                          label: Text(item.source.label),
+                          selected: only ? item == source : manual == item.source,
+                          onSelected: (_) => _select(item.source),
+                        ),
                   ],
                 ),
-                const SizedBox(height: 16),
-                UnifiedWorkLibraryActions(work: work),
-                if (_detailError != null) ...[
-                  const SizedBox(height: 14),
-                  _ErrorCard(message: _detailError!),
-                ],
-                if (showSourcePreference) ...[
-                  const SizedBox(height: 20),
-                  _buildSourcePreference(bundle),
-                ],
-                if (_resolved != null) ...[
-                  const SizedBox(height: 12),
-                  Text('Sumber audio: ${_resolved!.source.source.label}'),
-                ],
-                const SizedBox(height: 22),
-                if (bundle.canPlay) ...[
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          hasChapter ? 'Track & chapter' : 'Track',
-                          style:
-                              Theme.of(context).textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                        ),
-                      ),
-                      if (_tracks.isNotEmpty)
-                        Text(
-                          '${_tracks.length} item',
-                          style:
-                              Theme.of(context).textTheme.labelLarge?.copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                        ),
-                    ],
+              if (_preferredSource != null && manual == null)
+                Text(
+                  _text(
+                    'Pilihan Anda: ${_preferredSource!.label}. Tidak tersedia di sini. Pilihan tetap tersimpan.',
+                    'Your choice: ${_preferredSource!.label}. Unavailable here. Your preference is saved.',
                   ),
-                  const SizedBox(height: 10),
-                  if (_loadingTracks)
-                    const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(24),
-                        child: CircularProgressIndicator(),
-                      ),
-                    )
-                  else if (_trackError != null)
-                    _ErrorCard(
-                      message: _trackError!,
-                      action: TextButton.icon(
-                        onPressed: _loadContent,
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Coba lagi'),
-                      ),
-                    )
-                  else ...[
-                    SizedBox(
-                      height: 52,
-                      child: FilledButton.icon(
-                        onPressed: _tracks.isEmpty ? null : () => _playTrack(0),
-                        icon: const Icon(Icons.play_arrow_rounded),
-                        label: Text('Putar semua (${_tracks.length})'),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    ..._tracks.asMap().entries.map((entry) {
-                      final track = entry.value;
-                      final isActive = activeTrack?.id == track.id;
-                      final identity =
-                          TrackPlaybackProgressStore.instance.identityFor(track);
-                      final savedProgress = _trackProgress[identity];
-                      final subtitleAvailable = isActive &&
-                          activeSubtitle != null &&
-                          activeSubtitle.trackId == track.id &&
-                          !activeSubtitle.isEmpty;
-                      return _TrackTile(
-                        index: entry.key,
-                        track: track,
-                        onTap: () => _playTrack(entry.key),
-                        isActive: isActive,
-                        activePosition:
-                            isActive ? activePosition : Duration.zero,
-                        activeDuration: isActive ? activeDuration : null,
-                        savedProgress: savedProgress,
-                        subtitleAvailable: subtitleAvailable,
-                      );
-                    }),
-                  ],
-                ] else ...[
-                  _InfoCard(
-                    icon: bundle.canDownload
-                        ? Icons.download_for_offline_outlined
-                        : Icons.info_outline,
-                    title: bundle.canDownload
-                        ? 'Khusus unduhan'
-                        : 'Metadata saja',
-                    message: bundle.canDownload
-                        ? 'Karya ini tersedia melalui ' +
-                            bundle.downloadSources
-                                .map((source) => source.source.label)
-                                .join(', ') +
-                            ' sebagai sumber unduhan.'
-                        : 'Sumber ini menyediakan katalog dan detail. '
-                            'Capability pemutaran belum tersedia.',
+                ),
+              if (resume != null) ...[
+                const SizedBox(height: 8),
+                FilledButton.icon(
+                  onPressed: () => _play(resume.index, resume: resume.position),
+                  icon: const Icon(Icons.play_arrow),
+                  label: Text(
+                    '${_text("Lanjutkan mendengarkan", "Continue listening")}\n'
+                    '${_tracks[resume.index].title} · ${unifiedTime(resume.position)}',
                   ),
-                ],
-                if (bundle.downloadOnlySources.isNotEmpty) ...[
-                  const SizedBox(height: 20),
-                  _buildDownloadFiles(bundle),
-                ],
-                if (_loadingDetail) ...[
-                  const SizedBox(height: 18),
-                  const LinearProgressIndicator(),
-                ],
-                const SizedBox(height: 24),
-                _buildSecondaryMetadata(work),
-                const SizedBox(height: 20),
-                _buildSources(bundle),
+                ),
               ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPrimaryMetadata(Work work) {
-    final items = <({IconData icon, String label, String value})>[];
-    if (work.vas?.isNotEmpty == true) {
-      items.add(
-        (
-          icon: Icons.record_voice_over_outlined,
-          label: 'CV',
-          value: work.vas!.map((va) => va.name).join(', '),
-        ),
-      );
-    }
-    if (work.duration != null && work.duration! > 0) {
-      items.add(
-        (
-          icon: Icons.schedule_outlined,
-          label: 'Durasi',
-          value: _duration(Duration(seconds: work.duration!)),
-        ),
-      );
-    }
-    if (work.release?.trim().isNotEmpty == true) {
-      items.add(
-        (
-          icon: Icons.calendar_today_outlined,
-          label: 'Rilis',
-          value: work.release!.trim(),
-        ),
-      );
-    }
-
-    if (items.isEmpty) return const SizedBox.shrink();
-    return Wrap(
-      spacing: 10,
-      runSpacing: 10,
-      children: items
-          .map(
-            (item) => _MetadataFact(
-              icon: item.icon,
-              label: item.label,
-              value: item.value,
-            ),
-          )
-          .toList(growable: false),
-    );
-  }
-
-  Widget _buildSecondaryMetadata(Work work) {
-    final theme = Theme.of(context);
-    final tags = work.tags
-            ?.map((tag) => tag.name.trim())
-            .where((name) => name.isNotEmpty)
-            .toList(growable: false) ??
-        const <String>[];
-    final voices = work.vas
-            ?.map((va) => va.name.trim())
-            .where((name) => name.isNotEmpty)
-            .toList(growable: false) ??
-        const <String>[];
-    final hasDescription = work.description?.trim().isNotEmpty == true;
-    final hasMetadata = hasDescription ||
-        tags.isNotEmpty ||
-        voices.isNotEmpty ||
-        work.name?.trim().isNotEmpty == true ||
-        work.release?.trim().isNotEmpty == true ||
-        work.age?.trim().isNotEmpty == true;
-
-    if (!hasMetadata) return const SizedBox.shrink();
-
-    return Card(
-      elevation: 0,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Informasi karya',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            if (hasDescription) ...[
-              const SizedBox(height: 14),
-              Text(work.description!.trim()),
-            ],
-            if (tags.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              Text(
-                'Tags',
-                style: theme.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
+              const SizedBox(height: 12),
+              if (source != null) ..._metadata(work),
+              if (_detailError)
+                Text(_text('Detail belum dapat diperbarui.', 'Could not refresh details.')),
+              const SizedBox(height: 12),
+              if (files != null)
+                UnifiedResourceFiles(
+                  key: ObjectKey(resolved),
+                  files: files,
+                  progress: _progress,
+                  onPlay: _play,
+                  onPlayAll: () => _play(0, all: true),
+                )
+              else
+                Text(resourceHeading(context, only), style: style.titleMedium),
+              if (_loadingTracks || (_restoring && !_trackError))
+                const Center(child: CircularProgressIndicator()),
+              if (_trackError)
+                Text(
+                  _restoring || bundle == null
+                      ? _text('Sumber belum dapat dimuat.', 'Could not load the source.')
+                      : resolved != null && (_tracks.isNotEmpty || only)
+                      ? _text(
+                          'File belum dapat diperbarui. Menampilkan daftar sebelumnya.',
+                          'Could not refresh files. Showing the previous list.',
+                        )
+                      : only
+                      ? _text(
+                          'File unduhan belum dapat dibaca otomatis.',
+                          'Download files could not be read.',
+                        )
+                      : manual == null
+                      ? _text(
+                          'Tidak ada audio yang dapat diputar dari sumber yang dicoba.',
+                          'No playable audio was found on the available sources.',
+                        )
+                      : _text(
+                          'Tidak ada audio yang dapat diputar dari ${manual.label}. Coba lagi atau pilih sumber lain.',
+                          'No playable audio from ${manual.label}. Retry or choose another source.',
+                        ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 7,
-                runSpacing: 7,
-                children: tags.map((tag) => Chip(label: Text(tag))).toList(),
-              ),
+              if (_trackError || _detailError)
+                TextButton.icon(
+                  onPressed: _refresh,
+                  icon: const Icon(Icons.refresh),
+                  label: Text(s.retry),
+                ),
+              if (source != null) ...[
+                if (only && (_trackError || files?.downloads.isEmpty == true))
+                  TextButton.icon(
+                    onPressed: () => _openSource(source),
+                    icon: const Icon(Icons.open_in_new),
+                    label: Text(_text('Buka halaman sumber', 'Open source page')),
+                  ),
+                const SizedBox(height: 12),
+                UnifiedWorkLibraryActions(work: work),
+              ],
+              if (related.isNotEmpty) ...[
+                Text(_text('Karya terkait', 'Related Works'), style: style.titleMedium),
+                for (final item in related)
+                  ListTile(
+                    title: Text(item.title),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(builder: (_) => WorkDetailScreen(work: item)),
+                    ),
+                  ),
+              ],
             ],
-            if (voices.isNotEmpty) ...[
-              const SizedBox(height: 14),
-              _MetadataLine(label: 'Voice actors', value: voices.join(', ')),
-            ],
-            if (work.name?.trim().isNotEmpty == true)
-              _MetadataLine(label: 'Circle', value: work.name!.trim()),
-            if (work.release?.trim().isNotEmpty == true)
-              _MetadataLine(label: 'Release', value: work.release!.trim()),
-            if (work.age?.trim().isNotEmpty == true)
-              _MetadataLine(label: 'Rating', value: work.age!.trim()),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  String _duration(Duration duration) {
-    final hours = duration.inHours;
-    final minutes =
-        duration.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds =
-        duration.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
+  ({int index, Duration position})? _resume() {
+    TrackPlaybackProgress? latest;
+    var index = -1;
+    for (final entry in _tracks.indexed) {
+      final progress = _progress[_store.identityFor(entry.$2)];
+      if (progress == null ||
+          progress.position <= Duration.zero ||
+          (latest != null && !progress.updatedAt.isAfter(latest.updatedAt))) {
+        continue;
+      }
+      latest = progress;
+      index = entry.$1;
+    }
+    if (latest == null || latest.completed) return null;
+    final end = _tracks[index].segmentDuration ?? latest.duration;
+    if (end != null && latest.position >= end) return null;
+    return (index: index, position: latest.position);
   }
 
-  Widget _buildHero(Work work, UnifiedWorkBundle bundle) {
+  Widget _cover(Work work) {
     final auth = ref.watch(authProvider);
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    String? cover;
-    if (work.images?.isNotEmpty == true) cover = work.images!.first;
-    cover ??= bundle.coverUrl;
-    if (cover == null &&
-        bundle.hasSource(UnifiedSourceKind.asmrOne) &&
-        (auth.host ?? '').isNotEmpty) {
-      cover = work.getCoverImageUrl(auth.host!, token: auth.token ?? '');
-    }
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(
-          color: scheme.primary.withValues(alpha: isDark ? 0.20 : 0.13),
-          width: 0.8,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: scheme.shadow.withValues(alpha: isDark ? 0.28 : 0.10),
-            blurRadius: 26,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
+    final url =
+        (_source == null
+            ? null
+            : work.images?.where((s) => AudioFileUrlResolver.httpUri(s) != null).firstOrNull) ??
+        (_source?.source == UnifiedSourceKind.asmrOne &&
+                AudioFileUrlResolver.serverUri(auth.host) != null
+            ? work.getCoverImageUrl(auth.host!, token: auth.token)
+            : null);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
       child: AspectRatio(
         aspectRatio: 16 / 9,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(24),
-          child: cover == null
-              ? ColoredBox(
-                  color: scheme.surfaceContainerHighest,
-                  child: const Center(child: Icon(Icons.graphic_eq, size: 72)),
-                )
+        child: ColoredBox(
+          color: Theme.of(context).colorScheme.surfaceContainerLow,
+          child: url == null
+              ? const Icon(Icons.graphic_eq, size: 64)
               : CachedNetworkImage(
-                  imageUrl: cover,
-                  httpHeaders: sourceImageHeadersFor(cover),
-                  fit: BoxFit.cover,
-                  errorWidget: (_, __, ___) => ColoredBox(
-                    color: scheme.surfaceContainerHighest,
-                    child: const Center(child: Icon(Icons.graphic_eq, size: 72)),
-                  ),
+                  key: ValueKey(url),
+                  imageUrl: url,
+                  httpHeaders: sourceImageHeadersFor(url),
+                  fit: BoxFit.contain,
+                  errorWidget: (_, __, ___) => const Icon(Icons.broken_image_outlined),
                 ),
         ),
       ),
     );
   }
 
-  Widget _buildSources(UnifiedWorkBundle bundle) {
-    final playable = bundle.playableSources;
-    final downloadOnly = bundle.downloadOnlySources;
-    final metadataOnly = bundle.metadataOnlySources;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (playable.isNotEmpty)
-          _SourceSectionCard(
-            title: 'Sumber Pemutaran',
-            icon: Icons.play_circle_outline,
-            sources: playable,
-            health: _health,
-            subtitleFor: (source, health) => source.source.canDownload
-                ? _healthLabel(health) + ' · Putar & unduh'
-                : _healthLabel(health) + ' · Putar',
-            onOpen: _openSource,
-          ),
-        if (playable.isNotEmpty && downloadOnly.isNotEmpty)
-          const SizedBox(height: 12),
-        if (downloadOnly.isNotEmpty)
-          _SourceSectionCard(
-            title: 'Sumber Unduhan',
-            icon: Icons.download_outlined,
-            sources: downloadOnly,
-            health: _health,
-            subtitleFor: (source, health) =>
-                _healthLabel(health) + ' · Khusus unduhan',
-            onOpen: _openSource,
-          ),
-        if ((playable.isNotEmpty || downloadOnly.isNotEmpty) &&
-            metadataOnly.isNotEmpty)
-          const SizedBox(height: 12),
-        if (metadataOnly.isNotEmpty)
-          _SourceSectionCard(
-            title: 'Sumber Metadata',
-            icon: Icons.info_outline,
-            sources: metadataOnly,
-            health: _health,
-            subtitleFor: (source, health) =>
-                _healthLabel(health) + ' · Metadata saja',
-            onOpen: _openSource,
-          ),
-      ],
-    );
-  }
-
-  Widget _buildSourcePreference(UnifiedWorkBundle bundle) {
-    final service = ref.read(unifiedSourceServiceProvider);
-    final playable = bundle.playableSources.where(
-        (source) => service.availableForPlayback(bundle, source.source));
-    final preferred = _preferredSource;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
+  List<Widget> _metadata(Work work) {
+    final circle = work.name?.trim() ?? '';
+    final voices = (work.vas ?? <Va>[])
+        .map((v) => v.name.trim())
+        .where((name) => name.isNotEmpty)
+        .toSet();
+    final tags = (work.tags ?? <Tag>[])
+        .map((t) => t.name.trim())
+        .where((name) => name.isNotEmpty)
+        .toSet();
+    final description = work.description?.trim() ?? '';
+    final release = work.release?.trim() ?? '';
+    return [
+      if (circle.isNotEmpty || voices.isNotEmpty)
         Text(
-          'Pilih sumber pemutaran',
-          style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+          [
+            if (circle.isNotEmpty) 'Circle: $circle',
+            if (voices.isNotEmpty)
+              '${_text("Pengisi suara", "Voice Actors")}: ${voices.join(", ")}',
+          ].join('  |  '),
         ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
+      if (tags.isNotEmpty)
+        ExpansionTile(
+          key: ValueKey((_source, 'tags')),
+          tilePadding: EdgeInsets.zero,
+          title: Text('${_text("Tag", "Tags")} (${tags.length})'),
+          childrenPadding: const EdgeInsets.only(bottom: 12),
+          expandedAlignment: Alignment.centerLeft,
           children: [
-            ChoiceChip(
-              label: const Text('Otomatis'),
-              selected: _preferredSource == null,
-              onSelected: (_) => _setPreferredSource(null),
-            ),
-            ...playable.map(
-              (source) => ChoiceChip(
-                label: Text(source.source.label),
-                selected: _preferredSource == source.source,
-                onSelected: (_) => _setPreferredSource(source.source),
-              ),
-            ),
-          ],
-        ),
-        if (preferred != null && _manualSource(bundle) == null) ...[
-          const SizedBox(height: 8),
-          Text(
-            'Pilihan Anda: ${preferred.label}. Sumber ini tidak tersedia untuk karya ini. '
-            'Pilihan Anda tetap tersimpan.',
-          ),
-        ] else if (preferred == null && bundle.hasPlaybackFallback) ...[
-          const SizedBox(height: 8),
-          const Text('Otomatis mencoba sumber lain jika audio tidak tersedia.'),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildDownloadFiles(UnifiedWorkBundle bundle) {
-    final source = _resolvedDownloads?.source ?? bundle.downloadOnlySources.first;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
               children: [
-                const Icon(Icons.download_outlined),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'File Unduhan · ${source.source.label}',
-                    style: Theme.of(context).textTheme.titleMedium,
+                for (final tag in tags)
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.secondaryContainer,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Padding(padding: const EdgeInsets.all(8), child: Text(tag)),
                   ),
-                ),
               ],
             ),
-            const SizedBox(height: 8),
-            if (_loadingDownloads)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 18),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else if (_downloadEntries.isNotEmpty)
-              ..._downloadEntries.asMap().entries.map(
-                    (entry) => ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: CircleAvatar(
-                        child: Text('${entry.key + 1}'),
-                      ),
-                      title: Text(
-                        entry.value.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: const Text('Buka file unduhan'),
-                      trailing: const Icon(Icons.open_in_new),
-                      onTap: () => _openDownload(entry.value),
-                    ),
-                  )
-            else ...[
-              Text(
-                _downloadError ?? 'Belum ada file unduhan yang terdeteksi.',
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: () => _openSource(source),
-                icon: const Icon(Icons.open_in_new),
-                label: Text('Buka ${source.source.label}'),
-              ),
-            ],
           ],
         ),
-      ),
-    );
-  }
-
-  String _healthLabel(UnifiedSourceHealth health) => switch (health) {
-        UnifiedSourceHealth.healthy => 'Tersedia',
-        UnifiedSourceHealth.degraded => 'Terbatas',
-        UnifiedSourceHealth.broken => 'Tidak tersedia',
-        UnifiedSourceHealth.unknown => 'Belum diperiksa',
-      };
-}
-
-class _SourceSectionCard extends StatelessWidget {
-  final String title;
-  final IconData icon;
-  final List<UnifiedSourceRef> sources;
-  final Map<UnifiedSourceKind, UnifiedSourceHealth> health;
-  final String Function(UnifiedSourceRef, UnifiedSourceHealth) subtitleFor;
-  final Future<void> Function(UnifiedSourceRef) onOpen;
-
-  const _SourceSectionCard({
-    required this.title,
-    required this.icon,
-    required this.sources,
-    required this.health,
-    required this.subtitleFor,
-    required this.onOpen,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Card(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: BorderSide(
-          color: scheme.outlineVariant.withValues(alpha: 0.55),
-          width: 0.8,
+      if (release.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Text('${_text("Tanggal rilis", "Release Date")}: $release'),
         ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(icon, size: 20, color: scheme.primary),
-                const SizedBox(width: 8),
-                Text(
-                  title,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            ...sources.map((source) {
-              final sourceHealth =
-                  health[source.source] ?? UnifiedSourceHealth.unknown;
-              return ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(
-                  backgroundColor: scheme.primaryContainer.withValues(alpha: 0.70),
-                  foregroundColor: scheme.onPrimaryContainer,
-                  child: Text(source.source.label.substring(0, 1)),
-                ),
-                title: Text(
-                  source.source.label,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: Text(subtitleFor(source, sourceHealth)),
-                trailing: IconButton(
-                  onPressed: () => onOpen(source),
-                  icon: const Icon(Icons.open_in_new),
-                  tooltip: 'Buka halaman sumber',
-                ),
-              );
-            }),
-          ],
+      if (description.isNotEmpty &&
+          !{work.title.trim(), circle, release, ...voices, ...tags}.contains(description))
+        ExpansionTile(
+          key: ValueKey((_source, 'description')),
+          tilePadding: EdgeInsets.zero,
+          title: Text(_text('Deskripsi', 'Description')),
+          expandedAlignment: Alignment.centerLeft,
+          children: [SelectableText(description)],
         ),
-      ),
-    );
-  }
-}
-
-class _InfoCard extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String message;
-
-  const _InfoCard({
-    required this.icon,
-    required this.title,
-    required this.message,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Card(
-      color: scheme.secondaryContainer.withValues(alpha: 0.55),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, color: scheme.primary),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(message),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DownloadEntry {
-  final String title;
-  final String url;
-
-  const _DownloadEntry({required this.title, required this.url});
-}
-
-class _PillBadge extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool emphasized;
-
-  const _PillBadge({
-    required this.icon,
-    required this.label,
-    this.emphasized = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: emphasized
-            ? scheme.primaryContainer.withValues(alpha: 0.72)
-            : scheme.surfaceContainerHighest.withValues(alpha: 0.72),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            icon,
-            size: 15,
-            color: emphasized
-                ? scheme.onPrimaryContainer
-                : scheme.onSurfaceVariant,
-          ),
-          const SizedBox(width: 5),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: emphasized
-                      ? scheme.onPrimaryContainer
-                      : scheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w700,
-                ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CapabilityBadge extends StatelessWidget {
-  final IconData icon;
-  final String label;
-
-  const _CapabilityBadge({
-    required this.icon,
-    required this.label,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-      decoration: BoxDecoration(
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.72),
-        ),
-        borderRadius: BorderRadius.circular(999),
-        color: scheme.surfaceContainerLow.withValues(alpha: 0.78),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 15, color: scheme.primary),
-          const SizedBox(width: 5),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MetadataFact extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final String value;
-
-  const _MetadataFact({
-    required this.icon,
-    required this.label,
-    required this.value,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      constraints: const BoxConstraints(minWidth: 132),
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLow.withValues(alpha: 0.70),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.45),
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 17, color: scheme.primary),
-          const SizedBox(width: 7),
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  label,
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                ),
-                Text(
-                  value,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MetadataLine extends StatelessWidget {
-  final String label;
-  final String value;
-
-  const _MetadataLine({
-    required this.label,
-    required this.value,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    if (value.isEmpty) return const SizedBox.shrink();
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 92,
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TrackTile extends StatelessWidget {
-  final int index;
-  final AudioTrack track;
-  final VoidCallback onTap;
-  final bool isActive;
-  final Duration activePosition;
-  final Duration? activeDuration;
-  final TrackPlaybackProgress? savedProgress;
-  final bool subtitleAvailable;
-
-  const _TrackTile({
-    required this.index,
-    required this.track,
-    required this.onTap,
-    required this.isActive,
-    required this.activePosition,
-    required this.activeDuration,
-    required this.savedProgress,
-    required this.subtitleAvailable,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final logicalDuration =
-        activeDuration ?? savedProgress?.duration ?? track.segmentDuration;
-    final logicalPosition =
-        isActive ? activePosition : (savedProgress?.position ?? Duration.zero);
-    final totalMs = logicalDuration?.inMilliseconds ?? 0;
-    final progress = totalMs > 0
-        ? (logicalPosition.inMilliseconds / totalMs).clamp(0.0, 1.0)
-        : 0.0;
-    final completed = !isActive &&
-        (savedProgress?.completed == true || progress >= 0.995);
-
-    String status;
-    if (isActive) {
-      status = 'Sedang diputar';
-    } else if (completed) {
-      status = 'Selesai';
-    } else if (progress > 0) {
-      status = 'Terakhir ${(progress * 100).round()}%';
-    } else {
-      status = 'Belum diputar';
-    }
-
-    final subtitle = subtitleAvailable ? ' · Subtitle tersedia' : '';
-    return Card(
-      elevation: 0,
-      margin: const EdgeInsets.only(bottom: 9),
-      color: isActive
-          ? scheme.primaryContainer.withValues(alpha: 0.24)
-          : null,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: BorderSide(
-          color: isActive
-              ? scheme.primary.withValues(alpha: 0.45)
-              : scheme.outlineVariant.withValues(alpha: 0.48),
-          width: isActive ? 1.0 : 0.7,
-        ),
-      ),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(18),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 10, 11),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              CircleAvatar(
-                backgroundColor:
-                    scheme.primaryContainer.withValues(alpha: 0.72),
-                foregroundColor: scheme.onPrimaryContainer,
-                child: completed
-                    ? const Icon(Icons.check_rounded, size: 20)
-                    : Text('${index + 1}'),
-              ),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      track.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                            fontWeight: isActive
-                                ? FontWeight.w800
-                                : FontWeight.w600,
-                          ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      '$status$subtitle',
-                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                            color: isActive
-                                ? scheme.primary
-                                : scheme.onSurfaceVariant,
-                            fontWeight:
-                                isActive ? FontWeight.w700 : FontWeight.w500,
-                          ),
-                    ),
-                    if (totalMs > 0 && progress > 0) ...[
-                      const SizedBox(height: 8),
-                      LinearProgressIndicator(
-                        value: progress,
-                        minHeight: 3,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (logicalDuration != null)
-                    Text(
-                      _formatDuration(logicalDuration),
-                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                    ),
-                  const SizedBox(height: 6),
-                  Icon(
-                    isActive
-                        ? Icons.equalizer_rounded
-                        : Icons.play_arrow_rounded,
-                    color: scheme.primary,
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  String _formatDuration(Duration duration) {
-    final hours = duration.inHours;
-    final minutes =
-        duration.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds =
-        duration.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
-  }
-}
-
-class _ErrorCard extends StatelessWidget {
-  final String message;
-  final Widget? action;
-
-  const _ErrorCard({required this.message, this.action});
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      color: Theme.of(context).colorScheme.errorContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Row(
-          children: [
-            Icon(
-              Icons.error_outline,
-              color: Theme.of(context).colorScheme.onErrorContainer,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onErrorContainer,
-                ),
-              ),
-            ),
-            if (action != null) action!,
-          ],
-        ),
-      ),
-    );
+    ];
   }
 }

@@ -49,6 +49,7 @@ class PortableRestoreCounts {
     this.skipped = 0,
     this.rewound = 0,
     this.changedTrack = 0,
+    this.statuses,
     this.issue,
   });
 
@@ -57,12 +58,17 @@ class PortableRestoreCounts {
   final int skipped;
   final int rewound;
   final int changedTrack;
+  final PortableRestoreCounts? statuses;
   final PortableRestoreIssue? issue;
 
   bool get hasChanges => added + replaced > 0;
 
   PortableRestoreCounts skipChanges(PortableRestoreIssue reason) =>
-      PortableRestoreCounts(skipped: added + replaced + skipped, issue: reason);
+      PortableRestoreCounts(
+        skipped: added + replaced + skipped,
+        issue: reason,
+        statuses: statuses?.skipChanges(reason),
+      );
 }
 
 typedef PortableRestoreSummary =
@@ -134,7 +140,7 @@ class PortableBackupService {
       'localCollections': collections,
       'listeningMoments': moments,
       // Optional schema-v1 field: older backups remain valid while newer
-      // backups preserve Hiraukan-owned favorites and personal ratings.
+      // backups preserve local favorites, personal ratings and Mark status.
       'localWorkMarks': localWorkMarks,
     };
     // Generated model maps can contain objects, whose fields only become
@@ -220,18 +226,75 @@ class PortableBackupService {
             : null,
         encode: (item) => item.toJson(),
       ),
-      PortableBackupCategory.localWorkMarks: await _planPreferences(
+      PortableBackupCategory.localWorkMarks: await _planMarks(
         root['localWorkMarks'],
         prefs,
-        LocalWorkMarkService.storageKey,
-        parse: LocalWorkMark.fromJson,
-        keyOf: (item) =>
-            item.key.isNotEmpty && (item.isFavorite || item.rating != null)
-            ? item.key
-            : null,
-        encode: (item) => item.toJson(),
       ),
     });
+  }
+
+  Future<_CategoryPlan> _planMarks(Object? raw, SharedPreferences prefs) async {
+    final service = LocalWorkMarkService.instance;
+    final total = raw is List
+        ? raw.whereType<Map>().where((row) => row.containsKey('status')).length
+        : 0;
+    var added = 0;
+    var replaced = 0;
+    final invalid = <String>{};
+    final plan = await _planPreferences<LocalWorkMark>(
+      raw,
+      prefs,
+      LocalWorkMarkService.storageKey,
+      parse: service.decode,
+      parseIncoming: (row) {
+        final mark = service.decode(row);
+        if (!mark.hasValue) throw const FormatException('Empty local mark');
+        final key = service.identityFor(mark.work);
+        invalid.remove(key);
+        if (row.containsKey('status') && mark.status == null) invalid.add(key);
+        return mark;
+      },
+      // Preserve untouched local rows with an unfamiliar optional status.
+      keyOf: (item) => service.identityFor(item.work),
+      encode: (item) => item.toJson(),
+      combineLocal: service.combineAliases,
+      merge: (local, item) {
+        if (item.status != null) {
+          if (local?.status == null) {
+            added++;
+          } else {
+            replaced++;
+          }
+          return item;
+        }
+        // A v1 row with no status cannot express a request to clear it.
+        if (local == null) return item;
+        if (invalid.contains(service.identityFor(item.work))) {
+          return item.copyWith(
+            isFavorite: local.isFavorite || item.isFavorite,
+            rating: item.rating ?? local.rating,
+            status: local.status,
+          );
+        }
+        return item.copyWith(status: local.status);
+      },
+    );
+    final counts = plan.counts;
+    if (counts.issue != null) added = replaced = 0;
+    return _CategoryPlan(
+      PortableRestoreCounts(
+        added: counts.added,
+        replaced: counts.replaced,
+        skipped: counts.skipped,
+        issue: counts.issue,
+        statuses: PortableRestoreCounts(
+          added: added,
+          replaced: replaced,
+          skipped: total - added - replaced,
+        ),
+      ),
+      plan.write,
+    );
   }
 
   Future<PortableRestoreSummary> applyRestore(PortableRestorePlan plan) async {
@@ -269,9 +332,12 @@ class PortableBackupService {
     required T Function(Map<String, dynamic>) parse,
     required String? Function(T) keyOf,
     required Map<String, dynamic> Function(T) encode,
+    T Function(Map<String, dynamic>)? parseIncoming,
+    T Function(T, T)? combineLocal,
+    T Function(T?, T)? merge,
   }) => _plan<String, T>(
     raw,
-    parse: (item) => parse(_sanitizer.sanitizeMap(item)),
+    parse: (item) => (parseIncoming ?? parse)(_sanitizer.sanitizeMap(item)),
     keyOf: keyOf,
     prepare: (incoming) async {
       final before = prefs.getString(storageKey);
@@ -281,14 +347,24 @@ class PortableBackupService {
       final byKey = <String, Map<String, dynamic>>{};
       for (final item in local) {
         final row = item as Map<String, dynamic>;
-        final key = keyOf(parse(row));
-        if (key == null || byKey.containsKey(key)) {
+        final itemValue = parse(row);
+        final key = keyOf(itemValue);
+        if (key == null || (byKey.containsKey(key) && combineLocal == null)) {
           throw const FormatException('Unreadable local backup category');
         }
-        byKey[key] = row;
+        byKey[key] = byKey.containsKey(key)
+            ? encode(combineLocal!(parse(byKey[key]!), itemValue))
+            : row;
       }
       final localKeys = byKey.keys.toSet();
-      byKey.addAll(incoming.map((key, item) => MapEntry(key, encode(item))));
+      for (final entry in incoming.entries) {
+        final row = byKey[entry.key];
+        byKey[entry.key] = encode(
+          merge == null
+              ? entry.value
+              : merge(row == null ? null : parse(row), entry.value),
+        );
+      }
       final merged = jsonEncode(byKey.values.toList());
       return (
         localKeys: localKeys,

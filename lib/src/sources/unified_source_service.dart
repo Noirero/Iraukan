@@ -154,11 +154,10 @@ class UnifiedSourceService {
           );
           continue;
         }
+        final fallbackCover = allowFallback ? bundle.coverUrl : ref.coverUrl;
         final cover = detail.images?.isNotEmpty == true
             ? detail.images
-            : bundle.coverUrl == null
-                ? work.images
-                : [bundle.coverUrl!];
+            : fallbackCover == null ? work.images : [fallbackCover];
         return detail.copyWith(
           id: work.id,
           title: detail.title.isEmpty ? work.title : detail.title,
@@ -219,6 +218,7 @@ class UnifiedSourceService {
         (preferredSource != null && availableForPlayback(bundle, preferredSource));
     Object? lastError;
     var attempted = 0;
+    ResolvedSourceTracks? resources;
     for (final ref in _orderedRefs(playable, null)) {
       if (pinned && ref.source != preferredSource) continue;
       attempted++;
@@ -233,13 +233,20 @@ class UnifiedSourceService {
         final files = await adapter.loadTracks(ref);
         final usedFallback = attempted > 1 ||
             (preferredSource != null && ref.source != preferredSource);
+        final indices = Map<Map, int>.identity();
         final tracks = buildAudioTracks(
           work: work,
           resolved: ResolvedSourceTracks(source: ref, files: files, usedFallback: usedFallback),
           host: host,
           token: token,
+          trackIndices: indices,
         );
         if (tracks.isEmpty) {
+          if (files.isNotEmpty) {
+            resources ??= ResolvedSourceTracks(
+              source: ref, files: files, usedFallback: usedFallback,
+            );
+          }
           lastError = StateError(
             '${ref.source.label} returned no playable tracks',
           );
@@ -250,6 +257,7 @@ class UnifiedSourceService {
           files: files,
           usedFallback: usedFallback,
           tracks: tracks,
+          trackIndices: indices,
         );
       } catch (error) {
         lastError = error;
@@ -259,6 +267,7 @@ class UnifiedSourceService {
       sources: availableSourceKinds,
       unsupportedOnly: false,
       lastError: lastError,
+      resources: resources,
     );
   }
 
@@ -268,6 +277,7 @@ class UnifiedSourceService {
   Future<ResolvedSourceDownloads> resolveDownloads(
     Work work, {
     UnifiedSourceKind? preferredSource,
+    bool allowFallback = true,
   }) async {
     final bundle = await hydrateWork(work);
     if (bundle == null) {
@@ -286,6 +296,7 @@ class UnifiedSourceService {
         : null;
     Object? lastError;
     for (final ref in _orderedRefs(downloadable, downloadPreferred)) {
+      if (!allowFallback && ref.source != preferredSource) continue;
       final adapter = _adapterFor(ref.source);
       if (adapter == null) continue;
       try {
@@ -311,15 +322,16 @@ class UnifiedSourceService {
     required ResolvedSourceTracks resolved,
     required String host,
     required String token,
+    Map<Map, int>? trackIndices,
   }) {
     if (!resolved.source.source.canPlay) return const [];
 
-    final flattened = <Map<String, dynamic>>[];
+    final flattened = <Map>[];
 
     void visit(List<dynamic> files) {
       for (final raw in files) {
         if (raw is! Map) continue;
-        final file = Map<String, dynamic>.from(raw);
+        final file = raw;
         final children = file['children'];
         if (children is List) visit(children);
         final type = file['type']?.toString().toLowerCase();
@@ -343,11 +355,16 @@ class UnifiedSourceService {
 
     visit(resolved.files);
     final normalizedHost = AudioFileUrlResolver.serverUri(host)?.toString() ?? '';
-    final bundle = registry.bundleFor(work.id);
-    final artwork = bundle?.coverUrl ??
-        (normalizedHost.isEmpty
-            ? null
-            : work.getCoverImageUrl(normalizedHost, token: token));
+    final ref = resolved.source;
+    final native = ref.source == UnifiedSourceKind.asmrOne;
+    final same = work.sourceUrl == ref.detailUrl;
+    // A mirror without artwork must not inherit a signed account cover.
+    final artwork = native
+        ? registry.bundleFor(work.id)?.coverUrl ??
+            (normalizedHost.isEmpty
+                ? null
+                : work.getCoverImageUrl(normalizedHost, token: token))
+        : ref.coverUrl ?? (same ? work.images?.firstOrNull : null);
 
     final tracks = <AudioTrack>[];
     for (final entry in flattened.asMap().entries) {
@@ -400,13 +417,14 @@ class UnifiedSourceService {
           ? '${resolved.source.source.id}:${resolved.source.localId}:$sourceTrackId'
           : hash ??
               '${resolved.source.source.id}:${resolved.source.localId}:${entry.key}';
+      trackIndices?[file] = tracks.length;
       tracks.add(
         AudioTrack(
           id: identity,
           title: title,
           url: url,
-          artist: work.name,
-          album: work.title,
+          artist: native || same ? work.name : ref.circle,
+          album: native || same ? work.title : ref.title ?? work.sourceId,
           artworkUrl: artwork,
           duration: duration,
           workId: work.id,

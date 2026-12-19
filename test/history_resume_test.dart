@@ -10,14 +10,17 @@ import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/models/audio_tap_playlist_mode.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/models/history_record.dart';
+import 'package:kikoeru_flutter/src/models/local_work_mark.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/history_provider.dart';
+import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
+import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
@@ -26,6 +29,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/widgets/history_work_card.dart';
+import 'package:kikoeru_flutter/src/widgets/continue_listening_section.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _work = Work(id: 123456, title: 'Test work', sourceId: 'RJ123456');
@@ -146,6 +150,12 @@ class _Player extends StateNotifier<AudioPlayerState> implements AudioPlayerCont
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _History extends StateNotifier<HistoryState> implements HistoryNotifier {
+  _History(HistoryRecord record) : super(HistoryState(records: [record]));
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _Routes extends NavigatorObserver {
   late MaterialPageRoute<dynamic> last;
   @override
@@ -208,7 +218,7 @@ void main() {
     adapters = {for (final kind in _urls.keys) kind: _Adapter(kind)};
   });
 
-  Future<void> showCard(WidgetTester tester, Work work, AudioTrack track) async {
+  Future<void> showCard(WidgetTester tester, Work work, AudioTrack track, {bool shelf = false}) async {
     final record = HistoryRecord(
       work: work,
       lastPlayedTime: DateTime(2026),
@@ -222,6 +232,11 @@ void main() {
       ProviderScope(
         overrides: [
           authProvider.overrideWith((ref) => _Auth()),
+          currentTrackProvider.overrideWith((ref) => const Stream.empty()),
+          positionProvider.overrideWith((ref) => const Stream.empty()),
+          durationProvider.overrideWith((ref) => const Stream.empty()),
+          currentTimedSubtitleProvider.overrideWithValue(null),
+          historyProvider.overrideWith((ref) => _History(restored!)),
           kikoeruApiServiceProvider.overrideWithValue(api),
           audioPlayerControllerProvider.overrideWith((ref) => player),
           audioPlayerServiceProvider.overrideWithValue(_Fallback(player)),
@@ -233,7 +248,7 @@ void main() {
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,
           navigatorObservers: [routes],
-          home: Scaffold(body: HistoryWorkCard(record: restored!)),
+          home: Scaffold(body: shelf ? const ContinueListeningSection() : HistoryWorkCard(record: restored!)),
         ),
       ),
     );
@@ -248,6 +263,22 @@ void main() {
   Future<void> resume(WidgetTester tester) async {
     await tester.tap(find.byIcon(Icons.play_arrow));
     await tester.pump();
+  }
+
+  for (final shelf in [false, true]) {
+    testWidgets('${shelf ? "Continue Listening" : "History"} opens the saved local Mark on its recorded mirror', (tester) async {
+      final marks = LocalWorkMarkService.instance;
+      await marks.setStatus([], _work.copyWith(sourceUrl: _urls[UnifiedSourceKind.hentaiAsmr]), LocalMarkStatus.replay);
+      registry.clear();
+      await showCard(tester, _work.copyWith(sourceUrl:_urls[_japanese]), _saved, shelf:shelf);
+      await tester.tap(find.text(_work.title));
+      await tester.pumpAndSettle();
+      expect(find.byType(UnifiedWorkDetailScreen), findsOneWidget);
+      expect(find.descendant(of:find.byType(AppBar), matching:find.byIcon(Icons.replay)),findsOneWidget);
+      expect(api.requests, isEmpty);
+      expect(adapters[_one]!.calls, 0);
+      await marks.save([]);
+    });
   }
 
   for (final kind in _urls.keys.where((kind) => kind != _one)) {

@@ -108,11 +108,13 @@ class SourcePlaybackUnavailableException implements Exception {
   final List<UnifiedSourceKind> sources;
   final bool unsupportedOnly;
   final Object? lastError;
+  final ResolvedSourceTracks? resources;
 
   const SourcePlaybackUnavailableException({
     required this.sources,
     required this.unsupportedOnly,
     this.lastError,
+    this.resources,
   });
 
   @override
@@ -283,12 +285,16 @@ class ResolvedSourceTracks {
   final List<dynamic> files;
   final bool usedFallback;
   final List<AudioTrack> tracks;
+  // Map the original tree nodes to the validated queue, not to flattened
+  // positions: a rejected URL or two chapters with one hash break that order.
+  final Map<Map, int> trackIndices;
 
   const ResolvedSourceTracks({
     required this.source,
     required this.files,
     required this.usedFallback,
     this.tracks = const [],
+    this.trackIndices = const {},
   });
 }
 

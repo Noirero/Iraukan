@@ -2,6 +2,9 @@ import 'dart:convert';
 
 import '../models/local_work_mark.dart';
 import '../models/work.dart';
+import '../sources/source_html_parser.dart';
+import '../sources/unified_source_registry.dart';
+import '../sources/unified_source_models.dart';
 import 'log_service.dart';
 import 'storage_service.dart';
 
@@ -13,7 +16,14 @@ class LocalWorkMarkService {
 
   String identityFor(Work work) {
     final sourceId = work.sourceId?.trim().toUpperCase();
-    if (sourceId != null && sourceId.isNotEmpty) return 'source:$sourceId';
+    if (sourceId != null &&
+        SourceHtmlParser.extractCanonicalId(sourceId) == sourceId) {
+      final id = SourceHtmlParser.canonicalMatchKey(sourceId)!;
+      return 'source:${id.substring(0, 2)}${id.substring(2).padLeft(6, '0')}';
+    }
+    // A provider's bare number is not a shared work code.
+    final source = UnifiedSourceRegistry.sourceForUrl(work.sourceUrl);
+    if (source != null) return 'id:${source.id}:${work.id}';
 
     // Unified-source Work.id values are deterministic and provider-order
     // independent. Using them before sourceUrl also avoids persisting signed or
@@ -21,10 +31,25 @@ class LocalWorkMarkService {
     return 'id:${work.id}';
   }
 
+  // Keep v1 keys on disk. Normalization is only for comparisons: a legacy
+  // client still looks up the original code, including its padding.
+  String _storedKey(Work work) {
+    final code = work.sourceId?.trim().toUpperCase();
+    return code != null && code.isNotEmpty ? 'source:$code' : 'id:${work.id}';
+  }
+
+  LocalWorkMark decode(Map<String, dynamic> row) {
+    final mark = LocalWorkMark.fromJson(row);
+    if (mark.key != _storedKey(mark.work) && mark.key != 'id:${mark.work.id}') {
+      throw const FormatException('Local mark identity mismatch');
+    }
+    return mark;
+  }
+
   LocalWorkMark? find(Iterable<LocalWorkMark> current, Work work) {
     final key = identityFor(work);
     for (final mark in current) {
-      if (mark.key == key) return mark;
+      if (identityFor(mark.work) == key) return mark;
     }
     return null;
   }
@@ -36,22 +61,23 @@ class LocalWorkMarkService {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! List) return const <LocalWorkMark>[];
-      final result = <LocalWorkMark>[];
-      final seen = <String>{};
+      final byKey = <String, LocalWorkMark>{};
       for (final item in decoded) {
         if (item is! Map) continue;
         try {
-          final mark = LocalWorkMark.fromJson(
-            Map<String, dynamic>.from(item),
+          final mark = decode(Map<String, dynamic>.from(item));
+          if (!mark.hasValue) continue;
+          byKey.update(
+            identityFor(mark.work),
+            (other) => combineAliases(other, mark),
+            ifAbsent: () => mark,
           );
-          if (mark.key.isEmpty || !seen.add(mark.key)) continue;
-          if (!mark.isFavorite && mark.rating == null) continue;
-          result.add(mark);
         } catch (_) {
           // One malformed optional mark should not invalidate the collection.
         }
       }
-      result.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      final result = byKey.values.toList()
+        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       return result;
     } catch (error, stack) {
       LogService.instance.error(
@@ -62,11 +88,31 @@ class LocalWorkMarkService {
     }
   }
 
-  Future<void> save(List<LocalWorkMark> marks) async {
-    await StorageService.setString(
-      storageKey,
-      jsonEncode(marks.map((item) => item.toJson()).toList(growable: false)),
+  LocalWorkMark combineAliases(LocalWorkMark a, LocalWorkMark b) {
+    final (latest, older) = a.updatedAt.isBefore(b.updatedAt) ? (b, a) : (a, b);
+    return latest.copyWith(
+      isFavorite: a.isFavorite || b.isFavorite,
+      rating: latest.rating ?? older.rating,
+      status: latest.status ?? older.status,
     );
+  }
+
+  Future<List<LocalWorkMark>> setStatus(
+    List<LocalWorkMark> current,
+    Work work,
+    LocalMarkStatus? status,
+  ) => _upsert(current, work, status: status, replaceStatus: true);
+
+  Future<void> save(List<LocalWorkMark> marks) async {
+    final prefs = await StorageService.getPrefs();
+    try {
+      if (!await prefs.setString(storageKey, jsonEncode(marks))) {
+        throw StateError('Could not save local marks');
+      }
+    } catch (_) {
+      await prefs.reload();
+      rethrow;
+    }
   }
 
   Future<List<LocalWorkMark>> setFavorite(
@@ -74,11 +120,7 @@ class LocalWorkMarkService {
     Work work,
     bool isFavorite,
   ) {
-    return _upsert(
-      current,
-      work,
-      isFavorite: isFavorite,
-    );
+    return _upsert(current, work, isFavorite: isFavorite);
   }
 
   Future<List<LocalWorkMark>> setRating(
@@ -89,12 +131,7 @@ class LocalWorkMarkService {
     if (rating != null && (rating < 1 || rating > 5)) {
       throw ArgumentError.value(rating, 'rating', 'Rating must be from 1 to 5');
     }
-    return _upsert(
-      current,
-      work,
-      rating: rating,
-      replaceRating: true,
-    );
+    return _upsert(current, work, rating: rating, replaceRating: true);
   }
 
   Future<List<LocalWorkMark>> _upsert(
@@ -103,21 +140,27 @@ class LocalWorkMarkService {
     bool? isFavorite,
     int? rating,
     bool replaceRating = false,
+    LocalMarkStatus? status,
+    bool replaceStatus = false,
   }) async {
     final key = identityFor(work);
-    final existing = current.where((item) => item.key == key).firstOrNull;
+    final existing = find(current, work);
     final nextFavorite = isFavorite ?? existing?.isFavorite ?? false;
     final nextRating = replaceRating ? rating : existing?.rating;
-    final next = current.where((item) => item.key != key).toList(growable: true);
+    final nextStatus = replaceStatus ? status : existing?.status;
+    final next = current
+        .where((item) => identityFor(item.work) != key)
+        .toList(growable: true);
 
-    if (nextFavorite || nextRating != null) {
+    if (nextFavorite || nextRating != null || nextStatus != null) {
       next.insert(
         0,
         LocalWorkMark(
-          key: key,
+          key: _storedKey(work),
           work: work,
           isFavorite: nextFavorite,
           rating: nextRating,
+          status: nextStatus,
           updatedAt: DateTime.now(),
         ),
       );
