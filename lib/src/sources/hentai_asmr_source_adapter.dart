@@ -47,9 +47,9 @@ class HentaiAsmrSourceAdapter
       // An 18-post page can be followed by a 15-post page containing only
       // already seen works. Keep the same request budget across the overlap.
       allowFullOverlap: true,
-      // Only the initial view needs a prefix. On navigation, keep the
-      // previous page visible and leave the failed site page retryable.
-      keepPartialOnError: page == 1,
+      // A single-source page can retry in place. Combined results can
+      // advance on other providers, so keep any verified rows there.
+      keepPartialOnError: page == 1 || feed != 'single',
       load: (sitePage) async {
         final String html;
         try {

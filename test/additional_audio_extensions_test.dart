@@ -1478,6 +1478,26 @@ void main() {
     expect(http.requests.map((r) => r.uri.path), ['/', '/page/2', '/page/2']);
   });
 
+  test('Combined browse keeps the HentaiASMR tail when another provider succeeds', () async {
+    final adapter = HentaiAsmrSourceAdapter(
+      dio: _catalogClient((uri) => uri.path == '/'
+          ? '<a href="/RJ100000.html">A</a><a href="/RJ100001.html">B</a>'
+              '<a href="/RJ100002.html">C</a><a href="/page/2">Next</a>'
+          : ''),
+    );
+    final other = JapaneseAsmrSourceAdapter(
+      dio: _catalogClient((_) => _japaneseCards(['RJ200000', 'RJ200001', 'RJ200002'])),
+    );
+    final service = UnifiedSourceService(
+      adapters: [adapter, other],
+      registry: UnifiedSourceRegistry.instance,
+    );
+    await service.search(keyword: '', page: 1, pageSize: 2);
+    final second = await service.search(keyword: '', page: 2, pageSize: 2);
+    expect(second.works.map((w) => w.sourceId), unorderedEquals(['RJ100002', 'RJ200002']));
+    expect(second.health[adapter.kind], UnifiedSourceHealth.degraded);
+  });
+
   test('HentaiASMR bounds repeated numbered pages and rejects the wrong page', () async {
     var repeats = true;
     final paths = <String>[];
