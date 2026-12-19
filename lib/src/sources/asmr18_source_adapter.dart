@@ -542,7 +542,9 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
       ]);
     }
 
-    final unique = <String>{...candidates};
+    final key = SourceHtmlParser.canonicalMatchKey(canonical ?? pageUri.path);
+    final unique = <String>{...candidates}
+      ..removeWhere((url) => SourceHtmlParser.conflictsWithWork(key, Uri.tryParse(url)?.path));
     final direct = unique.where((url) => !_looksHls(url)).toList();
     final hls = unique.where(_looksHls).toList();
 

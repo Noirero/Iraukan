@@ -225,6 +225,25 @@ void main() {
     expect(files.single['mediaStreamUrl'], endsWith('/RJ123456/1.m3u8'));
   });
 
+  for (final source in [directRef, chapterRef]) {
+    test('${source.source.label} skips media explicitly belonging to another work', () async {
+      final dio = fixtureClient('''
+        <h1>RJ123456 Garden</h1>
+        <audio src="/file/RJ654321/other.mp3"></audio>
+        <audio src="/file/RJ0123456/rain.mp3"></audio>
+      ''');
+      final adapter = source == directRef
+          ? HentaiAsmrSourceAdapter(dio: dio)
+          : Asmr18SourceAdapter(dio: dio);
+      final files = await adapter.loadTracks(source);
+      expect(files.map((f) => f['title']), ['rain.mp3']);
+      if (source == directRef) {
+        expect(files.single['hash'], 'hentai_asmr:RJ123456:1');
+        expect((await adapter.loadDetail(source)).children!.single.title, 'rain.mp3');
+      }
+    });
+  }
+
   test('ASMR Hentai rejects transcript cues outside the playable duration', () {
     const track = AudioTrack(id: 'a_one', title: 'Rain', url: '', duration: Duration(seconds: 10));
     final result = SourceSubtitleService.parseAsmrHentaiTranscript({

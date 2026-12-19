@@ -34,11 +34,14 @@ class SourceHtmlParser {
   }
 
   static void requireMatchingWork(String expected, String? actual) {
-    final key = canonicalMatchKey(expected);
-    final found = canonicalMatchKey(actual);
-    if (key != null && found != null && key != found) {
+    if (conflictsWithWork(canonicalMatchKey(expected), actual)) {
       throw const FormatException('Provider returned another work');
     }
+  }
+
+  static bool conflictsWithWork(String? key, String? value) {
+    final found = canonicalMatchKey(value);
+    return key != null && found != null && key != found;
   }
 
   /// Stable Work.id for a logical unified work.

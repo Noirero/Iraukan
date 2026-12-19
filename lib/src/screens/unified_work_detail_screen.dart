@@ -523,7 +523,11 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   Future<void> _openSource(UnifiedSourceRef source) async {
     final uri = source.source == UnifiedSourceKind.eroVoice
         ? EroVoiceSourceAdapter.publicPage(source.detailUrl)
-        : AudioFileUrlResolver.httpUri(source.detailUrl);
+        : AudioFileUrlResolver.httpUri(
+            source.source == UnifiedSourceKind.asmrOne
+                ? source.detailUrl
+                : source.detailUrl.split(RegExp('[?#]')).first,
+          );
     try {
       if (uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
     } catch (_) {

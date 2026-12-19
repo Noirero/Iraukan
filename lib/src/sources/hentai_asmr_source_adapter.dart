@@ -314,13 +314,14 @@ class HentaiAsmrSourceAdapter
       sourceUrl: base.toString(),
       sourceId: canonical,
       description: repeatedTitle ? null : description,
-      children: _audioFiles(html, base),
+      children: _audioFiles(html, base, ref),
     );
   }
 
-  List<AudioFile> _audioFiles(String html, Uri base) {
+  List<AudioFile> _audioFiles(String html, Uri base, UnifiedSourceRef ref) {
     // Preserve the URL extractor's order: the existing playback IDs use it.
     final urls = SourceHtmlParser.extractAudioUrls(html, base: base);
+    final key = SourceHtmlParser.canonicalMatchKey(ref.canonicalId ?? base.path);
     final titles = <String, String>{};
     final durations = <String, int>{};
     final elements = RegExp(
@@ -363,12 +364,14 @@ class HentaiAsmrSourceAdapter
     }
     return [
       for (final (index, url) in urls.indexed)
-        AudioFile(
-          title: titles[url] ?? SourceHtmlParser.basenameFromUrl(url, index),
-          type: 'audio',
-          mediaDownloadUrl: url,
-          duration: durations[url],
-        ),
+        if (!SourceHtmlParser.conflictsWithWork(key, Uri.tryParse(url)?.path))
+          AudioFile(
+            title: titles[url] ?? SourceHtmlParser.basenameFromUrl(url, index),
+            type: 'audio',
+            hash: '${kind.id}:${ref.localId}:$index',
+            mediaDownloadUrl: url,
+            duration: durations[url],
+          ),
     ];
   }
 
@@ -407,7 +410,7 @@ class HentaiAsmrSourceAdapter
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
     final (base, html) = await _page(ref);
-    final files = _audioFiles(html, base);
+    final files = _audioFiles(html, base, ref);
     return files.asMap().entries.map((entry) {
       final file = entry.value;
       final url = file.mediaDownloadUrl!;
@@ -416,7 +419,7 @@ class HentaiAsmrSourceAdapter
         'downloadFileName': SourceHtmlParser.basenameFromUrl(url, entry.key),
         if (file.duration != null) 'duration': file.duration,
         'type': 'audio',
-        'hash': '${kind.id}:${ref.localId}:${entry.key}',
+        'hash': file.hash,
         'mediaStreamUrl': url,
       };
     }).toList(growable: false);

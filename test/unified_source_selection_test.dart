@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
@@ -572,6 +573,39 @@ void main() {
       await t.pumpAndSettle();
       expect(find.byTooltip('Unduh file'), findsNothing);
     }
+  });
+
+  testWidgets('Direct picker hides a destination occupied by a different task', (t) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    final queue = _Queue();
+    addTearDown(queue.changes.close);
+    queue.paths['hentai_asmr:old'] = '/download/rain.mp3';
+    queue.files['hentai_asmr:old'] = ('HentaiASMR/rain.mp3', 'https://media.invalid/old.mp3');
+    queue.emit(DownloadStatus.paused);
+    a.tracks = () async => [direct('rain.mp3')];
+    await show(t, work, queue: queue);
+    expect(find.byTooltip('Unduh file'), findsNothing);
+    expect(find.byTooltip('Putar rain.mp3'), findsOneWidget);
+    queue.paths.clear();
+    queue.emit(DownloadStatus.pending);
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Unduh file'), findsOneWidget);
+  });
+
+  testWidgets('Open source sends only a public page from restored History', (t) async {
+    const channel = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? opened;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      opened = call.arguments['url'];
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    detailSources([japaneseRef.copyWith(detailUrl: '${japaneseRef.detailUrl}?session=private#old')]);
+    await show(t, work, history: second, adapter: b);
+    await t.tap(find.byTooltip('Buka JapaneseASMR'));
+    await t.pumpAndSettle();
+    expect(opened, japaneseRef.detailUrl);
   });
 
   testWidgets('Direct downloads recheck disk on return before offering another download', (

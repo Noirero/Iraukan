@@ -257,16 +257,22 @@ class UnifiedFiles {
 
   bool get canChoose => _choices.isNotEmpty;
   List<_Download> get _choices {
-    final unavailable = {
-      ...offline.keys,
-      for (final t in queue.tasks)
-        if (t.workId == work.id &&
-            (t.status == DownloadStatus.paused ||
-                t.status == DownloadStatus.downloading ||
-                t.status == DownloadStatus.pending))
-          t.hash,
-    };
-    return downloads.values.where((item) => !unavailable.contains(item.taskHash)).toList();
+    final unavailable = offline.keys.toSet();
+    final occupied = <String, String?>{};
+    for (final task in queue.tasks) {
+      if (task.workId != work.id) continue;
+      occupied[task.fileName] = task.hash;
+      if (task.status == DownloadStatus.paused ||
+          task.status == DownloadStatus.downloading ||
+          task.status == DownloadStatus.pending) {
+        if (task.hash != null) unavailable.add(task.hash!);
+      }
+    }
+    return downloads.values.where((item) {
+      final path = '${resolved.source.source.label}/${item.path}';
+      return !unavailable.contains(item.taskHash) &&
+          (!occupied.containsKey(path) || occupied[path] == item.taskHash);
+    }).toList();
   }
 
   Future<void> choose(BuildContext context, bool Function() current) async {
