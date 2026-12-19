@@ -373,7 +373,10 @@ class _BackupCopy {
     final explanation = isIndonesian
         ? 'Jika ID sama, isi backup menggantikan data lokal, meskipun backup lebih lama. Dari entri duplikat, hanya entri valid terakhir yang dipakai.'
         : 'Matching IDs are replaced by the backup, even if it is older. For duplicate IDs in the backup, the last valid entry wins.';
-    return '$explanation\n\n${_restoreDetails(summary, preview: true)}';
+    final markNote = isIndonesian
+        ? 'Status Mark lokal tetap tersimpan jika status di backup kosong atau tidak dikenal.'
+        : 'A missing or unrecognized Mark status keeps the existing local status.';
+    return '$explanation $markNote\n\n${_restoreDetails(summary, preview: true)}';
   }
 
   String imported(PortableRestoreSummary summary) {
@@ -402,7 +405,7 @@ class _BackupCopy {
               isIndonesian ? 'Koleksi Lokal' : 'Local Collections',
             PortableBackupCategory.listeningMoments => 'Moments',
             PortableBackupCategory.localWorkMarks =>
-              isIndonesian ? 'Favorit/rating lokal' : 'Local favorites/ratings',
+              isIndonesian ? 'Mark, favorit, dan rating lokal' : 'Local marks, favorites and ratings',
           };
           final counts = entry.value;
           final added = isIndonesian
@@ -441,6 +444,8 @@ class _BackupCopy {
               '$label: ${counts.added} $added, ${counts.replaced} $replaced, ${counts.skipped} $skipped.';
           return [
             detail,
+            if (counts.statuses case final statuses?)
+              '${isIndonesian ? "Status Mark" : "Mark statuses"}: ${statuses.added} $added, ${statuses.replaced} $replaced, ${statuses.skipped} $skipped.',
             if (issue != null) issue,
             if (preview && counts.rewound > 0)
               isIndonesian
@@ -461,7 +466,7 @@ class _BackupCopy {
         title: 'Backup & Restore',
         safeTitle: 'Backup metadata yang aman',
         safeMessage:
-            'File backup berisi history, favorit/rating lokal, Koleksi Lokal, dan Moments. Token akun, password, API key, audio, dan cache tidak diekspor.',
+            'File backup berisi riwayat, Mark, favorit dan rating lokal, Koleksi Lokal, dan Moments. Token akun, password, API key, audio, dan cache tidak diekspor.',
         exportTitle: 'Ekspor backup',
         exportSubtitle:
             'Simpan metadata library Hiraukan sebagai satu file JSON portable.',
@@ -475,7 +480,7 @@ class _BackupCopy {
         confirmTitle: 'Impor data ini?',
         cancel: 'Batal',
         exported: (path, summary) =>
-            'Backup tersimpan${path == null ? ' di lokasi yang dipilih' : ': $path'}.\n${summary.historyCount} riwayat · ${summary.collectionCount} koleksi · ${summary.momentCount} moments · ${summary.markCount} favorit/rating lokal',
+            'Backup tersimpan${path == null ? ' di lokasi yang dipilih' : ': $path'}.\n${summary.historyCount} riwayat · ${summary.collectionCount} koleksi · ${summary.momentCount} moments · ${summary.markCount} Mark/favorit/rating lokal',
         exportFailed: 'Backup tidak bisa diekspor.',
         importFailed:
             'Backup tidak bisa dibuka atau dipulihkan. Gunakan file backup Hiraukan yang valid.',
@@ -486,7 +491,7 @@ class _BackupCopy {
       title: 'Backup & Restore',
       safeTitle: 'Credential-safe metadata backup',
       safeMessage:
-          'Backups contain history, local favorites/ratings, Local Collections, and Moments. Account tokens, passwords, API keys, audio, and caches are never exported.',
+          'Backups contain history, local marks, favorites, ratings, Local Collections, and Moments. Account tokens, passwords, API keys, audio, and caches are never exported.',
       exportTitle: 'Export backup',
       exportSubtitle:
           'Save Hiraukan library metadata as one portable JSON file.',
@@ -500,7 +505,7 @@ class _BackupCopy {
       confirmTitle: 'Import this data?',
       cancel: 'Cancel',
       exported: (path, summary) =>
-          'Backup saved${path == null ? ' to the selected location' : ': $path'}.\n${summary.historyCount} history records · ${summary.collectionCount} collections · ${summary.momentCount} moments · ${summary.markCount} local favorites/ratings',
+          'Backup saved${path == null ? ' to the selected location' : ': $path'}.\n${summary.historyCount} history records · ${summary.collectionCount} collections · ${summary.momentCount} moments · ${summary.markCount} local marks/favorites/ratings',
       exportFailed: 'Could not export the backup.',
       importFailed:
           'Could not open or restore the backup. Choose a valid Hiraukan backup file.',

@@ -70,6 +70,13 @@ class LocalWorkMarksNotifier extends StateNotifier<LocalWorkMarksState> {
 
   bool isFavorite(Work work) => markFor(work)?.isFavorite == true;
 
+  Future<void> setStatus(Work work, LocalMarkStatus? status) {
+    return _serialize(() async {
+      final marks = await _service.setStatus(state.marks, work, status);
+      state = state.copyWith(marks: marks, clearError: true);
+    });
+  }
+
   Future<void> setFavorite(Work work, bool value) {
     return _serialize(() async {
       final marks = await _service.setFavorite(state.marks, work, value);

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +22,32 @@ import 'package:kikoeru_flutter/src/services/portable_backup_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _BackupPicker extends FilePicker {
+  _BackupPicker(this.content);
+  final String content;
+
+  @override
+  Future<FilePickerResult?> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    bool allowCompression = true,
+    int compressionQuality = 30,
+    bool allowMultiple = false,
+    bool withData = false,
+    bool withReadStream = false,
+    bool lockParentWindow = false,
+    bool readSequential = false,
+  }) async {
+    final bytes = utf8.encode(content);
+    return FilePickerResult([
+      PlatformFile(name: 'backup.json', size: bytes.length, bytes: bytes),
+    ]);
+  }
+}
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
@@ -151,6 +178,191 @@ void main() {
       );
       await temp.delete(recursive: true);
     });
+
+    test(
+      'status-only v1 round trip, duplicates and corrupted status counts match writes',
+      () async {
+        final current = await marks.setStatus(
+          [],
+          work,
+          LocalMarkStatus.listening,
+        );
+        final exported = await service.exportJson();
+        final json = jsonDecode(exported);
+        expect(json['schemaVersion'], 1);
+        expect(json['localWorkMarks'].single['status'], 'listening');
+        await marks.save([]);
+        final plan = await service.previewRestore(exported);
+        const category = PortableBackupCategory.localWorkMarks;
+        expect(plan.summary[category]!.statuses!.added, 1);
+        expect(
+          (await service.applyRestore(plan))[category]!.statuses!.added,
+          1,
+        );
+        expect((await marks.load()).single.status, LocalMarkStatus.listening);
+        final row = current.single.toJson();
+        final update = await service.previewRestore(
+          backup({
+            'localWorkMarks': [
+              row,
+              {...row, 'status': 'postponed', 'rating': 4, 'isFavorite': true},
+              {
+                ...row,
+                'status': {'broken': true},
+              },
+            ],
+          }),
+        );
+        for (final summary in [
+          update.summary,
+          await service.applyRestore(update),
+        ]) {
+          final counts = summary[category]!.statuses!;
+          expect((counts.added, counts.replaced, counts.skipped), (0, 1, 2));
+        }
+        final old = {...row, 'rating': 5, 'isFavorite': true}..remove('status');
+        await service.applyRestore(
+          await service.previewRestore(
+            backup({
+              'localWorkMarks': [old],
+            }),
+          ),
+        );
+        expect((await marks.load()).single.status, LocalMarkStatus.postponed);
+        for (final bad in ['future', 3, null]) {
+          final broken = await service.previewRestore(
+            backup({
+              'localWorkMarks': [
+                {...row, 'rating': 4, 'status': bad},
+              ],
+            }),
+          );
+          expect(
+            (await service.applyRestore(broken))[category]!.statuses!.skipped,
+            1,
+          );
+          final mark = (await marks.load()).single;
+          expect(
+            (mark.status, mark.rating, mark.isFavorite),
+            (LocalMarkStatus.postponed, 4, true),
+          );
+        }
+        await marks.save([]);
+        await service.applyRestore(
+          await service.previewRestore(
+            backup({
+              'localWorkMarks': [old],
+            }),
+          ),
+        );
+        expect((await marks.load()).single.rating, 5);
+        expect((await marks.load()).single.status, isNull);
+      },
+    );
+
+    test(
+      'v1 aliases share one status and a changed local mark skips the confirmed write',
+      () async {
+        const category = PortableBackupCategory.localWorkMarks;
+        final local = await marks.setStatus(
+          [],
+          work.copyWith(sourceId: 'RJ00012345'),
+          LocalMarkStatus.marked,
+        );
+        final old = local.single.toJson();
+        expect(old['key'], 'source:RJ00012345');
+        final incoming = {
+          'key': 'source:RJ12345',
+          'work': work.copyWith(sourceId: 'RJ12345').toJson(),
+          'status': 'replay',
+        };
+        final plan = await service.previewRestore(
+          backup({
+            'localWorkMarks': [incoming],
+          }),
+        );
+        expect(plan.summary[category]!.statuses!.replaced, 1);
+        await marks.setFavorite(local, local.single.work, true);
+        final result = (await service.applyRestore(plan))[category]!;
+        expect(result.issue, PortableRestoreIssue.changedLocal);
+        expect((result.statuses!.replaced, result.statuses!.skipped), (0, 1));
+        expect((await marks.load()).single.status, LocalMarkStatus.marked);
+        final future = {...old, 'status': 'future-only'};
+        await StorageService.setString(
+          LocalWorkMarkService.storageKey,
+          jsonEncode([future]),
+        );
+        final next = await service.previewRestore(
+          backup({
+            'localWorkMarks': [
+              {...incoming, 'status': 'other'},
+              {...incoming, 'status': false, 'isFavorite': true, 'rating': 3},
+            ],
+          }),
+        );
+        expect(next.summary.isBlocked, isFalse);
+        expect(
+          (await service.applyRestore(next))[category]!.statuses!.skipped,
+          2,
+        );
+        final kept = (await marks.load()).single;
+        expect((kept.isFavorite, kept.rating, kept.status), (true, 3, null));
+      },
+    );
+
+    testWidgets(
+      'Mark preview and applied counts match without writing on cancel',
+      (tester) async {
+        final row = (await marks.setStatus(
+          [],
+          work,
+          LocalMarkStatus.listening,
+        )).single.toJson();
+        FilePicker.platform = _BackupPicker(
+          backup({
+            'localWorkMarks': [
+              {...row, 'status': 'postponed'},
+              {...row, 'status': 'unsupported'},
+              {...row, 'key': 'id:43', 'work': work.copyWith(id: 43).toJson()},
+            ],
+          }),
+        );
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          const ProviderScope(child: MaterialApp(home: PortableBackupScreen())),
+        );
+        for (final action in ['Cancel', 'Import']) {
+          await tester.tap(find.text('Import'));
+          // The page keeps its busy indicator running behind the dialog.
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.textContaining(
+              'Mark statuses: 1 to add, 1 to replace, 1 to skip.',
+            ),
+            findsOneWidget,
+          );
+          expect((await marks.load()).single.status, LocalMarkStatus.listening);
+          await tester.tap(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.text(action),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+        expect(
+          find.textContaining('Mark statuses: 1 added, 1 replaced, 1 skipped.'),
+          findsOneWidget,
+        );
+        expect(
+          marks.find(await marks.load(), work)?.status,
+          LocalMarkStatus.postponed,
+        );
+      },
+    );
 
     testWidgets(
       'Android backup sends unchanged UTF-8 JSON through document save',

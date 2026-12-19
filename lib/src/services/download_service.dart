@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import '../models/download_task.dart';
+import '../sources/unified_source_models.dart';
 import '../utils/file_icon_utils.dart';
 import 'audio_file_url_resolver.dart';
 import 'cache_service.dart';
@@ -166,10 +167,28 @@ class DownloadService {
     }
   }
 
+  // Unified links are public resources. Never turn an extension URL into an
+  // authenticated server request, even if it points back to the account host.
+  bool acceptsPublicUrl(String url, {String? host}) {
+    final uri = AudioFileUrlResolver.httpUri(url);
+    return !_isDisposing && uri != null &&
+        uri.origin != _server?.origin && uri.origin != _serverUri(host)?.origin &&
+        _allowedOrigin(uri, null);
+  }
+
+  // The provider prefix survives a restart and a change of account.
+  bool _isExtensionTask(DownloadTask task) => UnifiedSourceKind.values.any(
+    (source) => source != UnifiedSourceKind.asmrOne &&
+        task.hash?.startsWith('${source.id}:') == true,
+  );
+
   Uri? _requestUri(DownloadTask task) {
     final server = _server;
     if (server == null) return null;
     final url = task.downloadUrl;
+    if (_isExtensionTask(task)) {
+      return acceptsPublicUrl(url) ? Uri.parse(url) : null;
+    }
     final uri = url.startsWith('/api/media/')
         ? server.resolve(url)
         : _httpUri(url);
@@ -192,15 +211,18 @@ class DownloadService {
   Future<void> _downloadFile(
     Uri source,
     String path, {
+    bool publicFile = false,
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
   }) async {
     final server = _server;
-    final headers = source.origin == server?.origin ? StorageService.serverCookieHeaders : null;
+    final headers = !publicFile && source.origin == server?.origin
+        ? StorageService.serverCookieHeaders
+        : null;
     var uri = source;
     for (var redirects = 0; ; redirects++) {
       try {
-        await _dio.download(
+        final response = await _dio.download(
           uri.toString(),
           path,
           options: Options(
@@ -211,6 +233,19 @@ class DownloadService {
           cancelToken: cancelToken,
           onReceiveProgress: onReceiveProgress,
         );
+        if (publicFile && cancelToken?.isCancelled != true) {
+          // An interstitial can return 200 even though no file was served.
+          final type = response.headers.value('content-type')?.split(';').first.trim().toLowerCase();
+          final file = File(path);
+          const rejected = {
+            'text/html', 'application/xhtml+xml', 'application/json',
+            'application/vnd.apple.mpegurl', 'application/x-mpegurl',
+          };
+          if (rejected.contains(type) || await file.length() == 0) {
+            await file.delete();
+            throw const FormatException('No downloadable resource');
+          }
+        }
         return;
       } on DioException catch (error) {
         final response = error.response;
@@ -222,7 +257,11 @@ class DownloadService {
         final next = Uri.tryParse(location);
         if (next == null) rethrow;
         final target = _httpUri(uri.resolveUri(next).toString());
-        if (target == null || !_allowedOrigin(target, server, previous: source)) rethrow;
+        if (target == null ||
+            (publicFile && !acceptsPublicUrl(target.toString())) ||
+            !_allowedOrigin(target, server, previous: source)) {
+          rethrow;
+        }
         uri = target;
       }
     }
@@ -964,6 +1003,7 @@ class DownloadService {
       await _downloadFile(
         uri,
         tempFilePath,
+        publicFile: _isExtensionTask(task),
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
           if (total != -1) {
@@ -1406,6 +1446,11 @@ class DownloadService {
       if (await metadataFile.exists()) {
         continue; // 已有元数据，跳过
       }
+
+      // An external download is not a legacy native package. Let the disk
+      // scan build its tree locally rather than fetching a native mirror.
+      final tasks = _tasks.where((task) => task.workId == workId);
+      if (tasks.isNotEmpty && tasks.every(_isExtensionTask)) continue;
 
       _log.info('发现本地作品文件夹，尝试补全元数据: RJ$workId', tag: 'Download');
 
@@ -1871,7 +1916,11 @@ class DownloadService {
       final tasksToRemove = <String>[];
       for (final task in _tasks) {
         if (task.status == DownloadStatus.completed) {
-          final workDir = workFolders[task.workId];
+          // Provider-local/BJ/VJ identities have negative IDs. Verify only
+          // the exact queued path; never import arbitrary negative folders.
+          final workDir = task.workId < 0 && _isExtensionTask(task)
+              ? Directory(p.join(downloadDir.path, task.workId.toString()))
+              : workFolders[task.workId];
           if (workDir == null) {
             // 作品文件夹不存在，删除任务
             tasksToRemove.add(task.id);

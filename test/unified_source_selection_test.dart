@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,12 +11,18 @@ import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/models/audio_tap_playlist_mode.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
+import 'package:kikoeru_flutter/src/models/download_task.dart';
+import 'package:kikoeru_flutter/src/models/local_work_mark.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
+import 'package:kikoeru_flutter/src/providers/recommendation_provider.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
+import 'package:kikoeru_flutter/src/services/download_service.dart';
+import 'package:kikoeru_flutter/src/services/file_name_translation_service.dart';
+import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
@@ -24,6 +32,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_preferences.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
+import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const one = UnifiedSourceKind.asmrOne;
@@ -107,6 +116,104 @@ class Backend extends Fake implements AudioPlayerService {
   Future<void> play() async {}
 }
 
+class _Playback extends StateNotifier<AudioPlayerState>
+    implements AudioPlayerController {
+  _Playback() : super(const AudioPlayerState());
+  @override
+  AudioTrack? currentTrack;
+  Duration? position;
+  AudioTapPlaylistMode? mode;
+  @override
+  Future<void> playTracks(
+    List<AudioTrack> tracks, {
+    int startIndex = 0,
+    Work? work,
+    AudioTapPlaylistMode? playlistMode,
+  }) async {
+    currentTrack = tracks[startIndex];
+    mode = playlistMode;
+  }
+
+  @override
+  Future<void> seek(Duration position) async => this.position = position;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Queue extends Fake implements DownloadService {
+  final changes = StreamController<List<DownloadTask>>.broadcast();
+  @override
+  List<DownloadTask> tasks = [];
+  final paths = <String, String>{};
+  final queued = <String>[];
+  final keys = <String, String>{};
+  @override
+  Stream<List<DownloadTask>> get tasksStream => changes.stream;
+  @override
+  bool acceptsPublicUrl(String url, {String? host}) =>
+      DownloadService.instance.acceptsPublicUrl(url, host: host);
+  @override
+  Future<String?> getDownloadedFilePath(int workId, String? hash) async =>
+      paths[hash];
+  @override
+  Future<EnqueueResult> addTask({
+    required int workId,
+    required String workTitle,
+    required String fileName,
+    required String downloadUrl,
+    required String? hash,
+    String? sourceHost,
+    int? totalBytes,
+    Map<String, dynamic>? workMetadata,
+    String? coverUrl,
+    String? relativePath,
+  }) async {
+    queued.add('$workId:$fileName');
+    keys[fileName] = hash!;
+    return EnqueueResult.added;
+  }
+
+  void emit(DownloadStatus status) {
+    tasks = [
+      for (final hash in paths.keys)
+        DownloadTask(
+          id: hash,
+          workId: work.id,
+          workTitle: 'Work',
+          fileName: hash,
+          downloadUrl: 'https://media.invalid/$hash',
+          hash: hash,
+          createdAt: DateTime(2026),
+          totalBytes: 200,
+          downloadedBytes: 50,
+          status: status,
+        ),
+    ];
+    changes.add(tasks);
+  }
+}
+
+class _Related extends RecommendationNotifier {
+  _Related(super.ref, super.workId) {
+    state = const RecommendationState(recommendations: [other]);
+  }
+}
+
+class _PreviewRoutes extends NavigatorObserver {
+  Completer<void>? nextDialog;
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is DialogRoute) nextDialog?.complete();
+  }
+}
+
+Map<String, dynamic> direct(String name, {String type = 'audio'}) => {
+  'type': type,
+  'title': name,
+  'hash': name,
+  'mediaStreamUrl': 'https://media.invalid/$name',
+};
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final registry = UnifiedSourceRegistry.instance;
@@ -141,7 +248,8 @@ void main() {
     await Hive.close();
     await dir.delete(recursive: true);
   });
-  setUp(() {
+  setUp(() async {
+    await LocalWorkMarkService.instance.save([]);
     SharedPreferences.setMockInitialValues({});
     registry.clear();
     register(work, [one, second]);
@@ -151,8 +259,23 @@ void main() {
     service = UnifiedSourceService(adapters: [a, b], registry: registry);
   });
 
-  Future<void> show(WidgetTester t, Work w, {Backend? backend}) async {
-    t.view.physicalSize = const Size(850, 3300);
+  Future<void> show(
+    WidgetTester t,
+    Work w, {
+    Backend? backend,
+    _Playback? playback,
+    _Queue? queue,
+    FileNameTranslator? translator,
+    bool related = false,
+    bool narrow = false,
+    bool english = false,
+    UnifiedSourceKind? history,
+    void Function()? onApi,
+    NavigatorObserver? routes,
+  }) async {
+    t.view.physicalSize = narrow
+        ? const Size(320, 4500)
+        : const Size(850, 3300);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.resetPhysicalSize);
     addTearDown(t.view.resetDevicePixelRatio);
@@ -161,6 +284,20 @@ void main() {
         key: UniqueKey(),
         overrides: [
           authProvider.overrideWith((ref) => Auth()),
+          if (onApi != null)
+            kikoeruApiServiceProvider.overrideWith((ref) {
+              onApi();
+              throw StateError('Unexpected provider call');
+            }),
+          if (queue != null) unifiedDownloadsProvider.overrideWithValue(queue),
+          if (related)
+            recommendationProvider(
+              w.id,
+            ).overrideWith((ref) => _Related(ref, w.id)),
+          if (translator != null)
+            unifiedNameTranslatorProvider.overrideWithValue(translator),
+          if (playback != null)
+            audioPlayerControllerProvider.overrideWith((ref) => playback),
           if (backend != null)
             audioPlayerServiceProvider.overrideWithValue(backend),
           currentTrackProvider.overrideWith((ref) => const Stream.empty()),
@@ -172,9 +309,18 @@ void main() {
           ),
         ],
         child: MaterialApp(
+          locale: Locale(english ? 'en' : 'id'),
+          navigatorObservers: [if (routes != null) routes],
+          theme: narrow ? ThemeData.dark() : ThemeData.light(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(narrow ? 2 : 1)),
+            child: child!,
+          ),
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,
-          home: UnifiedWorkDetailScreen(work: w),
+          home: UnifiedWorkDetailScreen(work: w, historySource: history),
         ),
       ),
     );
@@ -187,6 +333,456 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 250));
   }
+
+  void only(UnifiedSourceKind kind) {
+    registry.clear();
+    register(work, [kind]);
+    a = Adapter(kind);
+  }
+
+  testWidgets(
+    'Mark is local, survives mirrors and opening history after restart',
+    (t) async {
+      registry.clear();
+      a = Adapter(UnifiedSourceKind.hentaiAsmr);
+      register(work, [a.kind, second]);
+      var calls = 0;
+      await show(t, work, onApi: () => calls++);
+      expect(find.byType(BackButton), findsOneWidget);
+      expect(find.text('RJ123456'), findsOneWidget);
+      expect(find.text('Favorit'), findsOneWidget);
+      expect(find.text('Beri rating'), findsOneWidget);
+      expect(find.text('Koleksi'), findsOneWidget);
+      expect(
+        t.getTopLeft(find.text('Favorit')).dy,
+        greaterThan(t.getTopLeft(find.text('Resource Files')).dy),
+      );
+      await t.tap(find.byIcon(Icons.bookmark_border));
+      await t.pumpAndSettle();
+      for (final name in [
+        'Ditandai',
+        'Sedang didengarkan',
+        'Sudah didengarkan',
+        'Dengarkan ulang',
+        'Ditunda',
+      ]) {
+        expect(find.text(name), findsOneWidget);
+      }
+      await t.tap(find.text('Ditunda'));
+      await t.pump();
+      await t.tap(find.text('Konfirmasi'));
+      await t.pumpAndSettle();
+      await choose(t, second.label);
+      expect(find.byTooltip('Mark · Ditunda'), findsOneWidget);
+      await t.tap(find.text('Favorit'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Beri rating'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('4/5'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Koleksi'));
+      await t.pumpAndSettle();
+      expect(find.text('Tambahkan ke koleksi'), findsOneWidget);
+      Navigator.of(t.element(find.text('Tambahkan ke koleksi'))).pop();
+      await t.pumpAndSettle();
+      await t.pumpWidget(const SizedBox());
+      registry.clear();
+      register(work, [second]);
+      await show(t, work, history: second, onApi: () => calls++);
+      expect(find.byTooltip('Mark · Ditunda'), findsOneWidget);
+      await t.tap(find.byTooltip('Mark · Ditunda'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Ditandai'));
+      await t.pump();
+      await t.tap(find.text('Konfirmasi'));
+      await t.pumpAndSettle();
+      expect(
+        (await LocalWorkMarkService.instance.load()).single.status,
+        LocalMarkStatus.marked,
+      );
+      await t.tap(find.byTooltip('Mark · Ditandai'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Hapus'));
+      await t.pumpAndSettle();
+      final kept = (await LocalWorkMarkService.instance.load()).single;
+      expect((kept.isFavorite, kept.rating, kept.status), (true, 4, null));
+      await t.tap(find.text('Difavoritkan'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Rating 4/5'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Hapus rating'));
+      await t.pumpAndSettle();
+      expect(await LocalWorkMarkService.instance.load(), isEmpty);
+      expect(calls, 0);
+    },
+  );
+
+  testWidgets(
+    'metadata is conditional, accessible and source-specific during refresh',
+    (t) async {
+      only(UnifiedSourceKind.asmrHentaiNet);
+      final title = 'Full work title ' * 5;
+      a.detail = () async => Work(
+        id: work.id,
+        title: title,
+        name: 'Circle One',
+        release: '2026-08-02',
+        vas: const [Va(id: 'va', name: 'Performer')],
+        rateAverage: 4.5,
+        price: 400,
+        dlCount: 70,
+        description: 'Notes',
+        images: const ['https://media.invalid/portrait.jpg'],
+        tags: [for (var i = 0; i < 15; i++) Tag(id: i, name: 'Genre $i')],
+      );
+      a.tracks = () async => [
+        ...audio('Long track title ' * 5),
+        {...direct('lines.srt', type: 'subtitle'), 'language': '日本語'},
+      ];
+      await show(t, work, narrow: true, english: true);
+      expect(
+        t.widget<CachedNetworkImage>(find.byType(CachedNetworkImage)).fit,
+        BoxFit.contain,
+      );
+      expect(t.widget<Text>(find.text(title.trim())).style!.fontSize, 16);
+      expect(find.textContaining('Subtitle · 日本語'), findsOneWidget);
+      expect(find.textContaining('★ 4.5  ·  ¥400  ·  70 sold'), findsOneWidget);
+      expect(
+        find.text('Circle: Circle One  |  Voice Actors: Performer'),
+        findsOneWidget,
+      );
+      expect(find.text('Release Date: 2026-08-02'), findsOneWidget);
+      expect(find.text('Notes'), findsNothing);
+      await t.tap(find.text('Description'));
+      await t.pumpAndSettle();
+      expect(find.text('Notes'), findsOneWidget);
+      await t.tap(find.text('Description'));
+      await t.pumpAndSettle();
+      expect(find.text('Notes'), findsNothing);
+      await t.tap(find.text('Tags (15)'));
+      await t.pumpAndSettle();
+      expect(find.text('Genre 14'), findsOneWidget);
+      expect(find.byTooltip('Download files'), findsNothing);
+      expect(find.text('Related Works'), findsNothing);
+      expect(t.takeException(), isNull);
+      a.tracks = () async => throw StateError('private');
+      a.detail = () async => throw StateError('private');
+      await t.tap(find.byTooltip('Refresh all sources'));
+      await t.pumpAndSettle();
+      expect(find.text(title.trim()), findsOneWidget);
+      expect(find.textContaining('Long track title'), findsOneWidget);
+      expect(find.textContaining('Showing the previous list'), findsOneWidget);
+      expect(find.textContaining('private'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'only real cached mirror recommendations appear below local actions',
+    (t) async {
+      await UnifiedSourcePreferences.savePreferredSource(second);
+      await show(t, work, related: true);
+      expect(find.text('Karya terkait'), findsOneWidget);
+      expect(
+        t.getTopLeft(find.text(other.title)).dy,
+        greaterThan(t.getTopLeft(find.text('Koleksi')).dy),
+      );
+      expect(find.text('Deskripsi'), findsNothing);
+      expect(find.textContaining('Subtitle'), findsNothing);
+      expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
+      expect(find.byTooltip('Unduh file'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'folder translation retries without relabeling or reindexing playback',
+    (t) async {
+      only(UnifiedSourceKind.asmrHentaiNet);
+      final playback = _Playback();
+      var failed = true;
+      a.tracks = () async => [
+        {
+          'type': 'folder',
+          'title': 'Disc',
+          'children': [
+            {
+              'type': 'audio',
+              'title': 'bad',
+              'mediaStreamUrl': 'file:///invalid',
+            },
+            direct('voice.mp3'),
+          ],
+        },
+      ];
+      await show(
+        t,
+        work,
+        playback: playback,
+        translator: (text, {sourceLang}) async {
+          if (failed) throw StateError('translation failed');
+          return text.replaceAll('Disc', 'Disk').replaceAll('voice', 'suara');
+        },
+      );
+      expect(find.textContaining('Subtitle'), findsNothing);
+      expect(find.text('voice.mp3'), findsNothing);
+      await t.tap(find.text('Disc'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Trans'));
+      await t.pumpAndSettle();
+      expect(find.text('voice.mp3'), findsOneWidget);
+      expect(find.byTooltip('Putar bad'), findsNothing);
+      failed = false;
+      await t.tap(find.text('Coba lagi'));
+      await t.pumpAndSettle();
+      expect(find.text('Disk'), findsOneWidget);
+      await t.tap(find.byTooltip('Putar suara.mp3'));
+      await t.pump();
+      expect(
+        (playback.currentTrack?.title, playback.currentTrack?.hash),
+        ('voice.mp3', 'voice.mp3'),
+      );
+      await t.tap(find.text('Asli'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Disc'));
+      await t.pumpAndSettle();
+      expect(find.text('voice.mp3'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ASMR+18 resumes the exact chapter and relative position, not the first hash',
+    (t) async {
+      only(UnifiedSourceKind.asmr18);
+      final playback = _Playback();
+      a.tracks = () async => [
+        for (var i = 0; i < 2; i++)
+          {
+            ...direct('stream.mp3'),
+            'title': 'Part $i',
+            'hash': 'shared',
+            'sourceTrackId': 'part-$i',
+            'startOffset': 100 * i,
+            'endOffset': 100 * (i + 1),
+          },
+      ];
+      await TrackPlaybackProgressStore.instance.save(
+        AudioTrack(
+          id: 'saved',
+          title: 'old',
+          url: 'https://media.invalid/old',
+          sourceKey: a.kind.id,
+          sourceWorkId: '123456',
+          sourceTrackId: 'part-1',
+          hash: 'shared',
+        ),
+        const Duration(seconds: 23),
+        duration: const Duration(seconds: 100),
+      );
+      await show(t, work, playback: playback);
+      expect(find.byType(ExpansionTile), findsNothing);
+      expect(find.byTooltip('Unduh file'), findsNothing);
+      expect(find.text('01:40'), findsNWidgets(2));
+      expect(find.text('Terakhir 23%'), findsOneWidget);
+      await t.tap(find.text('Lanjutkan mendengarkan\nPart 1 · 00:23'));
+      await t.pump();
+      expect(playback.currentTrack?.sourceTrackId, 'part-1');
+      expect(playback.position, const Duration(seconds: 23));
+      expect(playback.mode, AudioTapPlaylistMode.replaceQueue);
+      await TrackPlaybackProgressStore.instance.save(
+        playback.currentTrack!,
+        const Duration(seconds: 100),
+        completed: true,
+      );
+      await t.pumpAndSettle();
+      expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
+      expect(find.text('Selesai'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'JapaneseASMR chapter downloads group once and never queue a protected stream',
+    (t) async {
+      only(second);
+      final playback = _Playback();
+      final queue = _Queue();
+      addTearDown(queue.changes.close);
+      var protected = true;
+      a.tracks = () async => [
+        for (var i = 0; i < 2; i++)
+          {
+            ...direct('stream.mp3'),
+            'hash': 'shared',
+            'title': 'Scene $i',
+            'sourceTrackId': 'part-$i',
+            'startOffset': 100 * i,
+            'endOffset': 100 * (i + 1),
+            if (protected) 'headers': {'Referer': 'https://japaneseasmr.com/'},
+          },
+      ];
+      await show(t, work, playback: playback, queue: queue, english: true);
+      expect(find.byTooltip('Download files'), findsNothing);
+      expect(
+        find.textContaining('In-app downloads are unavailable'),
+        findsOneWidget,
+      );
+      await t.tap(find.byTooltip('Play Scene 1'));
+      await t.pump();
+      expect(
+        playback.currentTrack?.playbackHeaders['Referer'],
+        'https://japaneseasmr.com/',
+      );
+      protected = false;
+      await t.tap(find.byTooltip('Refresh all sources'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('Download files'));
+      await t.pumpAndSettle();
+      expect(find.text('stream.mp3'), findsOneWidget);
+      await t.tap(find.text('Download (1)'));
+      await t.pumpAndSettle();
+      expect(queue.queued, ['123456:JapaneseASMR/stream.mp3']);
+      queue.paths[queue.keys.values.single] = '/download/stream.mp3';
+      queue.emit(DownloadStatus.completed);
+      await t.pumpAndSettle();
+      expect(find.text('Available offline'), findsNWidgets(2));
+      await t.tap(find.byTooltip('Play Scene 1'));
+      await t.pump();
+      expect(playback.currentTrack?.url, 'file:///download/stream.mp3');
+      expect(playback.currentTrack?.sourceTrackId, 'part-1');
+      expect(playback.currentTrack?.startOffset, const Duration(seconds: 100));
+    },
+  );
+
+  testWidgets(
+    'a download-only visit cannot inherit audio or change the preferred mirror',
+    (t) async {
+      registry.clear();
+      a = Adapter(UnifiedSourceKind.eroVoice);
+      register(work, [second, a.kind]);
+      await UnifiedSourcePreferences.savePreferredSource(second);
+      await show(t, work);
+      await choose(t, a.kind.label);
+      expect(find.text('Sumber: EroVoice'), findsOneWidget);
+      expect(find.text('track JapaneseASMR'), findsNothing);
+      expect(find.byIcon(Icons.play_arrow), findsNothing);
+      expect(await UnifiedSourcePreferences.loadPreferredSource(), second);
+      await choose(t, second.label);
+      expect(find.text('track JapaneseASMR'), findsOneWidget);
+      expect(find.text('track EroVoice'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'direct files support subset, all, progress, retry and offline previews',
+    (t) async {
+      only(UnifiedSourceKind.hentaiAsmr);
+      final queue = _Queue();
+      addTearDown(queue.changes.close);
+      final text = File('${dir.path}/readme.txt');
+      final image = File('${dir.path}/extra.png');
+      await t.runAsync(() async {
+        await text.writeAsString('Bonus notes');
+        await image.writeAsBytes(
+          base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          ),
+        );
+      });
+      a.tracks = () async => [
+        direct('one.mp3'),
+        direct('readme.txt', type: 'text'),
+        direct('extra.png', type: 'image'),
+        direct('playlist.m3u8'),
+        {
+          ...direct('unsafe.mp3'),
+          'mediaStreamUrl': 'https://media.invalid/unsafe.mp3?token=bad',
+        },
+        {
+          ...direct('protected.mp3'),
+          'headers': {'Cookie': 'example'},
+        },
+      ];
+      final routes = _PreviewRoutes();
+      await show(t, work, queue: queue, routes: routes);
+      expect(find.text('Belum diunduh'), findsNWidgets(3));
+      await t.tap(find.byTooltip('Unduh file'));
+      await t.pumpAndSettle();
+      expect(find.byType(CheckboxListTile), findsNWidgets(4));
+      await t.tap(find.text('Pilih Semua'));
+      await t.pump();
+      await t.tap(find.widgetWithText(CheckboxListTile, 'one.mp3'));
+      await t.pump();
+      await t.tap(find.text('Unduh (1)'));
+      await t.pumpAndSettle();
+      expect(queue.queued, ['123456:HentaiASMR/one.mp3']);
+      await t.tap(find.byTooltip('Unduh file'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Unduh (3)'));
+      await t.pumpAndSettle();
+      expect(queue.queued.length, 4);
+      queue.paths[queue.keys['HentaiASMR/readme.txt']!] = text.path;
+      queue.paths[queue.keys['HentaiASMR/extra.png']!] = image.path;
+      queue.emit(DownloadStatus.downloading);
+      await t.pumpAndSettle();
+      expect(find.text('Mengunduh · 25%'), findsNWidgets(2));
+      queue.emit(DownloadStatus.failed);
+      await t.pumpAndSettle();
+      await t.tap(find.text('Coba unduh lagi').first);
+      await t.pumpAndSettle();
+      expect(queue.queued.last, endsWith('HentaiASMR/readme.txt'));
+      queue.emit(DownloadStatus.completed);
+      await t.pumpAndSettle();
+      expect(find.text('Tersedia offline'), findsNWidgets(2));
+      for (final file in ['readme.txt', 'extra.png']) {
+        final button = find.descendant(
+          of: find.widgetWithText(Card, file),
+          matching: find.byType(IconButton),
+        );
+        final open = t.widget<IconButton>(button).onPressed!;
+        await t.runAsync(() async {
+          routes.nextDialog = Completer<void>();
+          open();
+          await routes.nextDialog!.future.timeout(const Duration(seconds: 5));
+        });
+        await t.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+        if (file == 'readme.txt') {
+          expect(find.text('Bonus notes'), findsOneWidget);
+        } else {
+          expect(find.byType(InteractiveViewer), findsOneWidget);
+        }
+        await t.tap(find.byType(CloseButton));
+        await t.pumpAndSettle();
+      }
+    },
+  );
+
+  testWidgets(
+    'EroVoice remains download-only when files are unreadable and on retry',
+    (t) async {
+      only(UnifiedSourceKind.eroVoice);
+      a.tracks = () async => [];
+      await show(t, work);
+      expect(find.text('Resource Files · Khusus unduhan'), findsOneWidget);
+      expect(
+        find.text('File unduhan belum dapat dibaca otomatis.'),
+        findsOneWidget,
+      );
+      expect(find.byTooltip('Buka EroVoice'), findsOneWidget);
+      expect(find.byTooltip('Unduh file'), findsNothing);
+      a.tracks = () async => [direct('voice.mp3')];
+      await t.tap(find.text('Coba lagi'));
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Unduh file'), findsOneWidget);
+      expect(find.text('voice.mp3'), findsOneWidget);
+      expect(find.byIcon(Icons.play_arrow), findsNothing);
+      await t.tap(find.byIcon(Icons.bookmark_border));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Ditandai'));
+      await t.pump();
+      await t.tap(find.text('Konfirmasi'));
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Mark · Ditandai'), findsOneWidget);
+    },
+  );
 
   for (final (label, files) in [
     (
@@ -323,7 +919,9 @@ void main() {
     ];
     await show(t, work);
     expect(find.text('track JapaneseASMR'), findsOneWidget);
-    expect(find.text('Sumber audio: JapaneseASMR'), findsOneWidget);
+    expect(find.text('Sumber: Otomatis · JapaneseASMR'), findsOneWidget);
+    expect(find.text('detail JapaneseASMR'), findsOneWidget);
+    expect(find.text('detail ASMR.one'), findsNothing);
     expect(await UnifiedSourcePreferences.loadPreferredSource(), isNull);
   });
   testWidgets('IR-010 actual selection persists through B and return to A', (
@@ -367,7 +965,7 @@ void main() {
       await UnifiedSourcePreferences.savePreferredSource(second);
       await show(t, other);
       expect(find.textContaining('Pilihan Anda: JapaneseASMR'), findsOneWidget);
-      expect(find.text('Sumber audio: ASMR.one'), findsOneWidget);
+      expect(find.text('Sumber: Otomatis · ASMR.one'), findsOneWidget);
       expect(await UnifiedSourcePreferences.loadPreferredSource(), second);
       await choose(t, 'Otomatis');
       expect(await UnifiedSourcePreferences.loadPreferredSource(), isNull);
@@ -573,6 +1171,22 @@ void main() {
         expect(Uri.parse(target).queryParameters['token'] == token, same);
         if (!same) expect(target == url, isTrue);
       }
+    },
+  );
+  test(
+    'automatic fallback cannot borrow the account cover or another source’s credits',
+    () async {
+      a.tracks = () async => [];
+      final resolved = await service.resolveTracks(
+        work.copyWith(name: 'Primary circle', sourceUrl: '$host/primary'),
+        host: host,
+        token: 'session-fixture',
+      );
+      final track = resolved.tracks.single;
+      expect(resolved.source.source, second);
+      expect(track.artworkUrl, isNull);
+      expect(track.artist, isNull);
+      expect(track.album, work.sourceId);
     },
   );
   test('security: session must stay off an unrelated media origin', () async {
