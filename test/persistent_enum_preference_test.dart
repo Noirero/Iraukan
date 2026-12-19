@@ -1,5 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kikoeru_flutter/src/extensions/audio_extension_provider.dart';
+import 'package:kikoeru_flutter/src/extensions/audio_extension_registry.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/my_reviews_provider.dart';
 import 'package:kikoeru_flutter/src/providers/search_result_provider.dart';
@@ -110,6 +112,7 @@ void main() {
     final container = ProviderContainer(
       overrides: [
         currentUserProvider.overrideWithValue(null),
+        audioExtensionRegistryProvider.overrideWithValue(AudioExtensionRegistry([])),
         kikoeruApiServiceProvider.overrideWithValue(apiService),
         subtitleLibraryProvider.overrideWith(
           (ref) => _TestSubtitleLibraryNotifier(),

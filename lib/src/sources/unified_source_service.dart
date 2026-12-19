@@ -6,6 +6,7 @@ import '../services/audio_file_url_resolver.dart';
 import '../utils/source_request_headers.dart';
 import 'source_adapter.dart';
 import 'asmr18_source_adapter.dart';
+import 'catalog_pager.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 import 'unified_source_preferences.dart';
@@ -34,26 +35,36 @@ class UnifiedSourceService {
     final health = <UnifiedSourceKind, UnifiedSourceHealth>{};
     final pages = <SourceSearchPage>[];
 
-    await Future.wait(selected.map((adapter) async {
-      try {
-        final result = adapter is Asmr18SourceAdapter
-            ? await adapter.searchWithCategory(
-                keyword: keyword,
-                page: page,
-                pageSize: pageSize,
-                category: asmr18Category,
-              )
-            : await adapter.search(
-                keyword: keyword,
-                page: page,
-                pageSize: pageSize,
-              );
-        pages.add(result);
-        health[adapter.kind] = UnifiedSourceHealth.healthy;
-      } catch (_) {
-        health[adapter.kind] = UnifiedSourceHealth.broken;
-      }
-    }));
+    await Future.wait(
+      selected.map((adapter) async {
+        try {
+          final SourceSearchPage result;
+          if (adapter is Asmr18SourceAdapter) {
+            result = await adapter.searchWithCategory(
+              keyword: keyword,
+              page: page,
+              pageSize: pageSize,
+              category: asmr18Category,
+              combined: enabled.length > 1,
+            );
+          } else if (adapter is PagedCatalog && enabled.length > 1 && keyword.trim().isEmpty) {
+            result = await (adapter as PagedCatalog).browse(
+              page: page,
+              pageSize: pageSize,
+              feed: 'combined:${asmr18Category.id}',
+            );
+          } else {
+            result = await adapter.search(keyword: keyword, page: page, pageSize: pageSize);
+          }
+          pages.add(result);
+          health[adapter.kind] = result.isSnapshot || result.isPartial
+              ? UnifiedSourceHealth.degraded
+              : UnifiedSourceHealth.healthy;
+        } catch (_) {
+          health[adapter.kind] = UnifiedSourceHealth.broken;
+        }
+      }),
+    );
 
     for (final source in UnifiedSourceKind.values) {
       health.putIfAbsent(source, () => UnifiedSourceHealth.unknown);
@@ -72,14 +83,18 @@ class UnifiedSourceService {
       bundles.add(_mergeGroup(entry.key, entry.value));
     }
 
-    bundles.sort((a, b) {
-      if (a.sources.length != b.sources.length) {
-        return b.sources.length.compareTo(a.sources.length);
-      }
-      final aRelease = a.work.release ?? '';
-      final bRelease = b.work.release ?? '';
-      return bRelease.compareTo(aRelease);
-    });
+    // Map insertion order is the provider's browse rank, including ties and
+    // re-uploads. Only search and federated results have a separate ranking.
+    if (keyword.trim().isNotEmpty || selected.length > 1) {
+      bundles.sort((a, b) {
+        if (a.sources.length != b.sources.length) {
+          return b.sources.length.compareTo(a.sources.length);
+        }
+        final aRelease = a.work.release ?? '';
+        final bRelease = b.work.release ?? '';
+        return bRelease.compareTo(aRelease);
+      });
+    }
     // The registry also supplies the source badges and detail links.
     if (shouldRegisterResults?.call() ?? true) registry.registerAll(bundles);
 
@@ -559,18 +574,15 @@ class UnifiedSourceService {
     return SourceHtmlParser.stableNegativeId('unified:$canonicalKey');
   }
 
-  UnifiedWorkBundle _mergeGroup(
-    String key,
-    List<SourceWorkCandidate> candidates,
-  ) {
-    final sorted = [...candidates]
+  UnifiedWorkBundle _mergeGroup(String key, List<SourceWorkCandidate> candidates) {
+    final firstBySource = <UnifiedSourceKind, SourceWorkCandidate>{};
+    for (final candidate in candidates) {
+      firstBySource.putIfAbsent(candidate.ref.source, () => candidate);
+    }
+    final sorted = firstBySource.values.toList()
       ..sort((a, b) => a.ref.source.priority.compareTo(b.ref.source.priority));
     final primary = sorted.first;
-    final refs = <UnifiedSourceRef>[];
-    final seenSource = <UnifiedSourceKind>{};
-    for (final candidate in sorted) {
-      if (seenSource.add(candidate.ref.source)) refs.add(candidate.ref);
-    }
+    final refs = sorted.map((candidate) => candidate.ref).toList();
 
     String? canonical;
     for (final ref in refs) {

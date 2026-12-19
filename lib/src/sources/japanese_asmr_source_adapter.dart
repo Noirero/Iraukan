@@ -6,6 +6,7 @@ import 'package:html/parser.dart' as parser;
 
 import '../models/work.dart';
 import '../utils/source_request_headers.dart';
+import 'catalog_pager.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'japanese_asmr_verified_catalog.dart';
 import 'labeled_audio_metadata.dart';
@@ -328,6 +329,19 @@ class JapaneseAsmrPageParser {
   }
 }
 
+// A title can mention another work. The final bracket in the card's credit
+// line identifies this post on both the HTML and reader surfaces.
+String? _catalogCode(String? credits, String? title, String? cover) {
+  final code = RegExp(
+    r'\[((?:RJ|BJ|VJ)\d{5,10})\]\s*$',
+    caseSensitive: false,
+  ).firstMatch(credits ?? '')?[1];
+  return code?.toUpperCase() ??
+      SourceHtmlParser.extractCanonicalId(cover?.replaceAll('_', ' ')) ??
+      SourceHtmlParser.extractCanonicalId(credits) ??
+      SourceHtmlParser.extractCanonicalId(title);
+}
+
 class JapaneseAsmrGatewayParser {
   const JapaneseAsmrGatewayParser._();
 
@@ -407,33 +421,39 @@ class JapaneseAsmrGatewayParser {
     return out.toString();
   }
 
-  static List<SourceWorkCandidate> catalog(
-    String markdown, {
-    int page = 1,
-    required int pageSize,
-  }) {
-    final headings = RegExp(
-      r'''^##\s+\[([^\]]+)\]\((https?://(?:www\.)?japaneseasmr\.com/(\d+)/?)\)\s*$''',
+  static List<SourceWorkCandidate> catalog(String markdown, {int page = 1, required int pageSize}) {
+    // Some gateway pages omit the heading but keep the linked cover. Keep
+    // both in the same card, and stop before the unrelated sidebar links.
+    markdown = markdown.split('## Posts pagination').first;
+    final links = RegExp(
+      r'^(?:## +\[(.+)\]|\[!\[.*\]\(.*\)\])\((https?://(?:www\.)?japaneseasmr\.com/(\d+)/?)\)[ \t\r]*$',
       caseSensitive: false,
       multiLine: true,
-    ).allMatches(markdown).toList(growable: false);
+    ).allMatches(markdown);
+    final headings = <RegExpMatch>[];
+    for (final link in links) {
+      if (headings.isEmpty || headings.last[3] != link[3]) headings.add(link);
+    }
     final results = <SourceWorkCandidate>[];
     final seen = <String>{};
 
     for (var index = 0; index < headings.length; index++) {
       final match = headings[index];
       final detailUrl = match.group(2)!;
-      if (!seen.add(detailUrl)) continue;
 
       final end = index + 1 < headings.length
           ? headings[index + 1].start
           : markdown.length;
       final context = markdown.substring(match.start, end);
-      final canonical = SourceHtmlParser.extractCanonicalId(context);
+      final credits = RegExp(r'^\*\*(.+)\*\*', multiLine: true).firstMatch(context)?[1];
+      // Standalone sidebar thumbnails have neither a heading nor credits.
+      if (match[1] == null && credits == null) continue;
+      if (!seen.add(detailUrl)) continue;
+      final cover = coverUrl(context);
+      final canonical = _catalogCode(credits, match[1], cover);
       final numericId = match.group(3)!;
       final localId = canonical ?? numericId;
-      final title = (match.group(1) ?? '').trim();
-      final cover = coverUrl(context);
+      final title = (match.group(1) ?? canonical ?? numericId).trim();
       final normalized = normalizeDetail(context);
       final circle = JapaneseAsmrPageParser.circle(normalized);
       final release = JapaneseAsmrPageParser.releaseDate(normalized);
@@ -593,7 +613,7 @@ CV: ${entry.voice}
   }
 }
 
-class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
+class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCatalog {
   static const String baseUrl = 'https://japaneseasmr.com';
   static const String _userAgent = 'Hiraukan/3.8 UnifiedSources';
 
@@ -624,56 +644,117 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     final logicalPage = page < 1 ? 1 : page;
     final trimmedKeyword = keyword.trim();
 
-    // Browsing is cache-first. The bundled snapshot contains media + cover
-    // endpoints that were independently verified, while the provider's live
-    // page currently exposes only about 14 works per page. Returning that
-    // short live page directly would incorrectly make Hiraukan believe the
-    // catalog ends after 14 items. Use the verified snapshot as the stable
-    // pagination baseline; detail and playback still resolve through live /
-    // gateway data when a work is opened.
-    if (trimmedKeyword.isEmpty &&
-        JapaneseAsmrLastKnownGood.entries.isNotEmpty) {
-      return _searchLastKnownGood(
-        keyword: '',
-        page: logicalPage,
-        pageSize: pageSize,
-      );
+    if (trimmedKeyword.isEmpty) {
+      final size = pageSize < 1 ? 1 : pageSize;
+      return browse(page: logicalPage, pageSize: size, feed: 'single');
     }
 
     try {
-      final direct = await super.search(
-        keyword: trimmedKeyword,
-        page: logicalPage,
-        pageSize: pageSize,
+      final live = await _liveCatalog(trimmedKeyword, logicalPage);
+      final items = live.items.take(pageSize).toList();
+      return SourceSearchPage(
+        items: items,
+        totalCount: (logicalPage - 1) * pageSize + items.length + (live.hasMore ? pageSize : 0),
+        hasMore: live.hasMore,
       );
+    } catch (_) {
+      return _searchLastKnownGood(keyword: trimmedKeyword, page: logicalPage, pageSize: pageSize);
+    }
+  }
+
+  @override
+  Future<SourceSearchPage> browse({
+    required int page,
+    required int pageSize,
+    required String feed,
+  }) {
+    return pagerFor(feed).read(
+      page: page,
+      pageSize: pageSize,
+      maxRounds: (pageSize / 14).ceil() * 2 + 2,
+      load: (sitePage) async {
+        try {
+          return await _liveCatalog('', sitePage);
+        } catch (_) {
+          // Never splice the bundled archive into a live traversal.
+          if (sitePage != 1 || JapaneseAsmrLastKnownGood.entries.isEmpty) rethrow;
+          return _searchLastKnownGood(
+            keyword: '',
+            page: 1,
+            pageSize: JapaneseAsmrLastKnownGood.entries.length,
+          );
+        }
+      },
+    );
+  }
+
+  Future<SourceSearchPage> _liveCatalog(String keyword, int page) async {
+    final url = _catalogUrl(keyword, page);
+    try {
+      final direct = _directCatalog(await _getHtml(url), Uri.parse(url), page);
       if (direct.items.isNotEmpty) return direct;
     } catch (_) {
-      // Fall through to the gateway below.
+      // Try the same public page through the existing reader.
     }
+    final text = await _getGatewayText(url);
+    final items = JapaneseAsmrGatewayParser.catalog(text, pageSize: 100);
+    if (items.isEmpty) throw const FormatException('Empty JapaneseASMR archive');
+    return SourceSearchPage(
+      items: items,
+      totalCount: items.length,
+      hasMore: text.contains('/page/${page + 1}/'),
+    );
+  }
 
-    try {
-      final markdown = await _getGatewayText(
-        _catalogUrl(trimmedKeyword, logicalPage),
-      );
-      final items = JapaneseAsmrGatewayParser.catalog(
-        markdown,
-        pageSize: pageSize,
-      );
-      if (items.isNotEmpty) {
-        return SourceSearchPage(
-          items: items,
-          totalCount: ((logicalPage - 1) * pageSize) + items.length,
-          hasMore: items.length >= pageSize,
-        );
+  SourceSearchPage _directCatalog(String html, Uri base, int page) {
+    final document = parser.parse(html);
+    final items = <SourceWorkCandidate>[];
+    final archive = document.querySelectorAll('.site-archive-post');
+    for (final card in archive.isEmpty ? document.querySelectorAll('article') : archive) {
+      final link = card.querySelector('.entry-title a[href], h2 a[href]');
+      if (link == null) continue;
+      final uri = base.resolve(link.attributes['href']!);
+      if (playerSourceFor(uri) != kind || !_isDetailUrl(uri)) {
+        continue;
       }
-    } catch (_) {
-      // Fall through to the verified last-known-good snapshot.
+      // Numeric permalinks do not identify the RJ. Never search a window of
+      // surrounding HTML: neighboring cards and sidebar images carry other IDs.
+      final cover = SourceHtmlParser.extractFirstImage(card.outerHtml, base: uri);
+      final canonical = _catalogCode(card.querySelector('strong')?.text, link.text, cover);
+      final localId = canonical ?? uri.pathSegments.first;
+      final detail = '${uri.origin}${uri.path}';
+      final metadata = JapaneseAsmrPageParser._(card.outerHtml);
+      final title = link.text.trim();
+      final circle = metadata._code?[2]?.trim();
+      items.add(
+        SourceWorkCandidate(
+          ref: UnifiedSourceRef(
+            source: kind,
+            localId: localId,
+            canonicalId: canonical,
+            detailUrl: detail,
+            title: title,
+            coverUrl: cover,
+            circle: circle,
+          ),
+          work: Work(
+            id: SourceHtmlParser.stableNegativeId('japaneseasmr:$localId'),
+            title: title.isEmpty ? localId : title,
+            name: circle,
+            age: 'R18',
+            release: metadata._release,
+            vas: metadata._metadata('').vas,
+            images: cover == null ? null : [cover],
+            sourceUrl: detail,
+            sourceId: canonical,
+          ),
+        ),
+      );
     }
-
-    return _searchLastKnownGood(
-      keyword: trimmedKeyword,
-      page: logicalPage,
-      pageSize: pageSize,
+    return SourceSearchPage(
+      items: items,
+      totalCount: items.length,
+      hasMore: document.querySelector('a[rel="next"], a[href*="/page/${page + 1}/"]') != null,
     );
   }
 
@@ -703,6 +784,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
         items: const [],
         totalCount: items.length,
         hasMore: false,
+        isSnapshot: true,
       );
     }
     final selected =
@@ -711,6 +793,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
       items: selected,
       totalCount: items.length,
       hasMore: start + selected.length < items.length,
+      isSnapshot: true,
     );
   }
 
@@ -1028,15 +1111,9 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
 }
 
 String _catalogUrl(String keyword, int page) {
-  final encoded = Uri.encodeQueryComponent(keyword);
-  if (keyword.isEmpty) {
-    return page <= 1
-        ? '$JapaneseAsmrSourceAdapter.baseUrl/'
-        : '$JapaneseAsmrSourceAdapter.baseUrl/page/$page/';
-  }
-  return page <= 1
-      ? '$JapaneseAsmrSourceAdapter.baseUrl/?s=$encoded'
-      : '$JapaneseAsmrSourceAdapter.baseUrl/page/$page/?s=$encoded';
+  final path = page <= 1 ? '/' : '/page/$page/';
+  final url = '${JapaneseAsmrSourceAdapter.baseUrl}$path';
+  return keyword.isEmpty ? url : '$url?s=${Uri.encodeQueryComponent(keyword)}';
 }
 
 bool _isDetailUrl(Uri uri) {

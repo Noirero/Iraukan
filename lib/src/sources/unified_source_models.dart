@@ -193,11 +193,15 @@ class SourceSearchPage {
   final List<SourceWorkCandidate> items;
   final int totalCount;
   final bool hasMore;
+  final bool isSnapshot;
+  final bool isPartial;
 
   const SourceSearchPage({
     required this.items,
     required this.totalCount,
     required this.hasMore,
+    this.isSnapshot = false,
+    this.isPartial = false,
   });
 }
 

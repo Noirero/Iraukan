@@ -1154,13 +1154,12 @@ final keepScreenAwakeProvider =
 
 /// 默认排序设置状态
 class DefaultSortState {
+  // ASMR.one's Newest is the date added to its catalog, not the release date.
+  static const defaultOrder = SortOrder.createDate;
   final SortOrder order;
   final SortDirection direction;
 
-  const DefaultSortState({
-    this.order = SortOrder.release,
-    this.direction = SortDirection.desc,
-  });
+  const DefaultSortState({this.order = defaultOrder, this.direction = SortDirection.desc});
 }
 
 /// 音频直通模式设置
@@ -1211,14 +1210,12 @@ class DefaultSortNotifier extends StateNotifier<DefaultSortState> {
       final prefs = await SharedPreferences.getInstance();
       final orderValue = prefs.getString(_orderKey);
       final directionValue = prefs.getString(_directionKey);
+      if (orderValue == null && directionValue == null) return;
 
-      SortOrder order = SortOrder.release;
-      if (orderValue != null) {
-        order = SortOrder.values.firstWhere(
-          (e) => e.value == orderValue,
-          orElse: () => SortOrder.release,
-        );
-      }
+      final order = SortOrder.values.firstWhere(
+        (e) => e.value == orderValue,
+        orElse: () => DefaultSortState.defaultOrder,
+      );
 
       SortDirection direction = SortDirection.desc;
       if (directionValue != null) {

@@ -42,6 +42,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
     var totalCount = result.totalCount;
     for (final adapter in adapters) {
       if (!enabled.contains(adapter.kind) ||
+          result.health[adapter.kind] != UnifiedSourceHealth.healthy ||
           adapter is! CatalogCountAwareSourceAdapter) {
         continue;
       }

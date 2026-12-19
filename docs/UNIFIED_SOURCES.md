@@ -24,6 +24,27 @@ Deduplication rules are deliberately conservative:
 
 False merges are more damaging than duplicates, so title/creator similarity is never sufficient by itself to combine works.
 
+## Home browse order
+
+An empty query with one source keeps the first occurrence of each identity in
+provider order. Release dates are not upload positions. Keyword search and
+cross-source results still rank by mirror count and then release. ASMR.one
+alone defaults to the website's Newest (`create_date desc`). An explicit
+saved sort, including release date, takes precedence.
+
+JapaneseASMR tries live archive cards, then the public reader. Only a failed
+start can open the bundled snapshot, with degraded health; later live failures
+never splice in snapshot rows. HentaiASMR counts RJ-linked works, excluding
+non-work posts. Its numbered browse and search URLs use `/page/N` without
+a trailing slash. Redirects stay disabled. If a later archive request fails,
+an already populated page is shown as degraded; refresh restarts a short page.
+ASMR+18 combines each round of Boys, Girls and All Ages in
+that order; the site exposes category sections, not a verified global timeline.
+
+These variable-size catalogs buffer visited rows for navigation. Their totals
+are lower bounds while a next page is advertised. Requests are bounded per
+load, not proportional to the page number. Refresh starts a new traversal.
+
 ## Playback flow
 
 The unified detail page resolves a source before handing tracks to the existing KikoFlu audio player.

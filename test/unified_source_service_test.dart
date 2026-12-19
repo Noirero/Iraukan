@@ -61,6 +61,7 @@ SourceWorkCandidate _candidate({
   required String title,
   String? canonical,
   String? circle,
+  String? release,
 }) {
   final url = 'https://${source.id}.example/$localId';
   return SourceWorkCandidate(
@@ -68,6 +69,7 @@ SourceWorkCandidate _candidate({
       id: id,
       title: title,
       name: circle,
+      release: release,
       sourceId: canonical,
       sourceUrl: url,
     ),
@@ -86,6 +88,70 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     UnifiedSourceRegistry.instance.clear();
+  });
+
+  test('only single-source browse keeps first occurrence order', () async {
+    const source = UnifiedSourceKind.japaneseAsmr;
+    final candidates = <SourceWorkCandidate>[
+      for (final (code, date) in const [
+        ('RJ00100000', '2001-01-01'),
+        ('RJ100009', null),
+        ('RJ100008', '2026/12/12'),
+        ('RJ100000', '2030'),
+        ('RJ100007', '2026/12/12'),
+        ('BJ100000', ''),
+      ])
+        _candidate(
+          source: source,
+          id: -1,
+          localId: code,
+          title: code,
+          canonical: code,
+          release: date,
+        ),
+    ];
+    final service = UnifiedSourceService(
+      registry: UnifiedSourceRegistry.instance,
+      adapters: [
+        _FakeAdapter(kind: source, candidates: candidates),
+        _FakeAdapter(
+          kind: UnifiedSourceKind.hentaiAsmr,
+          candidates: [
+            _candidate(
+              source: UnifiedSourceKind.hentaiAsmr,
+              id: -2,
+              localId: 'mirror',
+              canonical: 'RJ100009',
+              title: 'mirror',
+            ),
+          ],
+        ),
+      ],
+    );
+    final browse = await service.search(
+      keyword: ' ',
+      enabledSources: {source},
+      page: 1,
+      pageSize: 40,
+    );
+    expect(browse.works.map((w) => w.sourceId), [
+      'RJ00100000',
+      'RJ100009',
+      'RJ100008',
+      'RJ100007',
+      'BJ100000',
+    ]);
+    expect(browse.works.first.id, 100000);
+    final keyword = await service.search(
+      keyword: 'work',
+      enabledSources: {source},
+      page: 1,
+      pageSize: 40,
+    );
+    expect(keyword.works.first.release, '2026/12/12');
+    final combined = await service.search(keyword: '', page: 1, pageSize: 40);
+    expect(combined.works.first.id, 100009);
+    expect(service.registry.bundleFor(100009)!.sources, hasLength(2));
   });
 
   test('Hydration keeps equal provider numbers separate in memory and after restart', () async {

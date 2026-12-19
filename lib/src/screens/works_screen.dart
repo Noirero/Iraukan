@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../models/sort_options.dart';
+import '../providers/auth_provider.dart' show kikoeruApiServiceProvider;
 import '../providers/works_provider.dart';
 import '../utils/l10n_extensions.dart';
 import '../utils/scroll_optimization.dart';
@@ -28,8 +29,6 @@ class WorksScreen extends ConsumerStatefulWidget {
 
 class _WorksScreenState extends ConsumerState<WorksScreen>
     with AutomaticKeepAliveClientMixin {
-  final ScrollController _scrollController = ScrollController();
-  final Map<String, double> _scrollPositions = <String, double>{};
   int _slideDirection = 0;
 
   @override
@@ -44,12 +43,6 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
         ref.read(worksProvider.notifier).loadWorks(refresh: true);
       }
     });
-  }
-
-  @override
-  void dispose() {
-    _scrollController.dispose();
-    super.dispose();
   }
 
   void _showSortDialog(BuildContext context) {
@@ -74,16 +67,27 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
       return;
     }
 
+    // The custom-server compatibility path sends release for create_date.
+    final supportsCatalogDate = ref.read(kikoeruApiServiceProvider).isOfficialServer;
+    final activeOrder = !supportsCatalogDate && state.sortOption == SortOrder.createDate
+        ? SortOrder.release
+        : state.sortOption;
     showDialog(
       context: context,
       builder: (context) => CommonSortDialog(
-        currentOption: state.sortOption,
+        currentOption: activeOrder,
         currentDirection: state.sortDirection,
         availableOptions: SortOrder.values
-            .where((option) => option != SortOrder.updatedAt)
+            .where(
+              (option) =>
+                  option != SortOrder.updatedAt &&
+                  (supportsCatalogDate || option != SortOrder.createDate),
+            )
             .toList(),
         onSort: (option, direction) {
-          ref.read(worksProvider.notifier).setSortOption(option);
+          if (option != activeOrder) {
+            ref.read(worksProvider.notifier).setSortOption(option);
+          }
           ref.read(worksProvider.notifier).setSortDirection(direction);
         },
         autoClose: true,
@@ -124,16 +128,6 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     ref.read(worksProvider.notifier).setDisplayMode(mode);
   }
 
-  void _restoreScrollPosition(String feedKey) {
-    final targetOffset = _scrollPositions[feedKey] ?? 0;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
-      final maxExtent = _scrollController.position.maxScrollExtent;
-      final safeMax = maxExtent.isFinite ? maxExtent : targetOffset;
-      _scrollController.jumpTo(targetOffset.clamp(0.0, safeMax).toDouble());
-    });
-  }
-
   void _handleSwipe(DragEndDetails details) {
     final velocity = details.primaryVelocity;
     if (velocity == null || velocity.abs() < 500) return;
@@ -165,10 +159,6 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
         if (!mounted || previous == null) return;
         if (previous.activeFeedKey == next.activeFeedKey) return;
 
-        if (_scrollController.hasClients) {
-          _scrollPositions[previous.activeFeedKey] = _scrollController.offset;
-        }
-
         final prevIndex = DisplayMode.values.indexOf(previous.displayMode);
         final nextIndex = DisplayMode.values.indexOf(next.displayMode);
         setState(() {
@@ -176,7 +166,6 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
               ? 0
               : (nextIndex >= prevIndex ? 1 : -1);
         });
-        _restoreScrollPosition(next.activeFeedKey);
       },
     );
 
@@ -379,7 +368,8 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     return WorksGridView(
       works: worksState.works,
       layoutType: worksState.layoutType,
-      scrollController: _scrollController,
+      // During a sort switch both grids are mounted. Each needs its own controller.
+      pageStorageKey: PageStorageKey('works:${worksState.activeFeedKey}'),
       padding: EdgeInsets.fromLTRB(
         horizontalPadding,
         12,
