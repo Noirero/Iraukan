@@ -44,8 +44,15 @@ class HentaiAsmrSourceAdapter
       page: page,
       pageSize: pageSize,
       maxRounds: (pageSize / 10).ceil() + 2,
+      // An 18-post page can be followed by a 15-post page containing only
+      // already seen works. Keep the same request budget across the overlap.
+      allowFullOverlap: true,
       load: (sitePage) async {
         final html = await _getHtml(_catalogUrl('', sitePage));
+        final current = RegExp(r'''<a class=["']current["']>(\d+)</a>''').firstMatch(html);
+        if (current != null && int.tryParse(current[1]!) != sitePage) {
+          throw const FormatException('Unexpected HentaiASMR page');
+        }
         final items = _parseCatalogPage(html);
         if (items.isEmpty && !html.contains('data-video-uid')) {
           throw const FormatException('No HentaiASMR catalog found');

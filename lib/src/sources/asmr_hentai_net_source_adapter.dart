@@ -173,6 +173,7 @@ class AsmrHentaiNetSourceAdapter
 
   final Dio _dio;
   final Map<String, int> _totalCountCache = <String, int>{};
+  int _browseGeneration = 0;
   final Map<String, Future<Map<String, dynamic>>> _infoRequests =
       <String, Future<Map<String, dynamic>>>{};
 
@@ -204,12 +205,15 @@ class AsmrHentaiNetSourceAdapter
     final firstApiPage = startIndex ~/ _apiPageSize;
     final offset = startIndex % _apiPageSize;
 
-    final first = await _loadApiPage(trimmedKeyword, firstApiPage);
-    if (logicalPage == 1 && trimmedKeyword.isEmpty) {
+    final refresh = logicalPage == 1 && trimmedKeyword.isEmpty;
+    if (refresh) {
+      _browseGeneration++;
       _totalCountCache.remove(cacheKey);
-      if (first.pageCount <= 0 || first.entries.isEmpty) {
-        throw const FormatException('Empty ASMR Hentai Discover response');
-      }
+    }
+    final generation = _browseGeneration;
+    final first = await _loadApiPage(trimmedKeyword, firstApiPage);
+    if (refresh && (first.pageCount <= 0 || first.entries.isEmpty)) {
+      throw const FormatException('Empty ASMR Hentai Discover response');
     }
     if (first.pageCount <= 0 || firstApiPage >= first.pageCount) {
       return SourceSearchPage(
@@ -239,7 +243,7 @@ class AsmrHentaiNetSourceAdapter
       }
     }
 
-    var totalCount = _totalCountCache[cacheKey];
+    var totalCount = refresh ? null : _totalCountCache[cacheKey];
     if (totalCount == null) {
       final lastIndex = first.pageCount - 1;
       final last = pages[lastIndex] ??
@@ -247,7 +251,9 @@ class AsmrHentaiNetSourceAdapter
               ? first
               : await _loadApiPage(trimmedKeyword, lastIndex));
       totalCount = (lastIndex * _apiPageSize) + last.entries.length;
-      _totalCountCache[cacheKey] = totalCount;
+      if (trimmedKeyword.isNotEmpty || generation == _browseGeneration) {
+        _totalCountCache[cacheKey] = totalCount;
+      }
     }
 
     final entries = <Map<String, dynamic>>[];

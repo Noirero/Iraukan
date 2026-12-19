@@ -329,6 +329,19 @@ class JapaneseAsmrPageParser {
   }
 }
 
+// A title can mention another work. The final bracket in the card's credit
+// line identifies this post on both the HTML and reader surfaces.
+String? _catalogCode(String? credits, String? title, String? cover) {
+  final code = RegExp(
+    r'\[((?:RJ|BJ|VJ)\d{5,10})\]\s*$',
+    caseSensitive: false,
+  ).firstMatch(credits ?? '')?[1];
+  return code?.toUpperCase() ??
+      SourceHtmlParser.extractCanonicalId(cover?.replaceAll('_', ' ')) ??
+      SourceHtmlParser.extractCanonicalId(credits) ??
+      SourceHtmlParser.extractCanonicalId(title);
+}
+
 class JapaneseAsmrGatewayParser {
   const JapaneseAsmrGatewayParser._();
 
@@ -427,19 +440,20 @@ class JapaneseAsmrGatewayParser {
     for (var index = 0; index < headings.length; index++) {
       final match = headings[index];
       final detailUrl = match.group(2)!;
-      if (!seen.add(detailUrl)) continue;
 
       final end = index + 1 < headings.length
           ? headings[index + 1].start
           : markdown.length;
       final context = markdown.substring(match.start, end);
-      final canonical = SourceHtmlParser.extractCanonicalId(
-        RegExp(r'^\*\*.+\*\*', multiLine: true).firstMatch(context)?[0] ?? context,
-      );
+      final credits = RegExp(r'^\*\*(.+)\*\*', multiLine: true).firstMatch(context)?[1];
+      // Standalone sidebar thumbnails have neither a heading nor credits.
+      if (match[1] == null && credits == null) continue;
+      if (!seen.add(detailUrl)) continue;
+      final cover = coverUrl(context);
+      final canonical = _catalogCode(credits, match[1], cover);
       final numericId = match.group(3)!;
       final localId = canonical ?? numericId;
       final title = (match.group(1) ?? canonical ?? numericId).trim();
-      final cover = coverUrl(context);
       final normalized = normalizeDetail(context);
       final circle = JapaneseAsmrPageParser.circle(normalized);
       final release = JapaneseAsmrPageParser.releaseDate(normalized);
@@ -700,19 +714,13 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
       final link = card.querySelector('.entry-title a[href], h2 a[href]');
       if (link == null) continue;
       final uri = base.resolve(link.attributes['href']!);
-      if (uri.scheme != 'https' ||
-          uri.userInfo.isNotEmpty ||
-          uri.port != 443 ||
-          !_isDetailUrl(uri)) {
+      if (playerSourceFor(uri) != kind || !_isDetailUrl(uri)) {
         continue;
       }
       // Numeric permalinks do not identify the RJ. Never search a window of
       // surrounding HTML: neighboring cards and sidebar images carry other IDs.
       final cover = SourceHtmlParser.extractFirstImage(card.outerHtml, base: uri);
-      final canonical =
-          SourceHtmlParser.extractCanonicalId(card.querySelector('strong')?.text) ??
-          SourceHtmlParser.extractCanonicalId(link.text) ??
-          SourceHtmlParser.extractCanonicalId(cover?.replaceAll('_', ' '));
+      final canonical = _catalogCode(card.querySelector('strong')?.text, link.text, cover);
       final localId = canonical ?? uri.pathSegments.first;
       final detail = '${uri.origin}${uri.path}';
       final metadata = JapaneseAsmrPageParser._(card.outerHtml);

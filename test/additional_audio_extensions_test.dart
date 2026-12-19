@@ -1118,7 +1118,9 @@ void main() {
 **[260910][Studio] Work [RJ100000]**
 
 [![Image](https://pic.weeabo0.xyz/RJ100001_img_main.jpg)](https://japaneseasmr.com/100001/)
-**[260910][Studio] Other [RJ100001]**
+**[260910][Studio] Sequel to RJ100000 [RJ100001]**
+
+[![Sidebar](https://pic.weeabo0.xyz/RJ100003_img_main.jpg)](https://japaneseasmr.com/100003/)
 
 ## Posts pagination
 [![Other](https://pic.weeabo0.xyz/RJ100002_img_main.jpg)](https://japaneseasmr.com/100002/)
@@ -1129,6 +1131,23 @@ void main() {
     expect(page.items.map((c) => c.ref.canonicalId), ['RJ100000', 'RJ100001']);
     expect(page.items.first.work.title, 'Sample [A]');
     expect(page.items.last.ref.detailUrl, 'https://japaneseasmr.com/100001/');
+  });
+
+  test('JapaneseASMR uses only archive permalinks and the current work code', () async {
+    final adapter = JapaneseAsmrSourceAdapter(
+      dio: fixtureClient('''
+      <li class="site-archive-post">
+        <h2><a href="https://japanesewww.asmr.com/123456/">Unrelated RJ123456</a></h2>
+      </li>
+      <li class="site-archive-post">
+        <h2><a href="/222222/">Sequel to RJ100000</a></h2>
+        <strong>[260910][Studio] Sequel to RJ100000 [RJ100001]</strong>
+      </li>
+    '''),
+    );
+    final page = await adapter.search(keyword: '', page: 1, pageSize: 40);
+    expect(page.items.single.ref.canonicalId, 'RJ100001');
+    expect(page.items.single.ref.detailUrl, 'https://japaneseasmr.com/222222/');
   });
 
   test('ASMR+18 buffers unique category rows without rescanning the prefix', () async {
@@ -1209,6 +1228,44 @@ void main() {
     await expectLater(refresh(), throwsFormatException);
   });
 
+  test('A superseded Discover response cannot overwrite the newer count', () async {
+    final started = Completer<void>();
+    final resume = Completer<void>();
+    final dio = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (req, handler) async {
+            final old = !started.isCompleted;
+            if (old) {
+              started.complete();
+              await resume.future;
+            }
+            handler.resolve(
+              Response<List<int>>(
+                requestOptions: req,
+                statusCode: 200,
+                data: AsmrHentaiApiCodec.encode({
+                  'b': [
+                    {'a': 'RJ100000'},
+                    if (!old) {'a': 'RJ100001'},
+                  ],
+                  'c': 1,
+                }),
+              ),
+            );
+          },
+        ),
+      );
+    final adapter = AsmrHentaiNetSourceAdapter(dio: dio);
+    Future<SourceSearchPage> refresh() => adapter.search(keyword: '', page: 1, pageSize: 1);
+    final first = refresh();
+    await started.future;
+    expect((await refresh()).totalCount, 2);
+    resume.complete();
+    await first;
+    expect(adapter.knownTotalCount(''), 2);
+  });
+
   test('EroVoice does not treat a missing feed as a successful refresh', () async {
     final adapter = EroVoiceSourceAdapter(dio: fixtureClient('{}'));
     await expectLater(adapter.search(keyword: '', page: 1, pageSize: 40), throwsFormatException);
@@ -1230,6 +1287,23 @@ void main() {
       List.generate(25, (i) => 'RJ${100000 + i}'),
     );
     expect(b.hasMore, isFalse);
+  });
+
+  test('HentaiASMR advances past a fully overlapping numbered archive page', () async {
+    final paths = <String>[];
+    final adapter = HentaiAsmrSourceAdapter(
+      dio: _catalogClient((uri) {
+        paths.add(uri.path);
+        final n = int.tryParse(uri.pathSegments.elementAtOrNull(1) ?? '') ?? 1;
+        return '<a class="current">$n</a>'
+            '<a href="/rj${n == 3 ? 100003 : 100001}.html">Work</a>'
+            '${n == 1 ? '<a href="/rj100002.html">Second</a>' : ''}'
+            '${n < 3 ? '<a href="/page/${n + 1}/">Next</a>' : ''}';
+      }),
+    );
+    final page = await adapter.search(keyword: '', page: 1, pageSize: 3);
+    expect(page.items.map((c) => c.ref.canonicalId), ['RJ100001', 'RJ100002', 'RJ100003']);
+    expect(paths, ['/', '/page/2/', '/page/3/']);
   });
 
   test('JapaneseASMR cover host receives required source headers', () {

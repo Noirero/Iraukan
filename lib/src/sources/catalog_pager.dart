@@ -22,6 +22,7 @@ class CatalogPager {
     required int pageSize,
     required int maxRounds,
     required Future<SourceSearchPage> Function(int) load,
+    bool allowFullOverlap = false,
   }) async {
     if (page <= 1 || _current == null) _current = _Traversal(load);
     final cursor = _current!;
@@ -42,7 +43,7 @@ class CatalogPager {
             candidate.ref.localId;
         if (cursor.seen.add(key)) cursor.rows.add(candidate);
       }
-      if (cursor.rows.length == before && batch.items.isNotEmpty && batch.hasMore) {
+      if (!allowFullOverlap && cursor.rows.length == before && batch.hasMore) {
         throw StateError('Catalog did not advance');
       }
       cursor.next++;
