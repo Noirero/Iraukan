@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -19,7 +20,9 @@ import '../providers/subtitle_controller_provider.dart';
 import '../providers/work_detail_display_provider.dart';
 import '../services/audio_file_url_resolver.dart';
 import '../services/history_database.dart';
+import '../services/source_subtitle_service.dart';
 import '../services/track_playback_progress_store.dart';
+import '../sources/japanese_asmr_source_adapter.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/unified_source_preferences.dart';
 import '../sources/unified_source_provider.dart';
@@ -31,6 +34,34 @@ import '../widgets/review_progress_dialog.dart';
 import '../widgets/unified_resource_files.dart';
 import '../widgets/unified_work_library_actions.dart';
 import 'work_detail_screen.dart';
+
+final sourceSubtitleServiceProvider = Provider((ref) => SourceSubtitleService.instance);
+
+// A language preference, a catalog flag and a successful Info request are
+// not transcripts. Stop at the first real match, independently of playback.
+final _netSubtitle = FutureProvider.autoDispose.family<({String? language})?, ResolvedSourceTracks>(
+  (ref, resolved) async {
+    final service = ref.watch(sourceSubtitleServiceProvider);
+    final cancel = CancelToken();
+    ref.onDispose(cancel.cancel);
+    final seen = <String>{};
+    final deadline = Timer(const Duration(seconds: 8), cancel.cancel);
+    try {
+      for (final entry in resolved.trackIndices.entries) {
+        final track = resolved.tracks[entry.value];
+        if (cancel.isCancelled) break;
+        if (track.sourceTrackId == null || !seen.add(track.sourceTrackId!)) continue;
+        final transcript = await service.load(track, cancelToken: cancel);
+        if (transcript != null && transcript.lyrics.isNotEmpty) {
+          return (language: entry.key['declaredSubtitleLanguage'] as String?);
+        }
+      }
+      return null;
+    } finally {
+      deadline.cancel();
+    }
+  },
+);
 
 class UnifiedWorkDetailScreen extends ConsumerStatefulWidget {
   final Work work;
@@ -169,7 +200,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final work = widget.work;
     final single = _bundle?.sources.length == 1;
     final same = work.sourceUrl == source.detailUrl || (single && work.sourceUrl == null);
-    if (single && same) {
+    // Old JapaneseASMR history can contain raw page text in tags and
+    // descriptions. Only the current parser can establish these credits.
+    if (single && same && source.source != UnifiedSourceKind.japaneseAsmr) {
       return work.copyWith(
         sourceUrl: source.detailUrl,
         sourceId: work.sourceId ?? source.canonicalId,
@@ -180,7 +213,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       title: source.title ?? (same ? work.title : work.sourceId ?? source.source.label),
       name: source.circle ?? (same ? work.name : null),
       duration: source.durationSeconds,
-      images: source.coverUrl != null ? [source.coverUrl!] : null,
+      images: source.coverUrl != null ? [source.coverUrl!] : (single && same ? work.images : null),
       sourceId: work.sourceId ?? source.canonicalId,
       sourceUrl: source.detailUrl,
     );
@@ -197,15 +230,19 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         _detailError = identical(detail, catalog);
         if (!_detailError) {
           final previous = _detail ?? catalog;
+          final fromPage =
+              source.source == UnifiedSourceKind.japaneseAsmr ||
+              source.source == UnifiedSourceKind.asmrHentaiNet;
           _detail = detail.copyWith(
             name: detail.name ?? previous.name,
             release: detail.release ?? previous.release,
             duration: detail.duration ?? previous.duration,
-            vas: detail.vas ?? previous.vas,
-            tags: detail.tags ?? previous.tags,
+            vas: fromPage ? detail.vas : detail.vas ?? previous.vas,
+            tags: fromPage ? detail.tags : detail.tags ?? previous.tags,
             description: switch (source.source) {
-              UnifiedSourceKind.hentaiAsmr || UnifiedSourceKind.asmr18 => detail.description,
-              _ => detail.description ?? previous.description,
+              UnifiedSourceKind.asmrOne ||
+              UnifiedSourceKind.eroVoice => detail.description ?? previous.description,
+              _ => detail.description,
             },
             images: detail.images ?? previous.images,
           );
@@ -507,9 +544,17 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         (subtitle.sourceWorkId == null || subtitle.sourceWorkId == active.sourceWorkId) &&
         (subtitle.workId == null || subtitle.workId == work.id) &&
         _tracks.any((track) => _store.identityFor(track) == _store.identityFor(active));
+    final net = source?.source == UnifiedSourceKind.asmrHentaiNet;
+    final transcript = net && resolved != null && files?.hasSubtitle != true
+        ? ref.watch(_netSubtitle(resolved)).valueOrNull
+        : null;
     final languages = {
       ...?files?.subtitleLanguages,
-      if (activeSubtitle && subtitle.language?.trim().isNotEmpty == true) subtitle.language!.trim(),
+      if (transcript?.language != null) transcript!.language!,
+      // The legacy player assigns its configured input language to original
+      // lyrics, even when the source did not specify one.
+      if (!net && activeSubtitle && subtitle.language?.trim().isNotEmpty == true)
+        subtitle.language!.trim(),
     };
     final resume = _resume();
     final only = source?.source.isDownloadOnly == true;
@@ -527,6 +572,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           source != null &&
           (_detail != null ||
               (source.source != UnifiedSourceKind.hentaiAsmr &&
+                  source.source != UnifiedSourceKind.japaneseAsmr &&
                   source.source != UnifiedSourceKind.asmr18)) &&
           source.source != UnifiedSourceKind.eroVoice)
         work.age!.trim(),
@@ -591,11 +637,15 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                       [
                         '${_text("Sumber", "Source")}: ${only ? source!.source.label : manual?.label ?? auto}',
                         if (source != null && manual == null && !only) source.source.label,
-                        if (!only &&
-                            (activeSubtitle ||
-                                work.hasSubtitle == true ||
+                        if (source != null &&
+                            !only &&
+                            (transcript != null ||
+                                (!net && (activeSubtitle || work.hasSubtitle == true)) ||
                                 files?.hasSubtitle == true))
-                          [s.subtitleBadge, ...languages].join(' · '),
+                          [
+                            s.subtitleBadge,
+                            ...net ? languages.map(_subtitleLanguage).toSet() : languages,
+                          ].join(' · '),
                       ].join(' · '),
                       style: style.labelLarge,
                     ),
@@ -778,6 +828,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     );
   }
 
+  String _subtitleLanguage(String value) => switch (value.toLowerCase()) {
+    'ja' || '日本語' || 'japanese' => _text('Jepang', 'Japanese'),
+    'id' || 'indonesian' => _text('Indonesia', 'Indonesian'),
+    'en' || 'english' => _text('Inggris', 'English'),
+    _ => value,
+  };
+
   List<Widget> _metadata(Work work) {
     final circle = work.name?.trim() ?? '';
     final voices = (work.vas ?? <Va>[])
@@ -787,6 +844,11 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final tags = (work.tags ?? <Tag>[])
         .map((t) => t.name.trim())
         .where((name) => name.isNotEmpty)
+        .map(
+          (name) => _source?.source == UnifiedSourceKind.japaneseAsmr
+              ? JapaneseAsmrPageParser.tagLabel(name, Localizations.localeOf(context).languageCode)
+              : name,
+        )
         .toSet();
     final description = work.description?.trim() ?? '';
     final release = work.release?.trim() ?? '';

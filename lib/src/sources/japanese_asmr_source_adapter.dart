@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as parser;
 
 import '../models/work.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'japanese_asmr_verified_catalog.dart';
+import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
@@ -29,103 +32,144 @@ class JapaneseAsmrChapter {
 }
 
 class JapaneseAsmrPageParser {
-  const JapaneseAsmrPageParser._();
+  JapaneseAsmrPageParser._(this._raw) : _page = parser.parse(_raw) {
+    LabeledAudioMetadata.removeNonContent(_page.documentElement!);
+  }
 
-  static String? canonicalId(String html) =>
-      SourceHtmlParser.extractCanonicalId(html);
+  final String _raw;
+  final dom.Document _page;
+  late final _body = _page.querySelector('article') ?? _page.body!;
+  static final _clock = RegExp(r'^\d{1,2}:\d{2}:\d{2}$');
 
-  static String title(String html, {String? fallback, String? canonical}) {
-    var value = SourceHtmlParser.extractTitle(html) ?? fallback ?? '';
-    value = SourceHtmlParser.stripTags(value)
-        .replaceFirst(
-          RegExp(
-            r'\s*[\-–—|]\s*Japanese\s+ASMR\s*$',
-            caseSensitive: false,
-          ),
-          '',
-        )
+  // Track names may themselves contain labels such as "Duration:" or "CV:".
+  // They must not set the work duration or turn into performers or tags.
+  late final _credits = _creditContent();
+
+  dom.Element _creditContent() {
+    final content = _body.clone(true);
+    for (final node in content.querySelectorAll('.plyr-chapter-playlist, tr')) {
+      if (node.localName != 'tr' || _clock.hasMatch(node.querySelector('td')?.text.trim() ?? '')) {
+        node.remove();
+      }
+    }
+    return content;
+  }
+
+  late final _lines = _plainLines(
+    _credits.innerHtml
+        .replaceAll(RegExp(r'(?=<(?:p|div|li|tr|h[1-6])\b)'), '\n')
+        .replaceAll(RegExp(r'\s+<a\b'), ' <a')
+        .replaceAll(RegExp(r'</a>\s*<a\b'), '</a>、<a'),
+  ).where(LabeledAudioMetadata.cleanText);
+  late final _code = _lines
+      .map(RegExp(r'^\[(\d{6})\]\[([^\]]+)\]').firstMatch)
+      .whereType<RegExpMatch>()
+      .firstOrNull;
+
+  LabeledAudioMetadata _metadata(String title) => LabeledAudioMetadata.detail(
+    source: 'japaneseasmr',
+    title: title,
+    rows: _lines,
+    summary: _page.querySelector('meta[name="description"]')?.attributes['content'],
+  );
+
+  String? get _canonical =>
+      SourceHtmlParser.extractCanonicalId(_lines.join('\n')) ??
+      SourceHtmlParser.extractCanonicalId(_page.querySelector('title')?.text);
+
+  static String? canonicalId(String html) => JapaneseAsmrPageParser._(html)._canonical;
+
+  static String title(String html, {String? fallback, String? canonical}) =>
+      JapaneseAsmrPageParser._(html)._title(fallback, canonical);
+
+  String _title(String? fallback, String? canonical) {
+    var value =
+        _page.querySelector('meta[property="og:title"]')?.attributes['content'] ??
+        _body.querySelector('h1')?.text ??
+        _page.querySelector('title')?.text ??
+        fallback ??
+        '';
+    value = value
+        .replaceFirst(RegExp(r'^\s*\[\d{6}\]\[[^\]]+\]\s*'), '')
+        .replaceFirst(RegExp(r'\s*[\-–—|]\s*Japanese\s+ASMR\s*$', caseSensitive: false), '')
         .trim();
     if (canonical != null && canonical.isNotEmpty) {
+      final key = SourceHtmlParser.canonicalMatchKey(canonical);
       value = value
-          .replaceAll(
-            RegExp(RegExp.escape(canonical), caseSensitive: false),
-            ' ',
-          )
+          .replaceAllMapped(RegExp(r'\[?\b(?:RJ|BJ|VJ)\d+\b\]?', caseSensitive: false), (match) {
+            final id = match[0]!;
+            return key != null && SourceHtmlParser.canonicalMatchKey(id) == key ? ' ' : id;
+          })
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
     }
-    return value.isEmpty ? (canonical ?? fallback ?? '') : value;
+    return value.isEmpty || !LabeledAudioMetadata.cleanText(value) ? (canonical ?? '') : value;
   }
 
-  static String? circle(String html) {
-    for (final line in _plainLines(html)) {
-      final match = RegExp(r'^\[\d{6}\]\[([^\]]+)\]').firstMatch(line);
-      final value = match?.group(1)?.trim();
-      if (value != null && value.isNotEmpty) return value;
-    }
-    return null;
-  }
+  static String? circle(String html) => JapaneseAsmrPageParser._(html)._code?[2]?.trim();
 
-  static String? releaseDate(String html) {
-    for (final line in _plainLines(html)) {
-      final match = RegExp(r'^\[(\d{2})(\d{2})(\d{2})\]').firstMatch(line);
-      if (match == null) continue;
-      final year = 2000 + int.parse(match.group(1)!);
-      final month = int.parse(match.group(2)!);
-      final day = int.parse(match.group(3)!);
-      if (month < 1 || month > 12 || day < 1 || day > 31) continue;
-      return '${year.toString().padLeft(4, '0')}-'
-          '${month.toString().padLeft(2, '0')}-'
-          '${day.toString().padLeft(2, '0')}';
-    }
-    return null;
-  }
+  static String? releaseDate(String html) => JapaneseAsmrPageParser._(html)._release;
 
-  static List<String> voiceActors(String html) {
-    final lines = _plainLines(html);
-    for (var index = 0; index < lines.length; index++) {
-      final line = lines[index];
-      final match = RegExp(r'^CV\s*:\s*(.*)$', caseSensitive: false)
-          .firstMatch(line);
-      if (match == null) continue;
-      var value = match.group(1)?.trim() ?? '';
-      if (value.isEmpty && index + 1 < lines.length) {
-        value = lines[index + 1].trim();
-      }
-      return value
-          .split(RegExp(r'[,、/]'))
-          .map((item) => item.trim())
-          .where((item) => item.isNotEmpty)
-          .toSet()
-          .toList(growable: false);
-    }
-    return const [];
+  String? get _release => JapaneseAsmrLastKnownGood._releaseFromCode(_code?[1] ?? '');
+
+  static List<String> voiceActors(String html) =>
+      JapaneseAsmrPageParser._(html)._metadata('').vas?.map((va) => va.name).toList() ?? const [];
+
+  static const _aliases = {
+    'Ear Licking': ('耳舐め', 'Menjilat telinga'),
+    'Whispering': ('ささやき', 'Bisikan'),
+    'Healing': ('癒し', 'Relaksasi'),
+  };
+
+  static String tagLabel(String name, String language) {
+    final pair = _aliases[name];
+    if (pair == null) return name;
+    return switch (language) {
+      'ja' => pair.$1,
+      'id' => pair.$2,
+      _ => name,
+    };
   }
 
   static List<String> tags(String html) {
-    final result = <String>{};
-    final anchors = RegExp(
-      r'''<a\b[^>]*href=["'][^"']*/tag/[^"']*["'][^>]*>(.*?)</a>''',
-      caseSensitive: false,
-      dotAll: true,
-    );
-    for (final match in anchors.allMatches(html)) {
-      final value = SourceHtmlParser.stripTags(match.group(1) ?? '').trim();
-      if (value.isNotEmpty) result.add(value);
-    }
-    return result.toList(growable: false);
+    final page = JapaneseAsmrPageParser._(html);
+    return page._tags(page._metadata(''));
   }
 
-  static int? totalDurationSeconds(String html) {
-    final text = SourceHtmlParser.stripTags(
-      html
-          .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-          .replaceAll(RegExp(r'</(?:p|div|li|tr|td|h[1-6])>', caseSensitive: false), '\n'),
-    );
+  List<String> _tags(LabeledAudioMetadata metadata) {
+    final actors = metadata.vas?.map((va) => va.name.toLowerCase()).toSet() ?? const {};
+    final result = <String, String>{};
+    for (final value in [
+      for (final link in _credits.querySelectorAll('a[href*="/tag/"]')) link.text.trim(),
+      ...?metadata.tags?.map((tag) => tag.name),
+    ]) {
+      if (value.isEmpty ||
+          !LabeledAudioMetadata.cleanText(value) ||
+          actors.contains(value.toLowerCase())) {
+        continue;
+      }
+      final name =
+          _aliases.entries
+              .where(
+                (pair) => pair.key.toLowerCase() == value.toLowerCase() || pair.value.$1 == value,
+              )
+              .firstOrNull
+              ?.key ??
+          value;
+      result.putIfAbsent(name.toLowerCase(), () => name);
+    }
+    return result.values.toList(growable: false);
+  }
+
+  static int? totalDurationSeconds(String html) => JapaneseAsmrPageParser._(html)._total;
+
+  int? get _total {
+    final text = _lines.join('\n');
 
     final japanese = RegExp(
-      r'(?:総再生時間|収録時間|再生時間)\s*[:：]?\s*'
-      r'(?:(\d+)\s*時間)?\s*(?:(\d+)\s*分)?\s*(?:(\d+)\s*秒)?',
+      r'^(?:総再生時間|収録時間|再生時間)[ \t:：]*'
+      r'(?:(\d{1,3}) *時間)? *(?:(\d{1,4}) *分)? *(?:(\d{1,4}) *秒)?$',
+      multiLine: true,
     ).firstMatch(text);
     if (japanese != null) {
       final hours = int.tryParse(japanese.group(1) ?? '') ?? 0;
@@ -136,61 +180,77 @@ class JapaneseAsmrPageParser {
     }
 
     final label = RegExp(
-      r'(?:total\s*(?:duration|time)|総再生時間|収録時間)[^0-9]{0,20}'
-      r'((?:\d{1,2}:)?\d{1,2}:\d{2})',
+      r'^(?:total\s*(?:duration|time)|総再生時間|収録時間)[ \t:：]*'
+      r'((?:\d{1,2}:)?\d{1,2}:\d{2})$',
       caseSensitive: false,
+      multiLine: true,
     ).firstMatch(text);
     return label == null ? null : _timestampSeconds(label.group(1)!);
   }
 
-  static List<JapaneseAsmrChapter> chapters(
-    String html, {
-    int? totalDurationSeconds,
-  }) {
-    final lines = _plainLines(html);
-    final raw = <({int start, String title})>[];
-    final seenStarts = <int>{};
+  static List<JapaneseAsmrChapter> chapters(String html, {int? totalDurationSeconds}) =>
+      JapaneseAsmrPageParser._(html)._chapters(totalDurationSeconds);
 
-    for (var index = 0; index < lines.length; index++) {
-      final line = lines[index];
-      final timeMatch = RegExp(r'\b(\d{1,2}:\d{2}:\d{2})\b').firstMatch(line);
-      if (timeMatch == null) continue;
-      final start = _timestampSeconds(timeMatch.group(1)!);
-      if (start == null || !seenStarts.add(start)) continue;
-
-      var title = line.substring(timeMatch.end)
-          .replaceFirst(RegExp(r'^[\s|｜:：\-–—]+'), '')
-          .trim();
-      if (title.isEmpty && index + 1 < lines.length) {
-        final candidate = lines[index + 1].trim();
-        if (!RegExp(r'^\d{1,2}:\d{2}:\d{2}\b').hasMatch(candidate)) {
-          title = candidate;
-        }
+  List<JapaneseAsmrChapter> _chapters(int? total) {
+    final titles = <int, String>{};
+    void add(String time, String label) {
+      final start = _timestampSeconds(time);
+      final title = label.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (start == null ||
+          (total != null && start >= total) ||
+          title.isEmpty ||
+          _clock.hasMatch(title) ||
+          !LabeledAudioMetadata.cleanText(title)) {
+        return;
       }
-      title = title
-          .replaceAll(RegExp(r'\s+'), ' ')
-          .replaceFirst(RegExp(r'^[|｜]+'), '')
-          .trim();
-      if (title.isEmpty) title = 'Track ${raw.length + 1}';
-      raw.add((start: start, title: title));
+      titles.putIfAbsent(start, () => title);
     }
 
-    raw.sort((a, b) => a.start.compareTo(b.start));
+    for (final row in _body.querySelectorAll('tr')) {
+      final cells = row.querySelectorAll('td');
+      if (cells.length >= 2 && _clock.hasMatch(cells.first.text.trim())) {
+        add(cells.first.text.trim(), cells[1].text);
+      }
+    }
+    for (final list in _body.querySelectorAll('.plyr-chapter-playlist')) {
+      for (final link in list.querySelectorAll('a')) {
+        final next = link.nextElementSibling;
+        if (_clock.hasMatch(link.text.trim()) && next?.localName == 'a') {
+          add(link.text.trim(), next!.text);
+        }
+      }
+      for (final line in _plainLines(list.innerHtml)) {
+        final match = RegExp(r'^(\d{1,2}:\d{2}:\d{2})[\s|｜:：–—-]+(.+)$').firstMatch(line);
+        if (match != null && !RegExp(r'\d+:\d{2}:\d{2}').hasMatch(match[2]!)) {
+          add(match[1]!, match[2]!);
+        }
+      }
+    }
+    if (titles.isEmpty) return const [];
+
+    // Progress used the rank of every raw clock, even those in scripts.
+    // Preserve those IDs, but never use rejected clocks as boundaries.
+    final legacyClock = RegExp(r'\b(\d{1,2}:\d{2}:\d{2})\b');
+    final slots =
+        _plainLines(_raw)
+            .map((line) => legacyClock.firstMatch(line)?[1])
+            .whereType<String>()
+            .map(_timestampSeconds)
+            .whereType<int>()
+            .toSet()
+            .toList()
+          ..sort();
+    final ids = {for (final (i, start) in slots.indexed) start: i + 1};
+    final starts = titles.keys.toList()..sort();
     final result = <JapaneseAsmrChapter>[];
-    for (var index = 0; index < raw.length; index++) {
-      final current = raw[index];
-      final nextStart = index + 1 < raw.length ? raw[index + 1].start : null;
-      final end = nextStart ??
-          (totalDurationSeconds != null &&
-                  totalDurationSeconds > current.start
-              ? totalDurationSeconds
-              : null);
+    for (final (index, start) in starts.indexed) {
+      final id = ids.putIfAbsent(start, () => ids.length + 1);
       result.add(
         JapaneseAsmrChapter(
-          id: 'chapter-${index + 1}',
-          title: current.title,
-          startSeconds: current.start,
-          endSeconds: end,
+          id: 'chapter-$id',
+          title: titles[start]!,
+          startSeconds: start,
+          endSeconds: index + 1 < starts.length ? starts[index + 1] : total,
         ),
       );
     }
@@ -242,8 +302,15 @@ class JapaneseAsmrPageParser {
         );
     return separated
         .split('\n')
-        .map(SourceHtmlParser.stripTags)
-        .map((line) => line.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .map((line) {
+          try {
+            return SourceHtmlParser.stripTags(line);
+          } on RangeError {
+            // The legacy ID scan still sees raw scripts, including invalid
+            // character references. Never lose the playlist to a broken row.
+            return '';
+          }
+        })
         .where((line) => line.isNotEmpty)
         .toList(growable: false);
   }
@@ -286,7 +353,12 @@ class JapaneseAsmrGatewayParser {
     ).firstMatch(markdown)?.group(1);
   }
 
-  static String normalizeDetail(String markdown) {
+  static String normalizeDetail(String raw) {
+    // Do not promote script or navigation text to visible credit/player rows
+    // before the normal detail parser has a chance to remove it.
+    final body = dom.Element.tag('div')..innerHtml = raw;
+    LabeledAudioMetadata.removeNonContent(body);
+    final markdown = body.text;
     final out = StringBuffer();
 
     final title = RegExp(
@@ -326,11 +398,11 @@ class JapaneseAsmrGatewayParser {
     );
     for (final match in chapters.allMatches(markdown)) {
       out.writeln(
-        '<p>${match.group(1)} ${_escapeHtml(match.group(2) ?? '')}</p>',
+        '<p class="plyr-chapter-playlist">${match.group(1)} ${_escapeHtml(match.group(2) ?? '')}</p>',
       );
     }
 
-    out.writeln(markdown);
+    out.writeln(raw);
     return out.toString();
   }
 
@@ -457,6 +529,7 @@ class JapaneseAsmrLastKnownGood {
     if (yearPart == null || month == null || day == null) return null;
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;
     final year = 2000 + yearPart;
+    if (DateTime.utc(year, month, day).month != month) return null;
     return '${year.toString().padLeft(4, '0')}-'
         '${month.toString().padLeft(2, '0')}-'
         '${day.toString().padLeft(2, '0')}';
@@ -644,30 +717,17 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
     final html = await _getSourceText(ref.detailUrl);
     final pageUri = Uri.parse(ref.detailUrl);
-    final canonical = ref.canonicalId ?? JapaneseAsmrPageParser.canonicalId(html);
-    final parsedTitle = JapaneseAsmrPageParser.title(
-      html,
-      fallback: ref.title ?? ref.localId,
-      canonical: canonical,
-    );
+    final page = JapaneseAsmrPageParser._(html);
+    final canonical = ref.canonicalId ?? page._canonical;
+    final parsedTitle = page._title(ref.title ?? ref.localId, canonical);
+    final metadata = page._metadata(parsedTitle);
     final cover =
-        SourceHtmlParser.extractFirstImage(html, base: pageUri) ?? ref.coverUrl;
-    final totalDuration = JapaneseAsmrPageParser.totalDurationSeconds(html);
-    final circle = JapaneseAsmrPageParser.circle(html) ?? ref.circle;
-    final vas = JapaneseAsmrPageParser.voiceActors(html)
+        SourceHtmlParser.extractFirstImage(page._page.outerHtml, base: pageUri) ?? ref.coverUrl;
+    final tags = page
+        ._tags(metadata)
         .map(
-          (name) => Va(
-            id: 'japaneseasmr-va:${SourceHtmlParser.stableNegativeId(name).abs()}',
-            name: name,
-          ),
-        )
-        .toList(growable: false);
-    final tags = JapaneseAsmrPageParser.tags(html)
-        .map(
-          (name) => Tag(
-            id: SourceHtmlParser.stableNegativeId('japaneseasmr-tag:$name'),
-            name: name,
-          ),
+          (name) =>
+              Tag(id: SourceHtmlParser.stableNegativeId('japaneseasmr-tag:$name'), name: name),
         )
         .toList(growable: false);
 
@@ -676,13 +736,14 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
         'japaneseasmr:${canonical ?? ref.localId}',
       ),
       title: parsedTitle,
-      name: circle,
-      vas: vas.isEmpty ? null : vas,
+      name: page._code?[2]?.trim() ?? metadata.circle ?? ref.circle,
+      vas: metadata.vas,
       tags: tags.isEmpty ? null : tags,
-      release: JapaneseAsmrPageParser.releaseDate(html),
-      duration: totalDuration ?? ref.durationSeconds,
+      age: metadata.age,
+      release: page._release ?? metadata.release,
+      duration: page._total ?? metadata.duration ?? ref.durationSeconds,
       images: cover == null ? null : <String>[cover],
-      description: SourceHtmlParser.extractMetaContent(html, 'description'),
+      description: metadata.description,
       sourceUrl: ref.detailUrl,
       sourceId: canonical,
     );
@@ -692,16 +753,17 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
     final html = await _getSourceText(ref.detailUrl);
     final pageUri = Uri.parse(ref.detailUrl);
-    final totalDuration = JapaneseAsmrPageParser.totalDurationSeconds(html);
-    final chapters = JapaneseAsmrPageParser.chapters(
-      html,
-      totalDurationSeconds: totalDuration,
+    final page = JapaneseAsmrPageParser._(html);
+    final totalDuration = page._total ?? page._metadata('').duration ?? ref.durationSeconds;
+    final chapters = page._chapters(totalDuration);
+    final key = SourceHtmlParser.canonicalMatchKey(
+      ref.canonicalId ?? page._canonical ?? ref.localId,
     );
-    final media = await _resolveMedia(html, pageUri);
+    final media = await _resolveMedia(page, pageUri, key);
     if (media == null) return const [];
 
     final headers = <String, String>{
-      'Referer': ref.detailUrl,
+      'Referer': _publicPage(pageUri),
       'Origin': baseUrl,
       'User-Agent': _userAgent,
     };
@@ -711,7 +773,9 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     if (chapters.isEmpty) {
       return <dynamic>[
         <String, dynamic>{
-          'title': SourceHtmlParser.basenameFromUrl(media, 0),
+          'title': _looksHls(media)
+              ? page._title(ref.title ?? ref.localId, ref.canonicalId)
+              : SourceHtmlParser.basenameFromUrl(media, 0),
           'type': 'audio',
           'hash': mediaHash,
           'sourceTrackId': 'full',
@@ -738,28 +802,52 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     }).toList(growable: false);
   }
 
-  Future<String?> _resolveMedia(String html, Uri pageUri) async {
-    final directCandidates = SourceHtmlParser.extractPlayableUrls(
-      html,
-      base: pageUri,
-    );
-    final direct = await _firstReachable(directCandidates, pageUri);
+  static String _publicPage(Uri uri) => '${uri.origin}${uri.path}';
+
+  // Only the provider and its bundled catalog's media origin may receive
+  // player headers. A successful HEAD on an unrelated ad is not proof.
+  static bool _playerOrigin(String url) {
+    final uri = Uri.tryParse(url);
+    return uri != null &&
+        uri.scheme == 'https' &&
+        uri.userInfo.isEmpty &&
+        uri.host.isNotEmpty &&
+        const {
+          baseUrl,
+          'https://www.japaneseasmr.com',
+          'https://v.weeab0o.xyz',
+        }.contains(uri.origin);
+  }
+
+  Future<String?> _resolveMedia(JapaneseAsmrPageParser page, Uri pageUri, String? code) async {
+    final candidates = SourceHtmlParser.extractPlayableUrls(page._body.innerHtml, base: pageUri);
+    final direct = await _firstReachable(candidates, pageUri, code);
     if (direct != null) return direct;
+
+    // Some players keep the work URL in a script. Accept only the catalog
+    // media URL for this exact work there, never another work or an ad.
+    if (code != null) {
+      final urls = SourceHtmlParser.extractPlayableUrls(page._raw).where((url) {
+        final path = url.split('?').first;
+        return RegExp(r'^https://v\.weeab0o\.xyz/RJ\d+\.m3u8$').hasMatch(path) &&
+            SourceHtmlParser.canonicalMatchKey(path) == code &&
+            !candidates.contains(url);
+      });
+      final stream = await _firstReachable(urls, pageUri, code);
+      if (stream != null) return stream;
+    }
 
     // Player 1 / Player 2 are commonly embedded documents. Preserve DOM order
     // so the first usable player wins, and only continue when it cannot resolve.
-    for (final playerUrl
-        in JapaneseAsmrPageParser.embeddedPlayerUrls(html, pageUri)) {
+    for (final playerUrl in JapaneseAsmrPageParser.embeddedPlayerUrls(page._raw, pageUri)) {
+      if (!_playerOrigin(playerUrl)) continue;
       try {
-        final playerHtml = await _getHtml(
-          playerUrl,
-          referer: pageUri.toString(),
-        );
+        final playerHtml = await _getHtml(playerUrl, referer: _publicPage(pageUri));
         final candidates = SourceHtmlParser.extractPlayableUrls(
           playerHtml,
           base: Uri.parse(playerUrl),
         );
-        final resolved = await _firstReachable(candidates, Uri.parse(playerUrl));
+        final resolved = await _firstReachable(candidates, Uri.parse(playerUrl), code);
         if (resolved != null) return resolved;
       } catch (_) {
         continue;
@@ -768,14 +856,14 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     return null;
   }
 
-  Future<String?> _firstReachable(
-    List<String> candidates,
-    Uri referer,
-  ) async {
+  Future<String?> _firstReachable(Iterable<String> candidates, Uri referer, String? code) async {
     if (candidates.isEmpty) return null;
     final direct = candidates.where((url) => !_looksHls(url));
     final hls = candidates.where(_looksHls);
     for (final candidate in <String>[...direct, ...hls]) {
+      if (!_playerOrigin(candidate)) continue;
+      final mediaCode = SourceHtmlParser.canonicalMatchKey(Uri.parse(candidate).path);
+      if (code != null && mediaCode != null && mediaCode != code) continue;
       if (await _probe(candidate, referer)) return candidate;
     }
     return null;
@@ -783,7 +871,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
 
   Future<bool> _probe(String url, Uri referer) async {
     final headers = <String, String>{
-      'Referer': referer.toString(),
+      'Referer': _publicPage(referer),
       'Origin': baseUrl,
       'User-Agent': _userAgent,
     };
@@ -794,26 +882,28 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
           options: Options(
             responseType: ResponseType.plain,
             headers: headers,
+            followRedirects: false,
             sendTimeout: const Duration(seconds: 8),
             receiveTimeout: const Duration(seconds: 8),
             validateStatus: (status) =>
                 status != null && status >= 200 && status < 400,
           ),
         );
-        return (response.data ?? '').contains('#EXTM3U');
+        return response.statusCode! < 300 && (response.data ?? '').contains('#EXTM3U');
       }
 
       final response = await _client.head<void>(
         url,
         options: Options(
           headers: headers,
+          followRedirects: false,
           sendTimeout: const Duration(seconds: 8),
           receiveTimeout: const Duration(seconds: 8),
           validateStatus: (status) =>
               status != null && status >= 200 && status < 400,
         ),
       );
-      return response.statusCode != null;
+      return response.statusCode! < 300;
     } catch (_) {
       // A resolver probe is advisory. The Android native player may still
       // reach a media host that Dio cannot (different redirect/CDN/network
@@ -865,16 +955,18 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
   }
 
   Future<String> _getSourceText(String url) async {
+    if (!_playerOrigin(url) || !_isDetailUrl(Uri.parse(url))) {
+      throw const FormatException('Invalid JapaneseASMR detail origin');
+    }
+    url = _publicPage(Uri.parse(url));
     try {
       final direct = await _getHtml(url);
-      final canonical = JapaneseAsmrPageParser.canonicalId(direct);
-      final hasWorkSignals = canonical != null ||
+      final canonical = SourceHtmlParser.extractCanonicalId(direct);
+      final hasWorkSignals =
+          canonical != null ||
           direct.contains('work_title_jp') ||
           direct.contains('plyr-chapter-playlist') ||
-          SourceHtmlParser.extractPlayableUrls(
-            direct,
-            base: Uri.tryParse(url),
-          ).isNotEmpty;
+          SourceHtmlParser.extractPlayableUrls(direct, base: Uri.tryParse(url)).isNotEmpty;
       if (hasWorkSignals) return direct;
     } catch (_) {
       // Fall through to the read-only gateway.
@@ -931,12 +1023,9 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
       url,
       options: Options(
         responseType: ResponseType.plain,
-        headers: <String, String>{
-          'Referer': referer ?? '$baseUrl/',
-          'User-Agent': _userAgent,
-        },
-        validateStatus: (status) =>
-            status != null && status >= 200 && status < 400,
+        followRedirects: false,
+        headers: <String, String>{'Referer': referer ?? '$baseUrl/', 'User-Agent': _userAgent},
+        validateStatus: (status) => status != null && status >= 200 && status < 300,
       ),
     );
     return response.data ?? '';

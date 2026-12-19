@@ -28,31 +28,32 @@ class SourceSubtitleService {
 
   final Dio _dio;
 
-  Future<SourceSubtitleResult?> load(AudioTrack track) async {
+  Future<SourceSubtitleResult?> load(AudioTrack track, {CancelToken? cancelToken}) async {
     if (track.sourceKey != UnifiedSourceKind.asmrHentaiNet.id) {
       return null;
     }
 
-    final workId = track.sourceWorkId?.trim();
+    // Restored history can use a whole detail URL as its local identity.
+    // Only the public work and media IDs belong in a transcript request.
+    final localId = track.sourceWorkId?.trim() ?? '';
+    final uri = Uri.tryParse(localId);
+    final workId = uri != null && uri.hasScheme
+        ? uri.pathSegments.where((part) => part.isNotEmpty).lastOrNull ?? ''
+        : localId;
     final mediaId = track.sourceTrackId?.trim();
-    if (workId == null ||
-        workId.isEmpty ||
+    if (!RegExp(r'^RJ\d{1,10}$', caseSensitive: false).hasMatch(workId) ||
         mediaId == null ||
-        mediaId.isEmpty) {
+        !AsmrHentaiApiParser.validMediaId(mediaId)) {
       return null;
     }
 
     final response = await _dio.post<List<int>>(
       '${AsmrHentaiNetSourceAdapter.apiBaseUrl}/Core/Transcript',
-      data: AsmrHentaiApiCodec.encode(
-        <String, dynamic>{
-          'a': 'ja',
-          'b': workId,
-          'c': mediaId,
-        },
-      ),
+      cancelToken: cancelToken,
+      data: AsmrHentaiApiCodec.encode(<String, dynamic>{'a': 'ja', 'b': workId, 'c': mediaId}),
       options: Options(
         responseType: ResponseType.bytes,
+        followRedirects: false,
         headers: const <String, String>{
           'Content-Type': 'f/s',
           'Accept-Language': '',
@@ -70,7 +71,7 @@ class SourceSubtitleService {
 
     return parseAsmrHentaiTranscript(
       Map<String, dynamic>.from(decoded),
-      track: track,
+      track: track.copyWith(sourceWorkId: workId, sourceTrackId: mediaId),
     );
   }
 
@@ -88,14 +89,15 @@ class SourceSubtitleService {
       final seconds = entry['a'] is num
           ? (entry['a'] as num).toDouble()
           : double.tryParse(entry['a']?.toString() ?? '');
-      final text = entry['b']?.toString().trim() ?? '';
-      if (seconds == null || seconds < 0 || text.isEmpty) continue;
-      points.add(
-        (
-          start: Duration(milliseconds: (seconds * 1000).round()),
-          text: text,
-        ),
-      );
+      final text = entry['b'];
+      if (seconds == null ||
+          !seconds.isFinite ||
+          seconds < 0 ||
+          text is! String ||
+          text.trim().isEmpty) {
+        continue;
+      }
+      points.add((start: Duration(milliseconds: (seconds * 1000).round()), text: text.trim()));
     }
     if (points.isEmpty) return null;
 

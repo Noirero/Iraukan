@@ -24,10 +24,14 @@ import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/file_name_translation_service.dart';
 import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
 import 'package:kikoeru_flutter/src/services/log_service.dart';
+import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/services/subtitle_language_settings.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_preferences.dart';
@@ -268,6 +272,8 @@ void main() {
     Work w, {
     Backend? backend,
     UnifiedSourceAdapter? adapter,
+    UnifiedSourceAdapter? mirror,
+    SourceSubtitleService? subtitles,
     _Playback? playback,
     _Queue? queue,
     FileNameTranslator? translator,
@@ -309,8 +315,11 @@ void main() {
           positionProvider.overrideWith((ref) => const Stream.empty()),
           durationProvider.overrideWith((ref) => const Stream.empty()),
           currentTimedSubtitleProvider.overrideWithValue(null),
+          sourceSubtitleServiceProvider.overrideWithValue(
+            subtitles ?? SourceSubtitleService(dio: netClient()),
+          ),
           unifiedSourceServiceProvider.overrideWithValue(
-            Sources(adapters: [adapter ?? a, b], registry: registry),
+            Sources(adapters: [adapter ?? a, mirror ?? b], registry: registry),
           ),
         ],
         child: MaterialApp(
@@ -344,6 +353,185 @@ void main() {
     register(work, [kind]);
     a = Adapter(kind);
   }
+
+  void detailSources(List<UnifiedSourceRef> sources) {
+    registry.clear();
+    registry.register(UnifiedWorkBundle(work: work, canonicalKey: 'id:RJ123456', sources: sources));
+  }
+
+  testWidgets('JapaneseASMR and ASMR Hentai resume by saved ID and share only local Mark', (
+    t,
+  ) async {
+    detailSources([japaneseRef, netRef]);
+    final playback = _Playback();
+    var calls = 0;
+    for (final (source, id, length) in [(japaneseRef, 'chapter-3', 240), (netRef, 'a_nk0', 180)]) {
+      await TrackPlaybackProgressStore.instance.save(
+        AudioTrack(
+          id: 'old:$id',
+          title: 'Old name',
+          url: 'https://media.invalid/old',
+          sourceKey: source.source.id,
+          sourceWorkId: source.localId,
+          sourceTrackId: id,
+        ),
+        Duration(seconds: length ~/ 4),
+        duration: Duration(seconds: length),
+      );
+    }
+    await show(
+      t,
+      work,
+      onApi: () => calls++,
+      playback: playback,
+      adapter: JapaneseAsmrSourceAdapter(dio: fixtureClient(japanesePage)),
+      mirror: AsmrHentaiNetSourceAdapter(dio: netClient()),
+      subtitles: SourceSubtitleService(
+        dio: netClient(transcript: (id) async => id == 'a_nk0' ? netTranscript : {'b': []}),
+      ),
+    );
+    await t.pumpAndSettle();
+    void controls() {
+      expect(find.byTooltip('Unduh file'), findsNothing);
+      expect(find.byIcon(Icons.download_outlined), findsNothing);
+      expect(find.textContaining(RegExp('HLS|Chapter|offset|m3u8|hostname|GMT')), findsNothing);
+      expect(find.text('Terakhir 25%'), findsOneWidget);
+      for (final label in ['Favorit', 'Beri rating', 'Koleksi', 'Resource Files', 'Trans']) {
+        expect(find.text(label), findsOneWidget);
+      }
+    }
+
+    controls();
+    expect(find.text('Circle: Studio A  |  Pengisi suara: Nara'), findsOneWidget);
+    expect(find.text('12:30  ·  R15'), findsOneWidget);
+    expect(find.text('Tanggal rilis: 2026-09-10'), findsOneWidget);
+    await t.tap(find.text('Tag (4)'));
+    await t.pumpAndSettle();
+    for (final label in ['Menjilat telinga', 'Bisikan', 'Relaksasi', 'Ear Cleaning']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.text('Nara'), findsNothing);
+    await t.tap(find.text('Lanjutkan mendengarkan\nGarden · 01:00'));
+    await t.pumpAndSettle();
+    expect(playback.position, const Duration(minutes: 1));
+    expect(playback.currentTrack!.sourceTrackId, 'chapter-3');
+    expect(playback.currentTrack!.startOffset, const Duration(minutes: 4));
+    expect(playback.currentTrack!.playbackHeaders['Referer'], japaneseRef.detailUrl);
+    await t.tap(find.byIcon(Icons.bookmark_border));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Ditandai'));
+    await t.pump();
+    await t.tap(find.text('Konfirmasi'));
+    await t.pumpAndSettle();
+    await choose(t, netRef.source.label);
+    await t.pumpAndSettle();
+    controls();
+    expect(find.byTooltip('Mark · Ditandai'), findsOneWidget);
+    expect(find.text('Circle: Studio B  |  Pengisi suara: Nara, Aoi'), findsOneWidget);
+    expect(find.text('06:00  ·  R15'), findsOneWidget);
+    expect(find.textContaining('Subtitle · Jepang'), findsOneWidget);
+    expect(find.text('Tanggal rilis: 2026-09-08'), findsOneWidget);
+    expect(find.byTooltip('Putar a_nk0'), findsOneWidget);
+    expect(find.textContaining('The rain falls'), findsNothing);
+    await t.tap(find.text('Deskripsi'));
+    await t.pumpAndSettle();
+    expect(find.text((netInfo['g'] as String).split('<br>').last), findsOneWidget);
+    await t.tap(find.text('Deskripsi'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('The rain falls'), findsNothing);
+    await t.tap(find.text('Lanjutkan mendengarkan\na_nk0 · 00:45'));
+    await t.pumpAndSettle();
+    expect(playback.position, const Duration(seconds: 45));
+    expect(playback.currentTrack!.sourceTrackId, 'a_nk0');
+    expect(playback.currentTrack!.url, endsWith('/RJ123456/a_nk0.opus'));
+    await choose(t, second.label);
+    expect(find.textContaining('Subtitle'), findsNothing);
+    expect(find.byTooltip('Mark · Ditandai'), findsOneWidget);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), second);
+    expect(calls, 0);
+  });
+
+  testWidgets('JapaneseASMR does not restore contaminated history or assumed ratings', (t) async {
+    detailSources([japaneseRef]);
+    await show(
+      t,
+      work.copyWith(
+        age: 'R18',
+        description: 'window.location.hostname',
+        tags: const [Tag(id: 1, name: 'Promo')],
+      ),
+      adapter: JapaneseAsmrSourceAdapter(
+        dio: fixtureClient('''
+        <title>Rain [RJ123456]</title>
+        <audio src="https://v.weeab0o.xyz/real.mp3"></audio>
+      '''),
+      ),
+      mirror: AsmrHentaiNetSourceAdapter(dio: netClient()),
+    );
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Putar real.mp3'), findsOneWidget);
+    expect(
+      find.textContaining(RegExp('R18|Deskripsi|Tag \\(|hostname|Promo|Subtitle')),
+      findsNothing,
+    );
+    expect(find.byTooltip('Unduh file'), findsNothing);
+  });
+
+  testWidgets('ASMR Hentai ignores catalog flags, preferences and empty transcripts', (t) async {
+    detailSources([netRef]);
+    final settings = SubtitleLanguageSettings.instance;
+    await settings.setSourceLanguage('en');
+    addTearDown(() => settings.setSourceLanguage('auto'));
+    await show(
+      t,
+      work.copyWith(hasSubtitle: true),
+      adapter: AsmrHentaiNetSourceAdapter(dio: netClient()),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('Subtitle'), findsNothing);
+    expect(find.byTooltip('Putar Dusk'), findsOneWidget);
+    expect(settings.sourceLanguage, 'en');
+  });
+
+  testWidgets('ASMR Hentai shows a transcript without guessing an undeclared language', (t) async {
+    detailSources([netRef]);
+    await show(
+      t,
+      work,
+      adapter: AsmrHentaiNetSourceAdapter(dio: netClient(info: {...netInfo, 'g': 'Rain.'})),
+      subtitles: SourceSubtitleService(dio: netClient(transcript: (_) async => netTranscript)),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('Sumber: Otomatis · ASMR Hentai · Subtitle'), findsOneWidget);
+  });
+
+  testWidgets('late ASMR Hentai transcripts cannot attach to JapaneseASMR', (t) async {
+    detailSources([japaneseRef, netRef]);
+    final pending = Completer<Map<String, Object>>();
+    var requested = false;
+    await show(
+      t,
+      work,
+      adapter: JapaneseAsmrSourceAdapter(dio: fixtureClient(japanesePage)),
+      mirror: AsmrHentaiNetSourceAdapter(dio: netClient()),
+      subtitles: SourceSubtitleService(
+        dio: netClient(
+          transcript: (_) {
+            requested = true;
+            return pending.future;
+          },
+        ),
+      ),
+    );
+    await choose(t, netRef.source.label);
+    await t.pumpAndSettle();
+    expect(requested, isTrue);
+    await choose(t, second.label);
+    pending.complete(netTranscript);
+    await t.pumpAndSettle();
+    expect(find.textContaining('Subtitle'), findsNothing);
+    expect(find.byTooltip('Putar Rain'), findsOneWidget);
+  });
 
   testWidgets('HentaiASMR keeps the original queue file for a named track', (
     t,
@@ -584,7 +772,7 @@ void main() {
         BoxFit.contain,
       );
       expect(t.widget<Text>(find.text(title.trim())).style!.fontSize, 16);
-      expect(find.textContaining('Subtitle · 日本語'), findsOneWidget);
+      expect(find.textContaining('Subtitle · Japanese'), findsOneWidget);
       expect(find.textContaining('★ 4.5  ·  ¥400  ·  70 sold'), findsOneWidget);
       expect(
         find.text('Circle: Circle One  |  Voice Actors: Performer'),
