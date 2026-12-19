@@ -26,6 +26,8 @@ import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
+import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_preferences.dart';
@@ -34,6 +36,8 @@ import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'fixtures/detail_pages.dart';
 
 const one = UnifiedSourceKind.asmrOne;
 const second = UnifiedSourceKind.japaneseAsmr;
@@ -263,6 +267,7 @@ void main() {
     WidgetTester t,
     Work w, {
     Backend? backend,
+    UnifiedSourceAdapter? adapter,
     _Playback? playback,
     _Queue? queue,
     FileNameTranslator? translator,
@@ -305,7 +310,7 @@ void main() {
           durationProvider.overrideWith((ref) => const Stream.empty()),
           currentTimedSubtitleProvider.overrideWithValue(null),
           unifiedSourceServiceProvider.overrideWithValue(
-            Sources(adapters: [a, b], registry: registry),
+            Sources(adapters: [adapter ?? a, b], registry: registry),
           ),
         ],
         child: MaterialApp(
@@ -339,6 +344,140 @@ void main() {
     register(work, [kind]);
     a = Adapter(kind);
   }
+
+  testWidgets('HentaiASMR keeps the original queue file for a named track', (
+    t,
+  ) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    final queue = _Queue();
+    addTearDown(queue.changes.close);
+    final playback = _Playback();
+    await show(
+      t,
+      work.copyWith(description: 'RJ123456: Rain & Wind'),
+      queue: queue,
+      playback: playback,
+      adapter: HentaiAsmrSourceAdapter(dio: fixtureClient(directPage)),
+    );
+    expect(find.text('Rain & Wind'), findsOneWidget);
+    expect(find.text('Deskripsi'), findsNothing);
+    expect(find.text('1:32:16  ·  R18'), findsOneWidget);
+    expect(find.text('04:18'), findsOneWidget);
+    expect(find.text('Belum diunduh'), findsNWidgets(3));
+    await t.tap(find.byTooltip('Putar Rainfall'));
+    await t.pump();
+    expect(playback.currentTrack!.url, endsWith('/audio/2.mp3'));
+    expect(playback.currentTrack!.playbackHeaders, isEmpty);
+    await t.tap(find.byTooltip('Unduh file'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Pilih Semua'));
+    await t.pump();
+    await t.tap(find.widgetWithText(CheckboxListTile, '2.mp3'));
+    await t.pump();
+    await t.tap(find.text('Unduh (1)'));
+    await t.pumpAndSettle();
+    expect(queue.queued.single, '123456:HentaiASMR/2.mp3');
+    final key = queue.keys.values.single;
+    queue.paths[key] = '/download/2.mp3';
+    for (final (status, label) in [
+      (DownloadStatus.pending, 'Menunggu'),
+      (DownloadStatus.downloading, 'Mengunduh · 25%'),
+      (DownloadStatus.failed, 'Coba unduh lagi'),
+      (DownloadStatus.completed, 'Tersedia offline'),
+    ]) {
+      queue.emit(status);
+      await t.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.widgetWithText(Card, 'Rainfall'),
+          matching: find.text(label),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Belum diunduh'), findsNWidgets(2));
+      if (status == DownloadStatus.failed) {
+        await t.tap(find.text(label));
+        await t.pumpAndSettle();
+        expect(queue.queued, hasLength(2));
+        expect(queue.queued.last, queue.queued.first);
+        expect(queue.keys.values.single, key);
+      }
+    }
+    await t.tap(find.byTooltip('Putar Rainfall'));
+    await t.pump();
+    expect(playback.currentTrack!.url, 'file:///download/2.mp3');
+    expect(playback.currentTrack!.sourceTrackId, 'hentai_asmr:123456:1');
+  });
+
+  testWidgets('HentaiASMR hides assumed rating and unavailable downloads', (
+    t,
+  ) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    await show(
+      t,
+      work.copyWith(age: 'R18'),
+      adapter: HentaiAsmrSourceAdapter(
+        dio: fixtureClient(
+          '<h1>Rain</h1><audio src="/1.mp3?token=bad"></audio>',
+        ),
+      ),
+    );
+    expect(find.text('Rain'), findsOneWidget);
+    expect(find.textContaining('R18'), findsNothing);
+    expect(find.byTooltip('Unduh file'), findsNothing);
+  });
+
+  testWidgets('ASMR+18 renders parsed chapters and resumes without downloads', (
+    t,
+  ) async {
+    only(UnifiedSourceKind.asmr18);
+    final playback = _Playback();
+    await TrackPlaybackProgressStore.instance.save(
+      const AudioTrack(
+        id: 'saved',
+        title: 'old',
+        url: 'https://media.invalid/old',
+        sourceKey: 'asmr18',
+        sourceWorkId: '123456',
+        sourceTrackId: 'chapter-4',
+      ),
+      const Duration(seconds: 45),
+      duration: const Duration(minutes: 3),
+    );
+    await show(
+      t,
+      work,
+      playback: playback,
+      adapter: Asmr18SourceAdapter(dio: fixtureClient(chapterPage)),
+    );
+    expect(
+      find.text('Circle: Studio A  |  Pengisi suara: Nara'),
+      findsOneWidget,
+    );
+    expect(find.text('Tanggal rilis: 2026-09-18'), findsOneWidget);
+    expect(find.text('15:00  ·  全年齢'), findsOneWidget);
+    expect(find.byTooltip('Unduh file'), findsNothing);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
+    expect(find.text('Belum diunduh'), findsNothing);
+    expect(
+      find.textContaining(RegExp('HLS|offset|m3u8', caseSensitive: false)),
+      findsNothing,
+    );
+    expect(find.byTooltip('Putar 02 Rain'), findsOneWidget);
+    expect(find.byTooltip('Putar EX'), findsOneWidget);
+    expect(find.text('Terakhir 25%'), findsOneWidget);
+    await t.tap(find.text('Lanjutkan mendengarkan\n06-β · 00:45'));
+    await t.pump();
+    expect(playback.currentTrack!.sourceTrackId, 'chapter-4');
+    expect(playback.currentTrack!.startOffset, const Duration(minutes: 10));
+    expect(playback.position, const Duration(seconds: 45));
+    await t.tap(find.text('Tag (3)'));
+    await t.pumpAndSettle();
+    expect(find.text('Stereo'), findsOneWidget);
+    await t.tap(find.text('Deskripsi'));
+    await t.pumpAndSettle();
+    expect(find.text('A quiet evening.'), findsOneWidget);
+  });
 
   testWidgets(
     'Mark is local, survives mirrors and opening history after restart',

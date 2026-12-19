@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
+import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
@@ -290,31 +291,81 @@ class HentaiAsmrSourceAdapter
     final title = _cleanDetailTitle(rawTitle, canonical);
     final cover =
         SourceHtmlParser.extractFirstImage(html, base: base) ?? ref.coverUrl;
-    final audioUrls = SourceHtmlParser.extractAudioUrls(html, base: base);
+    final metadata = LabeledAudioMetadata(html, source: kind.id);
+    final description = metadata.description;
+    final repeatedTitle =
+        description != null &&
+        _cleanDetailTitle(description, canonical).toLowerCase() == title.toLowerCase();
 
     return Work(
-      id: SourceHtmlParser.stableNegativeId(
-        'hentai:${canonical ?? ref.localId}',
-      ),
+      id: SourceHtmlParser.stableNegativeId('hentai:${canonical ?? ref.localId}'),
       title: title,
-      age: 'R18',
-      duration: ref.durationSeconds,
+      name: metadata.circle ?? ref.circle,
+      vas: metadata.vas,
+      tags: metadata.tags,
+      release: metadata.release,
+      age: metadata.age,
+      duration: metadata.duration ?? ref.durationSeconds,
       images: cover == null ? null : [cover],
       sourceUrl: ref.detailUrl,
       sourceId: canonical,
-      description: SourceHtmlParser.extractMetaContent(html, 'description'),
-      children: audioUrls
-          .asMap()
-          .entries
-          .map(
-            (entry) => AudioFile(
-              title: SourceHtmlParser.basenameFromUrl(entry.value, entry.key),
-              type: 'audio',
-              mediaDownloadUrl: entry.value,
-            ),
-          )
-          .toList(growable: false),
+      description: repeatedTitle ? null : description,
+      children: _audioFiles(html, base),
     );
+  }
+
+  List<AudioFile> _audioFiles(String html, Uri base) {
+    // Preserve the URL extractor's order: the existing playback IDs use it.
+    final urls = SourceHtmlParser.extractAudioUrls(html, base: base);
+    final titles = <String, String>{};
+    final durations = <String, int>{};
+    final elements = RegExp(
+      r'<a\b([^>]*)>(.*?)</a>|<(?:audio|source)\b([^>]*)>',
+      caseSensitive: false,
+      dotAll: true,
+    );
+    final attributes = RegExp(
+      r'''(?:^|\s)(href|src|data-title|title|data-duration)\s*=\s*(['"])(.*?)\2''',
+      caseSensitive: false,
+      dotAll: true,
+    );
+    for (final element in elements.allMatches(LabeledAudioMetadata.visibleMarkup(html))) {
+      final fields = {
+        for (final attr in attributes.allMatches(element[1] ?? element[3]!))
+          attr[1]!.toLowerCase(): attr[3]!,
+      };
+      final url = SourceHtmlParser.resolveUrl(fields['href'] ?? fields['src'], base: base);
+      if (url == null) continue;
+      final text = SourceHtmlParser.stripTags(element[2] ?? '');
+      final timed = RegExp(r'^(.*?)\s*[(（](\d+:[\d:]+)[)）]$').firstMatch(text);
+      final time = fields['data-duration'] ?? timed?[2] ?? '';
+      final seconds = RegExp(r'^\d{1,6}$').hasMatch(time)
+          ? int.parse(time)
+          : LabeledAudioMetadata.clockDuration(time);
+      if (seconds != null && seconds > 0) durations[url] = seconds;
+      final explicit = fields['data-title'] ?? (element[3] != null ? fields['title'] : null);
+      if (explicit == null && timed != null && seconds == null) continue;
+      final label = explicit ?? timed?.group(1) ?? text;
+      final name = SourceHtmlParser.stripTags(label);
+      if (name.isNotEmpty &&
+          name.length <= 220 &&
+          !name.contains('://') &&
+          !RegExp(
+            r'^(?:play\b|listen\b|download\b|再生|ダウンロード|[\d:]+$)',
+            caseSensitive: false,
+          ).hasMatch(name)) {
+        if (explicit != null || !titles.containsKey(url)) titles[url] = name;
+      }
+    }
+    return [
+      for (final (index, url) in urls.indexed)
+        AudioFile(
+          title: titles[url] ?? SourceHtmlParser.basenameFromUrl(url, index),
+          type: 'audio',
+          mediaDownloadUrl: url,
+          duration: durations[url],
+        ),
+    ];
   }
 
   String _cleanDetailTitle(String rawTitle, String? canonical) {
@@ -353,11 +404,14 @@ class HentaiAsmrSourceAdapter
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
     final html = await _getHtml(ref.detailUrl);
     final base = Uri.parse(ref.detailUrl);
-    final urls = SourceHtmlParser.extractAudioUrls(html, base: base);
-    return urls.asMap().entries.map((entry) {
-      final url = entry.value;
+    final files = _audioFiles(html, base);
+    return files.asMap().entries.map((entry) {
+      final file = entry.value;
+      final url = file.mediaDownloadUrl!;
       return <String, dynamic>{
-        'title': SourceHtmlParser.basenameFromUrl(url, entry.key),
+        'title': file.title,
+        'downloadFileName': SourceHtmlParser.basenameFromUrl(url, entry.key),
+        if (file.duration != null) 'duration': file.duration,
         'type': 'audio',
         'hash': '${kind.id}:${ref.localId}:${entry.key}',
         'mediaStreamUrl': url,
