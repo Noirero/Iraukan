@@ -693,17 +693,20 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
     try {
       final direct = _directCatalog(await _getHtml(url), Uri.parse(url), page);
       if (direct.items.isNotEmpty) return direct;
-    } catch (_) {
-      // Try the same public page through the existing reader.
+    } catch (error) {
+      if (keyword.isEmpty) reportCatalogFailure(kind, page, error);
     }
-    final text = await _getGatewayText(url);
-    final items = JapaneseAsmrGatewayParser.catalog(text, pageSize: 100);
-    if (items.isEmpty) throw const FormatException('Empty JapaneseASMR archive');
-    return SourceSearchPage(
-      items: items,
-      totalCount: items.length,
-      hasMore: text.contains('/page/${page + 1}/'),
-    );
+    return _readGateway(url, (text) {
+      // A reader can return a verification page with HTTP 200. Validate
+      // inside the attempt so it cannot mask the other public variant.
+      final items = JapaneseAsmrGatewayParser.catalog(text, pageSize: 100);
+      if (items.isEmpty) throw const FormatException('Empty JapaneseASMR archive');
+      return SourceSearchPage(
+        items: items,
+        totalCount: items.length,
+        hasMore: text.contains('/page/${page + 1}/'),
+      );
+    }, catalogPage: keyword.isEmpty ? page : null);
   }
 
   SourceSearchPage _directCatalog(String html, Uri base, int page) {
@@ -1062,8 +1065,9 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
     }
   }
 
-  Future<String> _getGatewayText(String sourceUrl) async {
-    Object? lastError;
+  Future<String> _getGatewayText(String sourceUrl) => _readGateway(sourceUrl, (text) => text);
+
+  Future<T> _readGateway<T>(String sourceUrl, T Function(String) parse, {int? catalogPage}) async {
     for (final gatewayUrl
         in JapaneseAsmrGatewayParser.gatewayUrls(sourceUrl)) {
       try {
@@ -1075,22 +1079,20 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
               'User-Agent': _userAgent,
               'Accept': 'text/plain,*/*;q=0.8',
             },
+            followRedirects: false,
             sendTimeout: const Duration(seconds: 12),
             receiveTimeout: const Duration(seconds: 22),
             validateStatus: (status) =>
-                status != null && status >= 200 && status < 400,
+                status != null && status >= 200 && status < 300,
           ),
         );
         final text = response.data ?? '';
-        if (text.trim().isNotEmpty) return text;
-        lastError = StateError(
-          'JapaneseASMR gateway returned an empty response: $gatewayUrl',
-        );
-      } catch (error) {
-        lastError = error;
+        if (text.trim().isNotEmpty) return parse(text);
+      } on Exception catch (error) {
+        if (catalogPage != null) reportCatalogFailure(kind, catalogPage, error, reader: true);
       }
     }
-    throw StateError('JapaneseASMR gateways failed: $lastError');
+    throw StateError('JapaneseASMR gateways failed');
   }
 
   Future<String> _getHtml(

@@ -47,9 +47,17 @@ class HentaiAsmrSourceAdapter
       // An 18-post page can be followed by a 15-post page containing only
       // already seen works. Keep the same request budget across the overlap.
       allowFullOverlap: true,
-      keepPartialOnError: true,
+      // Only the initial view needs a prefix. On navigation, keep the
+      // previous page visible and leave the failed site page retryable.
+      keepPartialOnError: page == 1,
       load: (sitePage) async {
-        final html = await _getHtml(_catalogUrl('', sitePage));
+        final String html;
+        try {
+          html = await _getHtml(_catalogUrl('', sitePage));
+        } on DioException catch (error) {
+          reportCatalogFailure(kind, sitePage, error);
+          rethrow;
+        }
         final current = RegExp(r'''<a class=["']current["']>(\d+)</a>''').firstMatch(html);
         if (current != null && int.tryParse(current[1]!) != sitePage) {
           throw const FormatException('Unexpected HentaiASMR page');

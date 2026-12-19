@@ -546,12 +546,12 @@ class WorksNotifier extends StateNotifier<WorksState> {
       }
       _log.captureOutput('Failed to load works for $feedKey: $e');
       final message = '加载失败: ${e.toString()}';
-      final retainPage =
-          source == HomeSourceFilter.hentaiAsmr &&
-          page > previousPage &&
-          modeState.works.isNotEmpty;
-      if (retainPage) {
-        health = const {UnifiedSourceKind.hentaiAsmr: UnifiedSourceHealth.degraded};
+      final retainPage = isAllMode &&
+          page == previousPage + 1 &&
+          modeState.hasMore &&
+          modeState.rawWorks.isNotEmpty;
+      if (retainPage && source.unifiedSource != null) {
+        health = {...health, source.unifiedSource!: UnifiedSourceHealth.degraded};
       }
       final pageError = retainPage || (append && !isAllMode);
       _updateFeedState(

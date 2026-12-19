@@ -8,6 +8,7 @@ import 'package:kikoeru_flutter/src/extensions/asmr_hentai_net_audio_extension.d
 import 'package:kikoeru_flutter/src/extensions/audio_extension_manifest.dart';
 import 'package:kikoeru_flutter/src/extensions/japanese_asmr_audio_extension.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
+import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
@@ -1129,6 +1130,32 @@ void main() {
     expect(requests.last.path, '/page/2/');
   });
 
+  test('JapaneseASMR does not accept a reader challenge as the next archive', () async {
+    final http = _ArchiveHttp((uri) {
+      if (uri.path == '/') {
+        return ResponseBody.fromString(_japaneseCards(['RJ100000'], next: 2), 200);
+      }
+      if (uri.host == 'japaneseasmr.com') return ResponseBody.fromString('Denied', 403);
+      if (uri.path.startsWith('/https:')) return ResponseBody.fromString('Title: Just a moment...', 200);
+      return ResponseBody.fromString('## [Work RJ100001](https://japaneseasmr.com/100001/)', 200);
+    });
+    final adapter = JapaneseAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    await adapter.search(keyword: '', page: 1, pageSize: 1);
+    final second = await adapter.search(keyword: '', page: 2, pageSize: 1);
+    expect(second.items.single.ref.canonicalId, 'RJ100001');
+    expect(second.isSnapshot, isFalse);
+    expect(http.requests.map((r) => r.uri.toString()), [
+      'https://japaneseasmr.com/',
+      'https://japaneseasmr.com/page/2/',
+      ...JapaneseAsmrGatewayParser.gatewayUrls('https://japaneseasmr.com/page/2/'),
+    ]);
+    for (final request in http.requests) {
+      expect(request.followRedirects, isFalse);
+      expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('authorization')));
+      expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('cookie')));
+    }
+  });
+
   test('JapaneseASMR gateway keeps bracketed and image-only archive cards', () async {
     final adapter = JapaneseAsmrSourceAdapter(
       dio: _catalogClient(
@@ -1407,6 +1434,48 @@ void main() {
         expect(req.headers.keys.map((k) => k.toLowerCase()), isNot(contains('cookie')));
       }
     }
+  });
+
+  test('HentaiASMR retries the public root after a challenge and only logs the status', () async {
+    var blocked = true;
+    final http = _ArchiveHttp((uri) => blocked
+        ? ResponseBody.fromString('Private response text', 403)
+        : ResponseBody.fromString('<a href="/RJ100001.html">A</a>', 200));
+    final adapter = HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    await expectLater(adapter.search(keyword: '', page: 1, pageSize: 40), throwsA(isA<DioException>()));
+    expect(LogService.instance.logs.last.message, 'HentaiASMR direct page 1: HTTP 403');
+    blocked = false;
+    final page = await adapter.search(keyword: '', page: 1, pageSize: 40);
+    expect(page.items.single.ref.localId, 'RJ100001');
+    expect(http.requests, hasLength(2));
+    for (final req in http.requests) {
+      expect(req.uri.toString(), 'https://hentaiasmr.moe/');
+      expect(req.followRedirects, isFalse);
+      expect(req.headers['User-Agent'], 'Hiraukan/3.8 UnifiedSources');
+      expect(req.headers['Referer'], 'https://hentaiasmr.moe/');
+    }
+  });
+
+  test('HentaiASMR retries a rejected page instead of ending on the unread tail', () async {
+    var blocked = true;
+    final http = _ArchiveHttp((uri) {
+      if (uri.path == '/') {
+        return ResponseBody.fromString(
+          '<a href="/RJ100000.html">A</a><a href="/RJ100001.html">B</a>'
+          '<a href="/RJ100002.html">C</a><a href="/page/2">Next</a>', 200,
+        );
+      }
+      if (blocked) return ResponseBody.fromString('Denied', 403);
+      return ResponseBody.fromString('<a href="/RJ100003.html">D</a>', 200);
+    });
+    final adapter = HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    await adapter.search(keyword: '', page: 1, pageSize: 2);
+    await expectLater(adapter.search(keyword: '', page: 2, pageSize: 2), throwsA(isA<DioException>()));
+    blocked = false;
+    final second = await adapter.search(keyword: '', page: 2, pageSize: 2);
+    expect(second.items.map((row) => row.ref.canonicalId), ['RJ100002', 'RJ100003']);
+    expect(second.isPartial, isFalse);
+    expect(http.requests.map((r) => r.uri.path), ['/', '/page/2', '/page/2']);
   });
 
   test('HentaiASMR bounds repeated numbered pages and rejects the wrong page', () async {

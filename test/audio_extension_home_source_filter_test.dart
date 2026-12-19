@@ -18,6 +18,7 @@ import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart'
     hide kikoeruApiServiceProvider;
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
@@ -66,7 +67,7 @@ class _Api extends KikoeruApiService {
   }
 }
 
-ProviderContainer _home(_Api api, Dio dio) {
+ProviderContainer _home(_Api api, Dio dio, {bool japanese = false}) {
   final container = ProviderContainer(
     overrides: [
       authProvider.overrideWith((_) => _Auth()),
@@ -77,7 +78,9 @@ ProviderContainer _home(_Api api, Dio dio) {
       audioExtensionRegistryProvider.overrideWithValue(AudioExtensionRegistry([])),
       unifiedSourceServiceProvider.overrideWithValue(
         UnifiedSourceService(
-          adapters: [HentaiAsmrSourceAdapter(dio: dio)],
+          adapters: [
+            if (japanese) JapaneseAsmrSourceAdapter(dio: dio) else HentaiAsmrSourceAdapter(dio: dio),
+          ],
           registry: UnifiedSourceRegistry.instance,
         ),
       ),
@@ -230,6 +233,75 @@ void main() {
     expect(feed().currentPage, 2);
     expect(feed().works.first.sourceId, 'RJ100040');
     expect(feed().loadMoreError, isNull);
+  });
+
+  testWidgets('JapaneseASMR retries the failed site page without losing the live catalog', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final paths = <String>[];
+    var blocked = true;
+    final dio = Dio()
+      ..interceptors.add(InterceptorsWrapper(onRequest: (req, handler) {
+        final uri = req.uri;
+        if (uri.host == 'r.jina.ai') {
+          return handler.resolve(Response<String>(
+            requestOptions: req, statusCode: 200, data: 'Title: Just a moment...',
+          ));
+        }
+        paths.add(uri.path);
+        final page = uri.path == '/' ? 1 : int.parse(uri.pathSegments[1]);
+        if (blocked && page == 4) {
+          return handler.reject(DioException.badResponse(
+            statusCode: 403,
+            requestOptions: req,
+            response: Response(requestOptions: req, statusCode: 403),
+          ));
+        }
+        final cards = List.generate(14, (i) {
+          final id = 200000 + (page - 1) * 14 + i;
+          return '<article><h2><a href="/$id/">Work [RJ$id]</a></h2></article>';
+        });
+        handler.resolve(Response<String>(
+          requestOptions: req,
+          statusCode: 200,
+          data: '${cards.join()}<a href="/page/${page + 1}/">Next</a>',
+        ));
+      }));
+    final container = _home(_Api(), dio, japanese: true);
+    final notifier = container.read(worksProvider.notifier);
+    await tester.pump();
+    final selected = _select(container, HomeSourceFilter.japaneseAsmr);
+    await tester.pumpAndSettle();
+    await selected;
+    WorksState feed() => container.read(worksProvider);
+    expect(feed().works, hasLength(40));
+    final first = feed().works;
+    final next = notifier.nextPage();
+    await tester.pumpAndSettle();
+    await next;
+    expect(feed().works, first);
+    expect(feed().currentPage, 1);
+    expect(feed().hasMore, isTrue);
+    expect(feed().sourceHealth[UnifiedSourceKind.japaneseAsmr], UnifiedSourceHealth.degraded);
+    expect(feed().loadMoreError, isNotNull);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(
+        locale: Locale('id'),
+        localizationsDelegates: S.localizationsDelegates,
+        supportedLocales: S.supportedLocales,
+        home: WorksScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    blocked = false;
+    await tester.tap(find.text('Coba lagi'));
+    await tester.pumpAndSettle();
+    expect(paths, ['/', '/page/2/', '/page/3/', '/page/4/', '/page/4/', '/page/5/', '/page/6/']);
+    expect(feed().currentPage, 2);
+    expect(feed().works.first.sourceId, 'RJ200040');
+    expect(feed().works.last.sourceId, 'RJ200079');
+    expect(feed().sourceHealth[UnifiedSourceKind.japaneseAsmr], UnifiedSourceHealth.healthy);
+    expect(find.text('Coba lagi'), findsNothing);
   });
 
   for (final source in [HomeSourceFilter.hentaiAsmr, HomeSourceFilter.asmrOne]) {

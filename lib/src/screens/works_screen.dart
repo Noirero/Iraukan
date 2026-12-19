@@ -365,6 +365,8 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     required double contentTopPadding,
   }) {
     final notifier = ref.read(worksProvider.notifier);
+    final failedNextPage = worksState.displayMode == DisplayMode.all &&
+        worksState.loadMoreError != null;
     return WorksGridView(
       works: worksState.works,
       layoutType: worksState.layoutType,
@@ -388,6 +390,22 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
             child: const HomeSourceFilterBar(),
           ),
         ),
+        // Both the pager and overscroll return to the top after navigation.
+        if (failedNextPage)
+          SliverToBoxAdapter(
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('${S.of(context).loadFailed}: ${S.of(context).nextPage}'),
+                TextButton.icon(
+                  onPressed: notifier.nextPage,
+                  icon: const Icon(Icons.refresh),
+                  label: Text(S.of(context).retry),
+                ),
+              ],
+            ),
+          ),
       ],
       unifiedSourcesEnabled: worksState.usesUnifiedBrowse,
       showUnifiedSourceFilterBar: false,
