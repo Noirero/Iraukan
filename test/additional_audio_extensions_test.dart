@@ -205,6 +205,38 @@ void main() {
     expect(work.name, isNull);
   });
 
+  test('HentaiASMR prefers explicit audio labels over duplicate filename links', () async {
+    const html = '''
+      <a href="/1.mp3">1.mp3</a>
+      <audio src="/1.mp3" data-title="Forest" data-duration="130"></audio>
+      <a href="/1.mp3">1.mp3</a>
+    ''';
+    final files = await HentaiAsmrSourceAdapter(dio: fixtureClient(html)).loadTracks(directRef);
+    expect(files.single['title'], 'Forest');
+    expect(files.single['downloadFileName'], '1.mp3');
+    expect(files.single['duration'], 130);
+  });
+
+  test('ASMR+18 keeps ordinary prose out of the credits', () async {
+    const prose = 'A voice actor joins a circle of friends.';
+    final work = await Asmr18SourceAdapter(
+      dio: fixtureClient('<meta name="description" content="$prose">'),
+    ).loadDetail(chapterRef);
+    expect((work.description, work.name, work.vas), (prose, null, null));
+  });
+
+  test('ASMR+18 ignores hidden links without shifting saved chapter IDs', () {
+    const html = '''
+      <script>const ad = '<a>Promo00:00:00</a>';</script>
+      <a>02 Rain00:03:00</a>
+      <a>03 Wind00:04:00</a>
+    ''';
+    final chapters = Asmr18PageParser.chapters(html);
+    expect(chapters.map((c) => c.title), ['02 Rain', '03 Wind']);
+    expect(chapters.map((c) => c.id), ['chapter-2', 'chapter-3']);
+    expect(chapters.first.durationSeconds, 60);
+  });
+
   test('additional audio extensions expose conservative capabilities', () {
     final japanese = createJapaneseAsmrAudioExtension().manifest;
     final asmr18 = createAsmr18AudioExtension().manifest;

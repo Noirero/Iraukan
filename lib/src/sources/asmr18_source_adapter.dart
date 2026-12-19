@@ -67,8 +67,7 @@ class Asmr18PageParser {
   static List<String> genres(String html, {String? canonical}) =>
       metadata(html).tags?.map((t) => t.name).toList() ?? const [];
 
-  static List<Asmr18Chapter> chapters(String html, {int? totalDuration}) {
-    final markup = LabeledAudioMetadata.visibleMarkup(html);
+  static Map<int, String> _chapterTitles(String markup) {
     final titles = <int, String>{};
 
     final anchors = RegExp(
@@ -90,15 +89,27 @@ class Asmr18PageParser {
       if (titles[start]?.isNotEmpty != true) titles[start] = chapterTitle;
     }
 
-    final starts = titles.keys.toList()..sort();
+    return titles;
+  }
+
+  static List<Asmr18Chapter> chapters(String html, {int? totalDuration}) {
+    final markup = LabeledAudioMetadata.visibleMarkup(html);
+    final titles = _chapterTitles(markup);
+    if (titles.isEmpty) return const [];
+
+    // v1 progress keys counted every timestamp, including hidden controls.
+    // Reserve their slots without using them as playback boundaries.
+    final legacy = markup == html ? titles : _chapterTitles(html);
+    final slots = legacy.keys.toList()..sort();
+    final ids = {for (final (i, start) in slots.indexed) start: i + 1};
+    final starts = titles.keys.where((s) => titles[s]!.isNotEmpty).toList()..sort();
     final declaredDurations = _declaredTrackDurations(markup);
     final number = RegExp(r'^(?:track\s*)?(\d+)(?=$|[\s_.])', caseSensitive: false);
     final result = <Asmr18Chapter>[];
 
     for (final (index, start) in starts.indexed) {
       final title = titles[start]!;
-      // Keep the original ID slots for saved progress, even for unnamed rows.
-      if (title.isEmpty) continue;
+      final id = ids.putIfAbsent(start, () => ids.length + 1);
       final key = number.firstMatch(title)?[1];
       final declared = key == null ? null : declaredDurations[int.tryParse(key)];
       int? end;
@@ -111,7 +122,7 @@ class Asmr18PageParser {
       }
       result.add(
         Asmr18Chapter(
-          id: 'chapter-${index + 1}',
+          id: 'chapter-$id',
           title: title,
           startSeconds: start,
           endSeconds: end,

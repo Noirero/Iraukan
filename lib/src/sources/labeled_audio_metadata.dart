@@ -73,7 +73,11 @@ class LabeledAudioMetadata {
       final matches = _labels.allMatches(line).toList();
       // A word in a credited name ("Blue Circle Studio") is not another
       // field. Accept unpunctuated English credits only as a group.
-      final bareGroup = matches.length > 1 && matches.every((m) => m[2]!.trim().isEmpty);
+      final bareGroup =
+          matches.length > 1 &&
+          matches.first.start == 0 &&
+          !line.endsWith('.') &&
+          matches.every((m) => m[2]!.trim().isEmpty);
       final labels = matches.where((m) {
         if (bareGroup || m[2]!.trim().isNotEmpty) return true;
         return !RegExp(

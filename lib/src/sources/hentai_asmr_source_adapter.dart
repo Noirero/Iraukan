@@ -343,15 +343,9 @@ class HentaiAsmrSourceAdapter
           ? int.parse(time)
           : LabeledAudioMetadata.clockDuration(time);
       if (seconds != null && seconds > 0) durations[url] = seconds;
-      final label =
-          fields['data-title'] ??
-          (element[3] != null ? fields['title'] : null) ??
-          (timed == null
-              ? text
-              : seconds != null
-              ? timed.group(1)
-              : null);
-      if (label == null) continue;
+      final explicit = fields['data-title'] ?? (element[3] != null ? fields['title'] : null);
+      if (explicit == null && timed != null && seconds == null) continue;
+      final label = explicit ?? timed?.group(1) ?? text;
       final name = SourceHtmlParser.stripTags(label);
       if (name.isNotEmpty &&
           name.length <= 220 &&
@@ -360,7 +354,7 @@ class HentaiAsmrSourceAdapter
             r'^(?:play\b|listen\b|download\b|再生|ダウンロード|[\d:]+$)',
             caseSensitive: false,
           ).hasMatch(name)) {
-        titles.putIfAbsent(url, () => name);
+        if (explicit != null || !titles.containsKey(url)) titles[url] = name;
       }
     }
     return [
