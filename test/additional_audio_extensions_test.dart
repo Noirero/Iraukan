@@ -541,6 +541,107 @@ void main() {
     expect(detail.children!.map((c) => c.title), ['Mix A', 'Mix B']);
   });
 
+  test('JapaneseASMR restores zero-padded streams without accepting a different RJ', () async {
+    final item = JapaneseAsmrLastKnownGood.candidates().singleWhere(
+      (item) => item.ref.localId == 'RJ01683949',
+    );
+    final restored = item.ref.copyWith(canonicalId: 'RJ1683949');
+    const expected = 'https://v.weeab0o.xyz/RJ01683949.m3u8';
+    for (final page in [
+      '',
+      '''
+        <title>Rain [RJ01683949]</title>
+        <audio src="https://v.weeab0o.xyz/RJ01683948.m3u8"></audio>
+        <script>var src = "$expected";</script>
+      ''',
+    ]) {
+      final files = await JapaneseAsmrSourceAdapter(dio: fixtureClient(page)).loadTracks(restored);
+      expect(files.single['mediaStreamUrl'], expected);
+      expect(files.single['sourceTrackId'], 'full');
+      expect(files.single['title'], isNot(contains('RJ01683949')));
+    }
+  });
+
+  test('JapaneseASMR keeps player labels out of credits and ignores CSS-hidden rows', () async {
+    const html = '''
+      <article>
+        <p>RJ123456</p>
+        <script>
+          const ad = "&#99999999;";
+        </script>
+        <p style="display: none">CV: Sponsor</p>
+        <table>
+          <tr><td>00:00:00</td><td>Duration: 00:01</td></tr>
+          <tr style="display:none!important"><td>00:00:01</td><td>Promo</td></tr>
+          <tr><td>00:01:00</td><td><a href="/tag/end/">CV: Finale</a></td></tr>
+        </table>
+        <audio src="https://v.weeab0o.xyz/RJ123456.m3u8"></audio>
+      </article>
+    ''';
+    final adapter = JapaneseAsmrSourceAdapter(dio: fixtureClient(html));
+    final detail = await adapter.loadDetail(japaneseRef);
+    expect([detail.vas, detail.tags, detail.duration], everyElement(isNull));
+    final files = await adapter.loadTracks(japaneseRef);
+    expect(files.map((file) => file['title']), ['Duration: 00:01', 'CV: Finale']);
+    expect(files.map((file) => file['duration']), [60, null]);
+  });
+
+  test('ASMR Hentai malformed display entities cannot break playback', () async {
+    final adapter = AsmrHentaiNetSourceAdapter(
+      dio: netClient(
+        info: {
+          'h': [
+            {
+              'b': [
+                {'a': 'a_nk0', 'b': '&#99999999;', 'c': 15},
+              ],
+            },
+          ],
+        },
+      ),
+    );
+    final track = (await adapter.loadTracks(netRef)).single;
+    expect(track['title'], 'a_nk0');
+    expect(track['mediaStreamUrl'], endsWith('/RJ123456/a_nk0.opus'));
+  });
+
+  test('ASMR Hentai transcript requests never forward a restored URL or its query', () async {
+    final requests = <RequestOptions>[];
+    final dio = netClient(transcript: (_) async => netTranscript);
+    dio.interceptors.insert(
+      0,
+      InterceptorsWrapper(
+        onRequest: (request, handler) {
+          requests.add(request);
+          handler.next(request);
+        },
+      ),
+    );
+    const track = AudioTrack(
+      id: 'old',
+      title: 'Rain',
+      url: 'https://newapi.asmrhentai.net/storage/RJ123456/a_nk0.opus',
+      sourceKey: 'asmr_hentai_net',
+      sourceWorkId: 'https://asmrhentai.net/RJ123456?session=private',
+      sourceTrackId: 'a_nk0',
+    );
+    final service = SourceSubtitleService(dio: dio);
+    final result = await service.load(track);
+    final request = requests.single;
+    expect(request.uri.origin, AsmrHentaiNetSourceAdapter.apiBaseUrl);
+    expect(request.followRedirects, isFalse);
+    expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('authorization')));
+    expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('cookie')));
+    expect(AsmrHentaiApiCodec.decode(request.data as List<int>), {
+      'a': 'ja',
+      'b': 'RJ123456',
+      'c': 'a_nk0',
+    });
+    expect(result!.sourceUri, 'source://asmr_hentai_net/RJ123456/a_nk0');
+    expect(await service.load(track.copyWith(sourceTrackId: 'a_nk0?session=private')), isNull);
+    expect(requests, hasLength(1));
+  });
+
   test('JapaneseASMR parser reads real chapter-style metadata', () {
     const html = '''
       <html>

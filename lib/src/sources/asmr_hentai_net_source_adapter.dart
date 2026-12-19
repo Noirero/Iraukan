@@ -78,7 +78,7 @@ class AsmrHentaiApiParser {
         final mediaId = track['a'];
         if (mediaId is! String && mediaId is! int) continue;
         final id = mediaId.toString().trim();
-        if (id.isEmpty || id.contains(RegExp(r'[/\\?#\x00-\x1f]'))) continue;
+        if (!validMediaId(id)) continue;
         final title = _text(track['b']);
         final duration = track['c'];
         final durationSeconds = duration is num && duration.isFinite && duration >= 1
@@ -125,10 +125,17 @@ class AsmrHentaiApiParser {
     ];
   }
 
+  static bool validMediaId(String id) => id.isNotEmpty && !id.contains(RegExp(r'[/\\?#\x00-\x1f]'));
+
   static String? _text(Object? raw) {
     if (raw is! String) return null;
-    final value = SourceHtmlParser.decodeEntities(raw.trim());
-    return value.isNotEmpty && LabeledAudioMetadata.cleanText(value) ? value : null;
+    try {
+      final value = SourceHtmlParser.decodeEntities(raw.trim());
+      return value.isNotEmpty && LabeledAudioMetadata.cleanText(value) ? value : null;
+    } on RangeError {
+      // A malformed numeric entity in a display name must not drop the file.
+      return null;
+    }
   }
 
   static String? _age(Object? raw) {

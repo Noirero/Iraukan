@@ -39,8 +39,24 @@ class JapaneseAsmrPageParser {
   final String _raw;
   final dom.Document _page;
   late final _body = _page.querySelector('article') ?? _page.body!;
+  static final _clock = RegExp(r'^\d{1,2}:\d{2}:\d{2}$');
+
+  // Track names may themselves contain labels such as "Duration:" or "CV:".
+  // They must not set the work duration or turn into performers or tags.
+  late final _credits = _creditContent();
+
+  dom.Element _creditContent() {
+    final content = _body.clone(true);
+    for (final node in content.querySelectorAll('.plyr-chapter-playlist, tr')) {
+      if (node.localName != 'tr' || _clock.hasMatch(node.querySelector('td')?.text.trim() ?? '')) {
+        node.remove();
+      }
+    }
+    return content;
+  }
+
   late final _lines = _plainLines(
-    _body.innerHtml
+    _credits.innerHtml
         .replaceAll(RegExp(r'(?=<(?:p|div|li|tr|h[1-6])\b)'), '\n')
         .replaceAll(RegExp(r'\s+<a\b'), ' <a')
         .replaceAll(RegExp(r'</a>\s*<a\b'), '</a>、<a'),
@@ -78,8 +94,12 @@ class JapaneseAsmrPageParser {
         .replaceFirst(RegExp(r'\s*[\-–—|]\s*Japanese\s+ASMR\s*$', caseSensitive: false), '')
         .trim();
     if (canonical != null && canonical.isNotEmpty) {
+      final key = SourceHtmlParser.canonicalMatchKey(canonical);
       value = value
-          .replaceAll(RegExp('\\[?${RegExp.escape(canonical)}\\]?', caseSensitive: false), ' ')
+          .replaceAllMapped(RegExp(r'\[?\b(?:RJ|BJ|VJ)\d+\b\]?', caseSensitive: false), (match) {
+            final id = match[0]!;
+            return key != null && SourceHtmlParser.canonicalMatchKey(id) == key ? ' ' : id;
+          })
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
     }
@@ -120,7 +140,7 @@ class JapaneseAsmrPageParser {
     final actors = metadata.vas?.map((va) => va.name.toLowerCase()).toSet() ?? const {};
     final result = <String, String>{};
     for (final value in [
-      for (final link in _body.querySelectorAll('a[href*="/tag/"]')) link.text.trim(),
+      for (final link in _credits.querySelectorAll('a[href*="/tag/"]')) link.text.trim(),
       ...?metadata.tags?.map((tag) => tag.name),
     ]) {
       if (value.isEmpty ||
@@ -173,14 +193,13 @@ class JapaneseAsmrPageParser {
 
   List<JapaneseAsmrChapter> _chapters(int? total) {
     final titles = <int, String>{};
-    final clock = RegExp(r'^(\d{1,2}:\d{2}:\d{2})$');
     void add(String time, String label) {
       final start = _timestampSeconds(time);
       final title = label.replaceAll(RegExp(r'\s+'), ' ').trim();
       if (start == null ||
           (total != null && start >= total) ||
           title.isEmpty ||
-          clock.hasMatch(title) ||
+          _clock.hasMatch(title) ||
           !LabeledAudioMetadata.cleanText(title)) {
         return;
       }
@@ -189,14 +208,14 @@ class JapaneseAsmrPageParser {
 
     for (final row in _body.querySelectorAll('tr')) {
       final cells = row.querySelectorAll('td');
-      if (cells.length >= 2 && clock.hasMatch(cells.first.text.trim())) {
+      if (cells.length >= 2 && _clock.hasMatch(cells.first.text.trim())) {
         add(cells.first.text.trim(), cells[1].text);
       }
     }
     for (final list in _body.querySelectorAll('.plyr-chapter-playlist')) {
       for (final link in list.querySelectorAll('a')) {
         final next = link.nextElementSibling;
-        if (clock.hasMatch(link.text.trim()) && next?.localName == 'a') {
+        if (_clock.hasMatch(link.text.trim()) && next?.localName == 'a') {
           add(link.text.trim(), next!.text);
         }
       }
@@ -283,8 +302,15 @@ class JapaneseAsmrPageParser {
         );
     return separated
         .split('\n')
-        .map(SourceHtmlParser.stripTags)
-        .map((line) => line.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .map((line) {
+          try {
+            return SourceHtmlParser.stripTags(line);
+          } on RangeError {
+            // The legacy ID scan still sees raw scripts, including invalid
+            // character references. Never lose the playlist to a broken row.
+            return '';
+          }
+        })
         .where((line) => line.isNotEmpty)
         .toList(growable: false);
   }
@@ -730,7 +756,10 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     final page = JapaneseAsmrPageParser._(html);
     final totalDuration = page._total ?? page._metadata('').duration ?? ref.durationSeconds;
     final chapters = page._chapters(totalDuration);
-    final media = await _resolveMedia(page, pageUri, ref.canonicalId ?? page._canonical);
+    final key = SourceHtmlParser.canonicalMatchKey(
+      ref.canonicalId ?? page._canonical ?? ref.localId,
+    );
+    final media = await _resolveMedia(page, pageUri, key);
     if (media == null) return const [];
 
     final headers = <String, String>{
@@ -798,10 +827,12 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     // Some players keep the work URL in a script. Accept only the catalog
     // media URL for this exact work there, never another work or an ad.
     if (code != null) {
-      final match = 'https://v.weeab0o.xyz/$code.m3u8';
-      final urls = SourceHtmlParser.extractPlayableUrls(
-        page._raw,
-      ).where((url) => url.split('?').first == match && !candidates.contains(url));
+      final urls = SourceHtmlParser.extractPlayableUrls(page._raw).where((url) {
+        final path = url.split('?').first;
+        return RegExp(r'^https://v\.weeab0o\.xyz/RJ\d+\.m3u8$').hasMatch(path) &&
+            SourceHtmlParser.canonicalMatchKey(path) == code &&
+            !candidates.contains(url);
+      });
       final stream = await _firstReachable(urls, pageUri, code);
       if (stream != null) return stream;
     }
@@ -831,7 +862,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     final hls = candidates.where(_looksHls);
     for (final candidate in <String>[...direct, ...hls]) {
       if (!_playerOrigin(candidate)) continue;
-      final mediaCode = SourceHtmlParser.extractCanonicalId(Uri.parse(candidate).path);
+      final mediaCode = SourceHtmlParser.canonicalMatchKey(Uri.parse(candidate).path);
       if (code != null && mediaCode != null && mediaCode != code) continue;
       if (await _probe(candidate, referer)) return candidate;
     }

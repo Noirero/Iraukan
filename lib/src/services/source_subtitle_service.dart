@@ -33,12 +33,17 @@ class SourceSubtitleService {
       return null;
     }
 
-    final workId = track.sourceWorkId?.trim();
+    // Restored history can use a whole detail URL as its local identity.
+    // Only the public work and media IDs belong in a transcript request.
+    final localId = track.sourceWorkId?.trim() ?? '';
+    final uri = Uri.tryParse(localId);
+    final workId = uri != null && uri.hasScheme
+        ? uri.pathSegments.where((part) => part.isNotEmpty).lastOrNull ?? ''
+        : localId;
     final mediaId = track.sourceTrackId?.trim();
-    if (workId == null ||
-        workId.isEmpty ||
+    if (!RegExp(r'^RJ\d{1,10}$', caseSensitive: false).hasMatch(workId) ||
         mediaId == null ||
-        mediaId.isEmpty) {
+        !AsmrHentaiApiParser.validMediaId(mediaId)) {
       return null;
     }
 
@@ -66,7 +71,7 @@ class SourceSubtitleService {
 
     return parseAsmrHentaiTranscript(
       Map<String, dynamic>.from(decoded),
-      track: track,
+      track: track.copyWith(sourceWorkId: workId, sourceTrackId: mediaId),
     );
   }
 

@@ -118,7 +118,15 @@ class LabeledAudioMetadata {
     )) {
       node.remove();
     }
+    for (final node in root.querySelectorAll('[style]')) {
+      if (_hidden.hasMatch(node.attributes['style']!)) node.remove();
+    }
   }
+
+  static final _hidden = RegExp(
+    r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)',
+    caseSensitive: false,
+  );
 
   static final _nonContent = RegExp(
     r'<[/!a-z][^>]*>|[{}]|(?:window|document|location)\s*\.\w|function\s*\w*\s*\(|'
