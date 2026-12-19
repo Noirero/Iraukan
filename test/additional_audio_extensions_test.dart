@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kikoeru_flutter/src/extensions/asmr18_audio_extension.dart';
@@ -18,6 +20,58 @@ import 'package:kikoeru_flutter/src/utils/source_request_headers.dart';
 import 'fixtures/detail_pages.dart';
 
 void main() {
+  test('EroVoice rejects a different work returned at the same post URL', () async {
+    final adapter = EroVoiceSourceAdapter(
+      dio: fixtureClient(eroPage.replaceAll('RJ123456', 'RJ654321')),
+    );
+    await expectLater(adapter.loadTracks(eroRef), throwsFormatException);
+    await expectLater(adapter.loadDetail(eroRef), throwsFormatException);
+  });
+
+  test('EroVoice does not read download labels as credits or repeat the release row', () async {
+    final adapter = EroVoiceSourceAdapter(
+      dio: fixtureClient('''
+      <article><p><a href="/Rain.zip">Voice Actor: Download</a></p>
+      <div class="description">Release: Sep/02/2026<br>Evening rain.</div></article>
+    '''),
+    );
+    final work = await adapter.loadDetail(eroRef);
+    expect(work.vas, isNull);
+    expect(work.release, '2026-09-02');
+    expect(work.description, 'Evening rain.');
+  });
+
+  test('EroVoice fresh retry cannot reuse an older in-flight response', () async {
+    final client = Dio();
+    final first = Completer<void>();
+    final release = Completer<void>();
+    client.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (request, handler) async {
+          final old = !first.isCompleted;
+          if (old) {
+            first.complete();
+            await release.future;
+          }
+          handler.resolve(
+            Response<String>(
+              requestOptions: request,
+              statusCode: 200,
+              data: old ? eroPage : eroPage.replaceAll('Rain.mp3', 'Wind.mp3'),
+            ),
+          );
+        },
+      ),
+    );
+    final adapter = EroVoiceSourceAdapter(dio: client);
+    final original = adapter.loadTracks(eroRef);
+    await first.future;
+    final fresh = adapter.loadTracks(eroRef);
+    release.complete();
+    expect((await original).first['title'], 'Rain.mp3');
+    expect((await fresh).first['title'], 'Wind.mp3');
+  });
+
   test('EroVoice reads labeled post data and real downloads, never streaming URLs', () async {
     final adapter = EroVoiceSourceAdapter(dio: fixtureClient(eroPage));
     final work = await adapter.loadDetail(eroRef);

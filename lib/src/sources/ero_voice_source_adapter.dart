@@ -77,12 +77,22 @@ class _Post {
   late final metadata = _metadata();
   LabeledAudioMetadata _metadata() {
     final content = body.clone(true);
+    for (final link in content.querySelectorAll('audio, a[download], a[href]')) {
+      final path = Uri.tryParse(link.attributes['href'] ?? '')?.path ?? '';
+      final ext = EroVoiceFile.extension(path);
+      if (link.localName == 'audio' ||
+          link.attributes.containsKey('download') ||
+          EroVoiceFile.audio.contains(ext) ||
+          EroVoiceFile.archives.contains(ext)) {
+        link.remove();
+      }
+    }
     for (final node in content.querySelectorAll('br, p, div, li, tr, h1, h2')) {
       node.nodes.add(dom.Text('\n'));
     }
     final rows = content.text.split(RegExp(r'\n|[|｜]')).map(_normalize);
     final description =
-        body.querySelector('.description, [itemprop="description"]')?.innerHtml ??
+        content.querySelector('.description, [itemprop="description"]')?.text ??
         document.querySelector('meta[name="description"]')?.attributes['content'];
     return LabeledAudioMetadata.detail(
       source: UnifiedSourceKind.eroVoice.id,
@@ -319,22 +329,36 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    return (await _post(ref)).files();
+    return (await _post(ref, files: true)).files();
   }
 
-  // Detail and files are requested concurrently. Share only that in-flight
-  // page, so Retry can resolve a new signed URL.
-  final _loading = <String, Future<_Post>>{};
+  // Only pair the detail and file requests. A repeat of either is a new
+  // refresh and must not join the request it is superseding.
+  final _loading = <UnifiedSourceRef, ({bool files, Future<_Post> result})>{};
 
-  Future<_Post> _post(UnifiedSourceRef ref) => _loading.putIfAbsent(ref.detailUrl, () async {
+  Future<_Post> _post(UnifiedSourceRef ref, {bool files = false}) async {
+    final previous = _loading.remove(ref);
+    if (previous != null && previous.files != files) return previous.result;
+    final result = _readPost(ref);
+    _loading[ref] = (files: files, result: result);
     try {
-      final page = publicPage(ref.detailUrl);
-      if (page == null) throw const FormatException('Invalid EroVoice URL');
-      return _Post(await _loadPageOrCachedContent(ref), page);
+      return await result;
     } finally {
-      _loading.remove(ref.detailUrl);
+      if (_loading[ref]?.result == result) _loading.remove(ref);
     }
-  });
+  }
+
+  Future<_Post> _readPost(UnifiedSourceRef ref) async {
+    final page = publicPage(ref.detailUrl);
+    if (page == null) throw const FormatException('Invalid EroVoice URL');
+    final post = _Post(await _loadPageOrCachedContent(ref), page);
+    final expected = SourceHtmlParser.canonicalMatchKey(ref.canonicalId ?? ref.localId);
+    final actual = SourceHtmlParser.canonicalMatchKey(post.title);
+    if (expected != null && actual != null && expected != actual) {
+      throw const FormatException('EroVoice returned another work');
+    }
+    return post;
+  }
 
   @override
   Future<UnifiedSourceHealth> checkHealth() async {

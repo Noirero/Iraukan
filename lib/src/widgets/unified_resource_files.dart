@@ -92,6 +92,21 @@ typedef _Download = ({String hash, String taskHash, String url, String path, Str
 class UnifiedFiles {
   UnifiedFiles(this.resolved, this.work, this.queue, this.host, {this.offline = const {}}) {
     final source = resolved.source.source;
+    final ero = source == UnifiedSourceKind.eroVoice;
+    // Previous versions hashed the whole URL, including expiry fields.
+    // Index matching tasks once, without renaming existing files.
+    final savedKeys = <String, String>{};
+    if (ero) {
+      for (final task in queue.tasks) {
+        if (task.workId != work.id || task.hash?.startsWith('ero_voice:') != true) continue;
+        final saved = Uri.tryParse(task.downloadUrl);
+        if (saved == null || !saved.hasAuthority) continue;
+        final key = EroVoiceFile.key(saved);
+        if (task.hash == '${source.id}:${work.id}:$key' || !savedKeys.containsKey(key)) {
+          savedKeys[key] = task.hash!;
+        }
+      }
+    }
     // HentaiASMR can expose a display label different from the physical file.
     final downloadTree = source == UnifiedSourceKind.hentaiAsmr
         ? [
@@ -133,7 +148,6 @@ class UnifiedFiles {
         final headers = file['headers'];
         if (headers != null && (headers is! Map || headers.isNotEmpty)) continue;
         final uri = Uri.parse(url);
-        final ero = source == UnifiedSourceKind.eroVoice;
         if (ero) {
           if (uri.pathSegments.isEmpty) continue;
           final ext = EroVoiceFile.extension(uri.pathSegments.last);
@@ -151,20 +165,11 @@ class UnifiedFiles {
             : paths[hash]!;
         final key = ero ? EroVoiceFile.key(uri) : sha256.convert(utf8.encode(url)).toString();
         final taskHash = '${source.id}:${work.id}:$key';
-        // Older builds hashed the entire signed URL. Reuse an exact task
-        // for the same resource without renaming any user files.
-        final prior = ero
-            ? queue.tasks.where((t) {
-                if (t.workId != work.id || t.hash?.startsWith('ero_voice:') != true) return false;
-                final saved = Uri.tryParse(t.downloadUrl);
-                return t.hash == taskHash || (saved != null && EroVoiceFile.key(saved) == key);
-              }).firstOrNull
-            : null;
         downloads.putIfAbsent(
           hash,
           () => (
             hash: hash,
-            taskHash: prior?.hash ?? taskHash,
+            taskHash: savedKeys[key] ?? taskHash,
             url: url,
             path: ero
                 ? DownloadFilePathService.safePathSegment(
@@ -197,12 +202,13 @@ class UnifiedFiles {
     final rows = [...resolved.files];
     final source = resolved.source;
     final keys = {for (final item in downloads.values) item.hash: item.taskHash};
+    final listed = keys.values.toSet();
     for (final task in queue.tasks) {
       final key = task.hash;
       if (task.workId != work.id ||
           key == null ||
           !offline.containsKey(key) ||
-          keys.containsValue(key)) {
+          listed.contains(key)) {
         continue;
       }
       final name =

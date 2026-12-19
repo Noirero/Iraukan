@@ -390,6 +390,31 @@ void main() {
     },
   );
 
+  test('EroVoice rejects JSON with a misleading ftyp marker in a claimed M4A', () async {
+    network.bytes = utf8.encode('{"xxftyp":"expired"}');
+    network.contentType = 'application/octet-stream';
+    await restore([_task('ero_voice:42:a', _pending, url: _cdn).copyWith(fileName: 'rain.m4a')]);
+    final settled = service.tasksStream.firstWhere(
+      (t) => [_failed, _done].contains(t.single.status),
+    );
+    network.release.complete();
+    expect((await settled).single.status, _failed);
+  });
+
+  test('EroVoice rechecks completed byte length before local playback', () async {
+    final task = _task(
+      'ero_voice:42:rain',
+      _done,
+      url: _cdn,
+    ).copyWith(fileName: 'EroVoice/rain.mp3', totalBytes: _mp3.length * 2);
+    final file = await File('${downloads.path}/42/${task.fileName}').create(recursive: true);
+    await file.writeAsBytes([..._mp3, ..._mp3]);
+    await restore([task]);
+    expect(await service.getDownloadedFilePath(42, task.hash), file.path);
+    await file.writeAsBytes(_mp3);
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+  });
+
   for (final value in [
     '',
     '<html>Blocked</html>',

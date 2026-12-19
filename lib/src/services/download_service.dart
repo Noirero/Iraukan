@@ -256,7 +256,14 @@ class DownloadService {
           if (rejected.contains(type) ||
               await file.length() == 0 ||
               (eroFile != null &&
-                  (response.statusCode != 200 || !await EroVoiceFile.valid(file, eroFile)))) {
+                  (response.statusCode != 200 ||
+                      !await EroVoiceFile.valid(
+                        file,
+                        eroFile,
+                        expectedBytes: response.headers.value('content-encoding') == null
+                            ? int.tryParse(response.headers.value('content-length') ?? '')
+                            : null,
+                      )))) {
             await file.delete();
             throw const FormatException('No downloadable resource');
           }
@@ -1073,6 +1080,7 @@ class DownloadService {
       // 下载完成，重命名临时文件为最终文件
       if (cancelToken.isCancelled) return;
       await tempFile.rename(filePath);
+      final localBytes = _eroVoice(task.hash) ? await file.length() : null;
       if (cancelToken.isCancelled) return;
 
       _log.info('下载完成: ${task.fileName}', tag: 'Download');
@@ -1085,6 +1093,8 @@ class DownloadService {
       final completedTask = currentTask.copyWith(
         status: DownloadStatus.completed,
         completedAt: DateTime.now(),
+        downloadedBytes: localBytes,
+        totalBytes: localBytes,
       );
       _updateTask(completedTask, immediate: true); // 完成时立即保存
     } catch (e) {
@@ -1423,7 +1433,10 @@ class DownloadService {
       ),
     );
     if (await file.exists() && await file.length() > 0) {
-      if (_eroVoice(hash) && !await EroVoiceFile.valid(file, task.fileName)) return null;
+      if (_eroVoice(hash) &&
+          !await EroVoiceFile.valid(file, task.fileName, expectedBytes: task.totalBytes)) {
+        return null;
+      }
       return file.path;
     }
     return null;
