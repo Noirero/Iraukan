@@ -28,40 +28,39 @@ final unifiedDownloadsProvider = Provider((ref) => DownloadService.instance);
 
 // Share the same on-disk check between detail and History. Queue progress
 // from other works must not trigger another scan of every completed file.
-final eroVoiceOfflineProvider = StreamProvider.autoDispose.family<Map<String, String>, int>((
-  ref,
-  workId,
-) {
-  final queue = ref.watch(unifiedDownloadsProvider);
-  return Stream<List<DownloadTask>>.multi((stream) {
-        final sub = queue.tasksStream.listen(stream.add);
-        stream.onCancel = sub.cancel;
-        stream.add(queue.tasks);
-      })
-      .map(
-        (tasks) => tasks
-            .where(
-              (t) =>
-                  t.workId == workId &&
-                  t.status == DownloadStatus.completed &&
-                  t.hash?.startsWith('ero_voice:') == true,
-            )
-            .toList(),
-      )
-      .distinct(listEquals)
-      .asyncMap((tasks) async {
-        final paths = <String, String>{};
-        for (final task in tasks) {
-          try {
-            final path = await queue.getDownloadedFilePath(workId, task.hash);
-            if (path != null) paths[task.hash!] = path;
-          } on FileSystemException {
-            // Storage may be unmounted.
-          }
-        }
-        return paths;
-      });
-});
+final unifiedOfflineProvider = StreamProvider.autoDispose
+    .family<Map<String, String>, (int, UnifiedSourceKind)>((ref, key) {
+      final (workId, source) = key;
+      final queue = ref.watch(unifiedDownloadsProvider);
+      return Stream<List<DownloadTask>>.multi((stream) {
+            final sub = queue.tasksStream.listen(stream.add);
+            stream.onCancel = sub.cancel;
+            stream.add(queue.tasks);
+          })
+          .map(
+            (tasks) => tasks
+                .where(
+                  (t) =>
+                      t.workId == workId &&
+                      t.status == DownloadStatus.completed &&
+                      t.hash?.startsWith('${source.id}:') == true,
+                )
+                .toList(),
+          )
+          .distinct(listEquals)
+          .asyncMap((tasks) async {
+            final paths = <String, String>{};
+            for (final task in tasks) {
+              try {
+                final path = await queue.getDownloadedFilePath(workId, task.hash);
+                if (path != null) paths[task.hash!] = path;
+              } on FileSystemException {
+                // Storage may be unmounted.
+              }
+            }
+            return paths;
+          });
+    });
 final unifiedNameTranslatorProvider = Provider<FileNameTranslator>(
   (ref) => TranslationService().translate,
 );
@@ -258,18 +257,22 @@ class UnifiedFiles {
 
   bool get canChoose => _choices.isNotEmpty;
   List<_Download> get _choices {
-    final ero = resolved.source.source == UnifiedSourceKind.eroVoice;
-    final unavailable = {
-      if (ero)
-        for (final t in queue.tasks)
-          if (t.workId == work.id &&
-              (t.status == DownloadStatus.paused ||
-                  t.status == DownloadStatus.downloading ||
-                  t.status == DownloadStatus.pending ||
-                  offline.containsKey(t.hash)))
-            t.hash,
-    };
-    return downloads.values.where((item) => !unavailable.contains(item.taskHash)).toList();
+    final unavailable = offline.keys.toSet();
+    final occupied = <String, String?>{};
+    for (final task in queue.tasks) {
+      if (task.workId != work.id) continue;
+      occupied[task.fileName] = task.hash;
+      if (task.status == DownloadStatus.paused ||
+          task.status == DownloadStatus.downloading ||
+          task.status == DownloadStatus.pending) {
+        if (task.hash != null) unavailable.add(task.hash!);
+      }
+    }
+    return downloads.values.where((item) {
+      final path = '${resolved.source.source.label}/${item.path}';
+      return !unavailable.contains(item.taskHash) &&
+          (!occupied.containsKey(path) || occupied[path] == item.taskHash);
+    }).toList();
   }
 
   Future<void> choose(BuildContext context, bool Function() current) async {
@@ -364,11 +367,17 @@ class UnifiedFiles {
             .where((t) => t.workId == work.id && t.hash == item.taskHash)
             .firstOrNull;
         final ero = resolved.source.source == UnifiedSourceKind.eroVoice;
-        if (existing?.status == DownloadStatus.paused && !ero) {
-          await queue.resumeTasks([existing!.id]);
+        if (existing?.status == DownloadStatus.paused) {
+          if (!resume) continue;
+          if (!ero) {
+            await queue.resumeTasks([existing!.id]);
+            continue;
+          }
+        }
+        if (existing?.status == DownloadStatus.pending ||
+            existing?.status == DownloadStatus.downloading) {
           continue;
         }
-        if (ero && existing?.status == DownloadStatus.paused && !resume) continue;
         final path = ero && existing != null
             ? existing.fileName
             : '${resolved.source.source.label}/${item.path}';
@@ -435,7 +444,6 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
   bool _failed = false;
   UnifiedFiles get files => widget.files;
   String _textFor(String id, String en) => _text(context, id, en);
-  final _paths = <DownloadTask, Future<String?>>{};
 
   Future<void> _translate() async {
     if (_translated.isNotEmpty) {
@@ -544,7 +552,6 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
               for (final t in snapshot.data ?? <DownloadTask>[])
                 if (t.workId == files.work.id && t.hash != null) t.hash!: t,
             };
-            _paths.removeWhere((t, _) => tasks[t.hash] != t);
             Widget node(Map file) {
               final children = file['children'];
               final index = resolved.trackIndices[file];
@@ -694,7 +701,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
     final s = S.of(context);
     final missing = _textFor('Belum diunduh', 'Not downloaded');
     final only = files.resolved.source.source == UnifiedSourceKind.eroVoice;
-    if (only && task?.status == DownloadStatus.completed && files.offline.containsKey(task?.hash)) {
+    if (task?.status == DownloadStatus.completed && files.offline.containsKey(task?.hash)) {
       return Text(_textFor('Tersedia offline', 'Available offline'));
     }
     if (only && (task == null || task.status == DownloadStatus.completed)) {
@@ -713,19 +720,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
     }
     switch (task?.status) {
       case DownloadStatus.completed:
-        return FutureBuilder<String?>(
-          future: _paths.putIfAbsent(
-            task!,
-            () => files.queue.getDownloadedFilePath(task.workId, task.hash),
-          ),
-          builder: (context, path) => Text(
-            path.connectionState != ConnectionState.done
-                ? s.loading
-                : path.hasData
-                ? _textFor('Tersedia offline', 'Available offline')
-                : missing,
-          ),
-        );
+        return Text(missing);
       case DownloadStatus.downloading:
         final percent = (task!.totalBytes ?? 0) > 0
             ? '${(task.progress.clamp(0, 1) * 100).round()}%'

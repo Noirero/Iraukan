@@ -12,6 +12,7 @@ import 'package:kikoeru_flutter/src/services/audio_stream_strategy.dart';
 import 'package:kikoeru_flutter/src/services/cache_service.dart';
 import 'package:kikoeru_flutter/src/services/caching_stream_audio_source.dart';
 import 'package:kikoeru_flutter/src/services/log_service.dart';
+import 'package:kikoeru_flutter/src/services/playback_request.dart';
 import 'package:kikoeru_flutter/src/services/playback_session_store.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -483,6 +484,22 @@ void main() {
       expect(player.received == null, isTrue);
     },
   );
+
+  test('External redirects keep range but drop provider headers outside the player origins', () {
+    const headers = {
+      'Referer': 'https://asmr18.fans/boys/rj123456/',
+      'Origin': 'https://asmr18.fans',
+      'User-Agent': 'Hiraukan/3.8 UnifiedSources',
+      'Range': 'bytes=5-',
+    };
+    final chain = PlaybackRequest('https://asmr18.fans/file.mp3', headers);
+    chain.redirect(['https://cdn3.cloudintech.net/file.mp3']);
+    expect(chain.headers, headers);
+    chain.redirect(['https://cdn3.cloudintech.net.invalid/file.mp3']);
+    expect(chain.headers, {'Range': 'bytes=5-'});
+    chain.redirect(['https://asmr18.fans/file2.mp3']);
+    expect(chain.headers, {'Range': 'bytes=5-'});
+  });
 
   for (final preload in [false, true]) {
     for (final route in [

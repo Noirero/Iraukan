@@ -94,7 +94,7 @@ void main() {
             'title': 'Track 1',
             'type': 'audio',
             'sourceTrackId': 'chapter-1',
-            'mediaStreamUrl': 'https://cdn.example/work.m4a',
+            'mediaStreamUrl': 'https://v.weeab0o.xyz/work.m4a',
             'startOffset': '00:00:00',
             'endOffset': '00:04:18',
           },
@@ -102,7 +102,7 @@ void main() {
             'title': 'Track 2',
             'type': 'audio',
             'sourceTrackId': 'chapter-2',
-            'mediaStreamUrl': 'https://cdn.example/work.m4a',
+            'mediaStreamUrl': 'https://v.weeab0o.xyz/work.m4a',
             'startOffset': '00:04:18',
             'endOffset': '00:11:23',
             'headers': <String, String>{

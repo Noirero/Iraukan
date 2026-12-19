@@ -3,6 +3,7 @@ import 'dart:async';
 import '../models/audio_track.dart';
 import '../models/work.dart';
 import '../services/audio_file_url_resolver.dart';
+import '../utils/source_request_headers.dart';
 import 'source_adapter.dart';
 import 'asmr18_source_adapter.dart';
 import 'source_html_parser.dart';
@@ -98,29 +99,12 @@ class UnifiedSourceService {
 
   /// Restores persisted mirrors for a work and remembers the richest bundle
   /// when the user actually opens/plays it.
-  Future<UnifiedWorkBundle?> hydrateWork(
-    Work work, {
-    UnifiedSourceKind? origin,
-  }) async {
-    final existing = registry.bundleFor(work.id);
+  Future<UnifiedWorkBundle?> hydrateWork(Work work, {UnifiedSourceKind? origin}) async {
     final cached = await UnifiedSourcePreferences.loadBundle(work);
     if (cached != null) registry.register(cached);
 
-    final merged = registry.bundleFor(work.id) ??
-        (cached == null
-            ? null
-            : registry.bundleForCanonical(cached.canonicalKey));
-    if (merged != null) {
-      await UnifiedSourcePreferences.saveBundle(merged);
-      return merged;
-    }
-
-    if (existing != null) {
-      await UnifiedSourcePreferences.saveBundle(existing);
-      return existing;
-    }
-
-    final reconstructed = registry.ensureFromWork(work, origin: origin);
+    final reconstructed =
+        registry.bundleForWork(work) ?? registry.ensureFromWork(work, origin: origin);
     if (reconstructed != null) {
       await UnifiedSourcePreferences.saveBundle(reconstructed);
     }
@@ -408,10 +392,8 @@ class UnifiedSourceService {
       final title = file['title']?.toString() ??
           file['name']?.toString() ??
           SourceHtmlParser.basenameFromUrl(url, entry.key);
-      final playbackHeaders = _trackHeaders(file['headers']);
-      final rawSourceTrackId = file['sourceTrackId'] ??
-          file['trackId'] ??
-          file['id'];
+      final headers = _trackHeaders(file['headers']);
+      final rawSourceTrackId = file['sourceTrackId'] ?? file['trackId'] ?? file['id'];
       final sourceTrackId = rawSourceTrackId?.toString().trim();
       final identity = sourceTrackId != null && sourceTrackId.isNotEmpty
           ? '${resolved.source.source.id}:${resolved.source.localId}:$sourceTrackId'
@@ -438,7 +420,7 @@ class UnifiedSourceService {
                   : sourceTrackId,
           startOffset: startOffset,
           endOffset: endOffset,
-          playbackHeaders: playbackHeaders,
+          playbackHeaders: native ? headers : publicPlaybackHeaders(ref.source, url, headers),
         ),
       );
     }
@@ -493,7 +475,11 @@ class UnifiedSourceService {
     if (source == UnifiedSourceKind.asmrOne) {
       return AudioFileUrlResolver.mediaUrl(url, normalizedHost, token);
     }
-    return AudioFileUrlResolver.httpUri(url) == null ? null : url;
+    final uri = AudioFileUrlResolver.httpUri(url);
+    if (uri == null || uri.origin == AudioFileUrlResolver.serverUri(normalizedHost)?.origin) {
+      return null;
+    }
+    return url;
   }
 
   Future<Map<UnifiedSourceKind, UnifiedSourceHealth>> checkHealth() async {

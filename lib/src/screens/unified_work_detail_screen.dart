@@ -104,7 +104,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
 
   UnifiedWorkBundle? get _bundle =>
       _hydratedBundle ??
-      UnifiedSourceRegistry.instance.bundleFor(widget.work.id) ??
+      UnifiedSourceRegistry.instance.bundleForWork(widget.work) ??
       UnifiedSourceRegistry.instance.ensureFromWork(widget.work, origin: widget.historySource);
 
   UnifiedSourceKind? _manualSource(UnifiedWorkBundle bundle) {
@@ -157,24 +157,25 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     _progress = const {};
     _detailError = _trackError = false;
     _loadingDetail = _loadingTracks = false;
-    if (source?.source == UnifiedSourceKind.eroVoice) {
-      final disk = eroVoiceOfflineProvider(widget.work.id);
+    if (source != null && source.source.canDownload && source.source != UnifiedSourceKind.asmrOne) {
+      final disk = unifiedOfflineProvider((widget.work.id, source.source));
+      final only = source.source.isDownloadOnly;
       _offline = ref.read(disk).valueOrNull ?? const {};
       _offlineSubscription = ref.listenManual(disk, (_, next) {
         if (!mounted || _source != source || !next.hasValue || next.isLoading) return;
         setState(() {
           _offline = next.requireValue;
-          _updateLocalFiles();
+          if (only) _updateLocalFiles();
         });
-        if (_tracks.isNotEmpty) unawaited(_reloadProgress(_generation));
+        if (only && _tracks.isNotEmpty) unawaited(_reloadProgress(_generation));
       });
-      _updateLocalFiles();
+      if (only) _updateLocalFiles();
     }
   }
 
   void _checkDisk() {
-    if (mounted && _source?.source == UnifiedSourceKind.eroVoice) {
-      ref.invalidate(eroVoiceOfflineProvider(widget.work.id));
+    if (mounted && _offlineSubscription != null) {
+      ref.invalidate(unifiedOfflineProvider((widget.work.id, _source!.source)));
     }
   }
 
@@ -522,7 +523,11 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   Future<void> _openSource(UnifiedSourceRef source) async {
     final uri = source.source == UnifiedSourceKind.eroVoice
         ? EroVoiceSourceAdapter.publicPage(source.detailUrl)
-        : AudioFileUrlResolver.httpUri(source.detailUrl);
+        : AudioFileUrlResolver.httpUri(
+            source.source == UnifiedSourceKind.asmrOne
+                ? source.detailUrl
+                : source.detailUrl.split(RegExp('[?#]')).first,
+          );
     try {
       if (uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
     } catch (_) {
@@ -701,20 +706,27 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             child: Text(label, style: const TextStyle(fontSize: 18)),
           ),
           actions: [
-            if (only && (files == null || !files.canChoose))
-              IconButton(
-                tooltip: _text('Lihat file unduhan', 'View download files'),
-                icon: const Icon(Icons.download_outlined),
-                onPressed: _showResources,
-              )
-            else if (files != null && files.downloads.isNotEmpty)
-              IconButton(
-                tooltip: download,
-                icon: const Icon(Icons.download_outlined),
-                onPressed: () {
-                  if (only && !files.canChoose) return _showResources();
-                  final generation = _generation;
-                  files.choose(context, () => _active(generation));
+            if (only || files?.downloads.isNotEmpty == true)
+              StreamBuilder<List<DownloadTask>>(
+                stream: files?.queue.tasksStream,
+                builder: (context, _) {
+                  if (files == null || !files.canChoose) {
+                    return only
+                        ? IconButton(
+                            tooltip: _text('Lihat file unduhan', 'View download files'),
+                            icon: const Icon(Icons.folder_open_outlined),
+                            onPressed: _showResources,
+                          )
+                        : const SizedBox.shrink();
+                  }
+                  return IconButton(
+                    tooltip: download,
+                    icon: const Icon(Icons.download_outlined),
+                    onPressed: () {
+                      final generation = _generation;
+                      files.choose(context, () => _active(generation));
+                    },
+                  );
                 },
               ),
             IconButton(

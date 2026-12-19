@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
+import '../utils/source_request_headers.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
@@ -401,10 +402,18 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     }
   }
 
+  Future<(Uri, String)> _page(UnifiedSourceRef ref) async {
+    final expected = ref.canonicalId ?? ref.localId;
+    final uri = SourceHtmlParser.publicDetailUri(ref.detailUrl, baseUrl, expected);
+    if (!_isDetailUrl(uri)) throw const FormatException('Invalid ASMR+18 permalink');
+    final html = await _getHtml(uri.toString());
+    SourceHtmlParser.requireMatchingWork(expected, SourceHtmlParser.extractTitle(html));
+    return (uri, html);
+  }
+
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final html = await _getHtml(ref.detailUrl);
-    final pageUri = Uri.parse(ref.detailUrl);
+    final (pageUri, html) = await _page(ref);
     final canonical = ref.canonicalId ?? Asmr18PageParser.canonicalId(html);
     final parsedTitle = Asmr18PageParser.title(
       html,
@@ -431,15 +440,14 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
           ref.durationSeconds,
       images: cover == null ? null : <String>[cover],
       description: metadata.description,
-      sourceUrl: ref.detailUrl,
+      sourceUrl: pageUri.toString(),
       sourceId: canonical,
     );
   }
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    final html = await _getHtml(ref.detailUrl);
-    final pageUri = Uri.parse(ref.detailUrl);
+    final (pageUri, html) = await _page(ref);
     final canonical = ref.canonicalId ?? Asmr18PageParser.canonicalId(html);
     final metadata = Asmr18PageParser.metadata(html);
     final chapters = Asmr18PageParser.chapters(html, totalDuration: metadata.duration);
@@ -451,7 +459,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     if (media.isEmpty) return const [];
 
     final headers = <String, String>{
-      'Referer': ref.detailUrl,
+      'Referer': pageUri.toString(),
       'Origin': baseUrl,
       'User-Agent': _userAgent,
     };
@@ -459,23 +467,23 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     // Multiple direct audio files on ASMR+18 are distinct tracks, not mirrors.
     // Keep all of them. Chapter segmentation is only meaningful when the page
     // resolves to one continuous media stream.
-    if (media.length > 1) {
-      return media.asMap().entries.map((entry) {
-        final url = entry.value;
+    if (media.length > 1 || (media.single.slot != null && chapters.isEmpty)) {
+      return media.map((entry) {
+        final url = entry.url;
         final mediaHash =
             'asmr18:${ref.localId}:media:${SourceHtmlParser.stableNegativeId(url).abs()}';
         return <String, dynamic>{
-          'title': SourceHtmlParser.basenameFromUrl(url, entry.key),
+          'title': SourceHtmlParser.basenameFromUrl(url, entry.slot! - 1),
           'type': 'audio',
           'hash': mediaHash,
-          'sourceTrackId': 'media-${entry.key + 1}',
+          'sourceTrackId': 'media-${entry.slot}',
           'mediaStreamUrl': url,
           'headers': headers,
         };
       }).toList(growable: false);
     }
 
-    final selectedMedia = media.single;
+    final selectedMedia = media.single.url;
     final mediaHash =
         'asmr18:${ref.localId}:media:${SourceHtmlParser.stableNegativeId(selectedMedia).abs()}';
 
@@ -515,7 +523,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     }).toList(growable: false);
   }
 
-  Future<List<String>> _resolveMediaCandidates(
+  Future<List<({String url, int? slot})>> _resolveMediaCandidates(
     String html,
     Uri pageUri, {
     required String? canonical,
@@ -534,25 +542,33 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
       ]);
     }
 
-    final unique = <String>{...candidates};
+    final key = SourceHtmlParser.canonicalMatchKey(canonical ?? pageUri.path);
+    final unique = candidates.toSet();
     final direct = unique.where((url) => !_looksHls(url)).toList();
     final hls = unique.where(_looksHls).toList();
 
-    final reachableDirect = <String>[];
-    for (final candidate in direct) {
-      if (await _probe(candidate, pageUri)) reachableDirect.add(candidate);
+    // Saved media-N progress uses the original direct-file order, before filtering.
+    final reachableDirect = <({String url, int? slot})>[];
+    for (final (index, candidate) in direct.indexed) {
+      if (await _probe(candidate, pageUri, key)) {
+        reachableDirect.add((url: candidate, slot: direct.length > 1 ? index + 1 : null));
+      }
     }
     if (reachableDirect.isNotEmpty) return reachableDirect;
 
     // HLS entries are commonly alternate mirrors of the same continuous
     // player. Use the first reachable HLS to avoid duplicate logical tracks.
     for (final candidate in hls) {
-      if (await _probe(candidate, pageUri)) return <String>[candidate];
+      if (await _probe(candidate, pageUri, key)) return [(url: candidate, slot: null)];
     }
-    return const <String>[];
+    return const [];
   }
 
-  Future<bool> _probe(String url, Uri referer) async {
+  Future<bool> _probe(String url, Uri referer, String? key) async {
+    final uri = Uri.tryParse(url);
+    if (playerSourceFor(uri) != kind || SourceHtmlParser.conflictsWithWork(key, uri?.path)) {
+      return false;
+    }
     final headers = <String, String>{
       'Referer': referer.toString(),
       'Origin': baseUrl,
@@ -565,31 +581,30 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
           options: Options(
             responseType: ResponseType.plain,
             headers: headers,
+            followRedirects: false,
             sendTimeout: const Duration(seconds: 8),
             receiveTimeout: const Duration(seconds: 8),
             validateStatus: (status) =>
                 status != null && status >= 200 && status < 400,
           ),
         );
-        return (response.data ?? '').contains('#EXTM3U');
+        return response.statusCode! < 300 && (response.data ?? '').contains('#EXTM3U');
       }
 
       final response = await _client.head<void>(
         url,
         options: Options(
           headers: headers,
+          followRedirects: false,
           sendTimeout: const Duration(seconds: 8),
           receiveTimeout: const Duration(seconds: 8),
           validateStatus: (status) =>
               status != null && status >= 200 && status < 400,
         ),
       );
-      return response.statusCode != null;
+      return response.statusCode! < 300;
     } catch (_) {
-      final uri = Uri.tryParse(url);
-      return uri != null &&
-          (uri.scheme == 'http' || uri.scheme == 'https') &&
-          _looksDirectAudio(url);
+      return _looksDirectAudio(url);
     }
   }
 
@@ -615,12 +630,9 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
       url,
       options: Options(
         responseType: ResponseType.plain,
-        headers: <String, String>{
-          'Referer': '$baseUrl/',
-          'User-Agent': _userAgent,
-        },
-        validateStatus: (status) =>
-            status != null && status >= 200 && status < 400,
+        followRedirects: false,
+        headers: <String, String>{'Referer': '$baseUrl/', 'User-Agent': _userAgent},
+        validateStatus: (status) => status != null && status >= 200 && status < 300,
       ),
     );
     return response.data ?? '';

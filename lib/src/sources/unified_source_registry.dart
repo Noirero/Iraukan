@@ -12,16 +12,26 @@ class UnifiedSourceRegistry {
 
   UnifiedWorkBundle? bundleFor(int workId) => _byWorkId[workId];
 
-  UnifiedWorkBundle? bundleForCanonical(String canonicalKey) =>
-      _byCanonicalKey[canonicalKey];
+  // Legacy records may contain a provider-local number instead of a Unified ID.
+  static bool matchesWork(Work work, UnifiedWorkBundle bundle) {
+    final code = SourceHtmlParser.canonicalMatchKey(work.sourceId ?? work.title);
+    if (code != null) return bundle.canonicalKey == 'id:$code';
+    final source = sourceForUrl(work.sourceUrl);
+    return source == null || bundle.hasSource(source);
+  }
+
+  UnifiedWorkBundle? bundleForWork(Work work) {
+    final bundle = _byWorkId[work.id];
+    return bundle != null && matchesWork(work, bundle) ? bundle : null;
+  }
+
+  UnifiedWorkBundle? bundleForCanonical(String canonicalKey) => _byCanonicalKey[canonicalKey];
 
   bool contains(int workId) => _byWorkId.containsKey(workId);
 
   void register(UnifiedWorkBundle bundle) {
     final normalized = _normalizeCanonicalWork(bundle);
-    final existing = _byCanonicalKey[normalized.canonicalKey] ??
-        _byWorkId[normalized.work.id] ??
-        _byWorkId[bundle.work.id];
+    final existing = _byCanonicalKey[normalized.canonicalKey];
     if (existing == null) {
       _store(normalized, aliases: [bundle.work.id]);
       return;
@@ -55,17 +65,11 @@ class UnifiedSourceRegistry {
   /// Recreates enough source metadata for persisted history/library entries to
   /// remain usable after an app restart. A persisted multi-source bundle is
   /// loaded asynchronously by UnifiedSourceService before this fallback is used.
-  UnifiedWorkBundle? ensureFromWork(
-    Work work, {
-    UnifiedSourceKind? origin,
-    String? sourceWorkId,
-  }) {
-    final canonical = SourceHtmlParser.canonicalMatchKey(
-      work.sourceId ?? work.title,
-    );
+  UnifiedWorkBundle? ensureFromWork(Work work, {UnifiedSourceKind? origin, String? sourceWorkId}) {
+    final canonical = SourceHtmlParser.canonicalMatchKey(work.sourceId ?? work.title);
     final canonicalKey = canonical == null ? null : 'id:$canonical';
-    final existing = _byWorkId[work.id] ??
-        (canonicalKey == null ? null : _byCanonicalKey[canonicalKey]);
+    final existing =
+        bundleForWork(work) ?? (canonicalKey == null ? null : _byCanonicalKey[canonicalKey]);
     if (existing != null) {
       _byWorkId[work.id] = existing;
       if (origin == null || existing.sources.any((ref) => ref.source == origin)) {

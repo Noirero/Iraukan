@@ -88,6 +88,25 @@ void main() {
     UnifiedSourceRegistry.instance.clear();
   });
 
+  test('Hydration keeps equal provider numbers separate in memory and after restart', () async {
+    final registry = UnifiedSourceRegistry.instance;
+    final service = UnifiedSourceService(adapters: const [], registry: registry);
+    const japanese = Work(
+      id: 42,
+      sourceId: '42',
+      title: 'Same',
+      sourceUrl: 'https://japaneseasmr.com/42/',
+    );
+    final other = japanese.copyWith(sourceUrl: 'https://e.erovoice.us/42.html');
+    final first = await service.hydrateWork(japanese);
+    expect(first!.sources.single.source, UnifiedSourceKind.japaneseAsmr);
+    final next = await service.hydrateWork(other);
+    expect(next!.sources.single.source, UnifiedSourceKind.eroVoice);
+    registry.clear();
+    final restored = await service.hydrateWork(japanese);
+    expect(restored!.sources.single.source, UnifiedSourceKind.japaneseAsmr);
+  });
+
   test('same canonical id merges into one logical work with stable id', () async {
     final registry = UnifiedSourceRegistry.instance;
     final asmr = _candidate(
