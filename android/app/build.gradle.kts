@@ -17,6 +17,8 @@ val hasReleaseKeystore = releaseKeystoreFile?.exists() == true
 val betaKeystoreFile = rootProject.file("hiraukan-beta-key.jks")
 
 android {
+    // Only the userspace backend is used. Do not ship the root CLI tools.
+    packaging.jniLibs.excludes += setOf("**/libwg.so", "**/libwg-quick.so")
     // Keep the Kotlin/Java namespace stable for now so native channel classes do not need to move.
     // Android install identity is controlled by applicationId below.
     namespace = "com.meteor.kikoeruflutter"
@@ -98,6 +100,7 @@ flutter {
 // artifacts aligned on 1.6.1, which contains the 32-bit FLAC extractor fix,
 // while retaining Android's native AudioTrack playback backend.
 dependencies {
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
     // flutter_local_notifications 10+ requires core library desugaring on
     // Android even when scheduled notifications are not used.
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")

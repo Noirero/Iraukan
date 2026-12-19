@@ -1,10 +1,14 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/screens/preferences_screen.dart';
 import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/services/proxy_config.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/widgets/responsive_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -21,10 +25,33 @@ Widget _testApp({TargetPlatform platform = TargetPlatform.android}) {
 }
 
 void main() {
-  setUp(() {
+  late Directory root;
+  setUpAll(() async {
+    root = await Directory.systemTemp.createTemp('preferences-');
+    Hive.init(root.path);
+  });
+  tearDownAll(() async {
+    await Hive.close();
+    await root.delete(recursive: true);
+  });
+  setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
     ProxyConfig.mode = ProxyMode.system;
     ProxyConfig.address = '127.0.0.1:7890';
+  });
+
+  testWidgets('Android network preferences open Iraukan VPN next to Proxy', (tester) async {
+    await tester.pumpWidget(_testApp());
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Iraukan VPN'), 300, scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Proxy'), findsOneWidget);
+    await tester.tap(find.text('Iraukan VPN'));
+    await tester.pumpAndSettle();
+    expect(find.text('Import config file (.conf)'), findsOneWidget);
+    expect(find.text('Switch proxy to Direct'), findsOneWidget);
   });
 
   testWidgets('proxy settings open as one dialog with manual address field', (
@@ -68,10 +95,10 @@ void main() {
 
     await tester.pumpWidget(_testApp());
     await tester.pumpAndSettle();
-    final preloadTile = find.text('Preload Next Track').first;
-    await tester.ensureVisible(preloadTile);
+    final preloadTile = find.text('Preload Next Track');
+    await tester.scrollUntilVisible(preloadTile, 250, scrollable: find.byType(Scrollable).first);
     await tester.pump();
-    await tester.tap(find.text('Preload Next Track').first);
+    await tester.tap(preloadTile);
     await tester.pumpAndSettle();
 
     expect(find.byType(ResponsiveDialog), findsOneWidget);

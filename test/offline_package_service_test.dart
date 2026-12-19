@@ -21,6 +21,8 @@ import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show Kiko
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/offline_package_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/services/vpn_route.dart';
+import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/widgets/file_selection_dialog.dart';
 import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
@@ -60,6 +62,8 @@ DownloadTask _task(String hash, DownloadStatus status, {String? url}) => Downloa
 // concurrency limit. Recording the requests also catches duplicate transfers.
 class _Network implements HttpClientAdapter {
   final requests = <RequestOptions>[];
+  final started = Completer<void>();
+  int? declared;
   final release = Completer<void>();
   int? firstStatus;
   String? contentType;
@@ -75,6 +79,7 @@ class _Network implements HttpClientAdapter {
   ) async {
     if (!options.uri.path.contains('/cover/')) {
       requests.add(options);
+      if (!started.isCompleted) started.complete();
       if (requests.length == 1 && redirect != null) {
         return ResponseBody.fromString(
           '',
@@ -100,7 +105,7 @@ class _Network implements HttpClientAdapter {
       data,
       200,
       headers: {
-        'content-length': ['${data.length}'],
+        'content-length': ['${declared ?? data.length}'],
         if (contentType != null) 'content-type': [contentType!],
       },
     );
@@ -389,6 +394,35 @@ void main() {
       expect(network.requests, hasLength(1));
     },
   );
+
+  test('VPN loss pauses an in-flight transfer and blocks its late completion', () async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(VpnController.channel, (_) async => {
+      'state': 'failed', 'reason': 'interrupted',
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(VpnController.channel, null);
+      VpnRoute.blocked = false;
+    });
+    await restore([_task('a', _pending)]);
+    await network.started.future.timeout(const Duration(seconds: 5));
+    await VpnController().refresh();
+    network.release.complete();
+    expect(service.tasks.single.status, _paused);
+    expect(await service.getDownloadedFilePath(42, 'a'), isNull);
+    await service.resumeTask(service.tasks.single.id);
+    expect(network.requests, hasLength(1));
+    expect(service.tasks.single.status, isNot(_done));
+  });
+
+  test('a truncated download is not published as an offline file', () async {
+    network.declared = 2000;
+    await restore([_task('a', _pending)]);
+    final settled = service.tasksStream.firstWhere((t) => [_failed, _done].contains(t.single.status));
+    network.release.complete();
+    expect((await settled).single.status, _failed);
+    expect(await service.getDownloadedFilePath(42, 'a'), isNull);
+  });
 
   test('EroVoice rejects JSON with a misleading ftyp marker in a claimed M4A', () async {
     network.bytes = utf8.encode('{"xxftyp":"expired"}');

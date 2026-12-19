@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +12,8 @@ import '../utils/snackbar_util.dart';
 import '../utils/l10n_extensions.dart';
 import '../../l10n/app_localizations.dart';
 import '../services/proxy_config.dart';
+import '../services/vpn_controller.dart';
+import 'vpn_screen.dart';
 import '../widgets/responsive_dialog.dart';
 import '../widgets/radio_option_group.dart';
 import '../widgets/settings_option_dialog.dart';
@@ -325,6 +329,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (Platform.isAndroid) VpnTile(onReturn: () {
+                  if (dialogContext.mounted) {
+                    setDialogState(() => proxyMode = ref.read(proxySettingsProvider).mode);
+                  }
+                }),
+                if (VpnController.instance.wanted)
+                  Text(vpnProxyNotice(context))
+                else
                 CompactRadioOptionGroup<ProxyMode>(
                   groupValue: proxyMode,
                   options: [

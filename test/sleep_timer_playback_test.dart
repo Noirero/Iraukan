@@ -8,6 +8,7 @@ import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/services/vpn_route.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _first = AudioTrack(
@@ -22,6 +23,8 @@ const _second = AudioTrack(
 );
 
 class _Player extends Fake implements AudioPlayer {
+  @override
+  AudioSource? get audioSource => null;
   final states = StreamController<PlayerState>.broadcast();
   int plays = 0;
   int seeks = 0;
@@ -113,6 +116,22 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     await temp.delete(recursive: true);
+  });
+
+  testWidgets('VPN interruption ignores a late end of stream during remote playback', (tester) async {
+    final player = _Player();
+    final service = _Service(player, queue: [_first, _second]);
+    addTearDown(() => VpnRoute.blocked = false);
+    var ended = false;
+    service.trackEndStream.listen((_) => ended = true);
+    VpnRoute.close();
+    player.complete();
+    await tester.pump();
+    expect(ended, isFalse);
+    expect(service.currentTrack, _first);
+    expect(player.loads, 0);
+    expect(player.plays, 0);
+    await service.dispose();
   });
 
   for (final mode in LoopMode.values) {
