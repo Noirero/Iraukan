@@ -35,6 +35,7 @@ const _running = DownloadStatus.downloading;
 const _done = DownloadStatus.completed;
 const _paused = DownloadStatus.paused;
 const _failed = DownloadStatus.failed;
+final _mp3 = [0xff, 0xfb, 0x90, 0x64, ...List.filled(413, 0)];
 
 AudioFile _file(String hash) => AudioFile(
   type: 'file',
@@ -62,6 +63,7 @@ class _Network implements HttpClientAdapter {
   final release = Completer<void>();
   int? firstStatus;
   String? contentType;
+  List<int>? bytes;
   bool offline = false;
   bool echoUrlOnFailure = false;
   String? redirect;
@@ -93,11 +95,12 @@ class _Network implements HttpClientAdapter {
       }
       await release.future;
     }
-    return ResponseBody.fromString(
-      'audio',
+    final data = bytes ?? utf8.encode('audio');
+    return ResponseBody.fromBytes(
+      data,
       200,
       headers: {
-        'content-length': ['5'],
+        'content-length': ['${data.length}'],
         if (contentType != null) 'content-type': [contentType!],
       },
     );
@@ -298,6 +301,7 @@ void main() {
       await tester.runAsync(() async {
         await restore([]);
         const page = 'https://e.erovoice.us/2026/12/example.html';
+        network.bytes = _mp3;
         const hash = 'ero_voice:$page:0';
         final files = UnifiedFiles(
           const ResolvedSourceTracks(
@@ -326,6 +330,177 @@ void main() {
       });
     },
   );
+
+  test(
+    'EroVoice restores an archive by work and public file identity after reorder and rename',
+    () async {
+      const source = UnifiedSourceRef(
+        source: UnifiedSourceKind.eroVoice,
+        localId: 'RJ123456',
+        detailUrl: 'https://e.erovoice.us/2026/12/example.html',
+      );
+      UnifiedFiles view(Work work, String sig, {bool reverse = false}) {
+        final rows = [
+          for (final part in ['a', 'b'])
+            {
+              'title': '$sig.zip',
+              'hash': part,
+              'type': 'archive',
+              'mediaDownloadUrl': 'https://cdn.test/$part/rain.zip?sig=$sig',
+            },
+        ];
+        return UnifiedFiles(
+          ResolvedSourceTracks(
+            source: source,
+            files: reverse ? rows.reversed.toList() : rows,
+            usedFallback: false,
+          ),
+          work,
+          service,
+          _host,
+        );
+      }
+
+      await restore([]);
+      final first = view(_work, 'old');
+      final hash = first.taskHash('a')!;
+      network.bytes = base64Decode(
+        'UEsDBBQAAAAAACVak13uQOUFBwAAAAcAAAAIAAAAUmFpbi50eHRmaXh0dXJlUEsBAhQDFAAAAAAAJVqTXe5A5QUHAAAABwAAAAgAAAAAAAAAAAAAAIABAAAAAFJhaW4udHh0UEsFBgAAAAABAAEANgAAAC0AAAAAAA==',
+      );
+      await service.addTask(
+        workId: 42,
+        workTitle: _work.title,
+        fileName: 'EroVoice/${first.downloads['a']!.path}',
+        downloadUrl: first.downloads['a']!.url,
+        hash: hash,
+      );
+      await finish(1);
+      final original = await service.getDownloadedFilePath(42, hash);
+      expect(original, isNotNull);
+      await service.dispose();
+      service = DownloadService.resetForTesting(network);
+      await service.initialize();
+      final fresh = view(_work.copyWith(title: 'New title'), 'new', reverse: true);
+      expect(fresh.taskHash('a'), hash);
+      expect(await service.getDownloadedFilePath(42, fresh.taskHash('a')), original);
+      expect(await service.getDownloadedFilePath(42, fresh.taskHash('b')), isNull);
+      expect(view(_work.copyWith(id: 43), 'new').taskHash('a'), isNot(hash));
+      expect(await service.getDownloadedFilePath(43, hash), isNull);
+      expect(network.requests, hasLength(1));
+    },
+  );
+
+  test('EroVoice rejects JSON with a misleading ftyp marker in a claimed M4A', () async {
+    network.bytes = utf8.encode('{"xxftyp":"expired"}');
+    network.contentType = 'application/octet-stream';
+    await restore([_task('ero_voice:42:a', _pending, url: _cdn).copyWith(fileName: 'rain.m4a')]);
+    final settled = service.tasksStream.firstWhere(
+      (t) => [_failed, _done].contains(t.single.status),
+    );
+    network.release.complete();
+    expect((await settled).single.status, _failed);
+  });
+
+  test('EroVoice rechecks completed byte length before local playback', () async {
+    final task = _task(
+      'ero_voice:42:rain',
+      _done,
+      url: _cdn,
+    ).copyWith(fileName: 'EroVoice/rain.mp3', totalBytes: _mp3.length * 2);
+    final file = await File('${downloads.path}/42/${task.fileName}').create(recursive: true);
+    await file.writeAsBytes([..._mp3, ..._mp3]);
+    await restore([task]);
+    expect(await service.getDownloadedFilePath(42, task.hash), file.path);
+    await file.writeAsBytes(_mp3);
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+  });
+
+  for (final value in [
+    '',
+    '<html>Blocked</html>',
+    '{"error":"expired"}',
+    '#EXTM3U\nsong.mp3',
+    'ID3 fake response',
+    'not an archive',
+  ]) {
+    test(
+      'EroVoice rejects disguised payload ${value.isEmpty ? "empty" : value.split("\n").first}',
+      () async {
+        network.bytes = utf8.encode(value);
+        network.contentType = 'application/octet-stream';
+        final archive = value == 'not an archive';
+        final task = _task('ero_voice:42:a', _pending, url: _cdn);
+        await restore([archive ? task.copyWith(fileName: 'test.zip') : task]);
+        final failure = service.tasksStream.firstWhere((tasks) => tasks.single.status == _failed);
+        network.release.complete();
+        await failure.timeout(const Duration(seconds: 5));
+        expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+      },
+    );
+  }
+
+  test(
+    'EroVoice restores pending, renews expired URLs on retry, and waits for manual Resume',
+    () async {
+      network.firstStatus = 403;
+      network.bytes = _mp3;
+      final old = _task('ero_voice:42:a', _pending, url: '$_cdn&sig=old');
+      final paused = _task('ero_voice:42:b', _paused, url: 'https://cdn.test/b.mp3');
+      final failed = service.tasksStream.firstWhere(
+        (t) => t.isNotEmpty && t.first.status == _failed,
+      );
+      await restore([old, paused]);
+      await failed.timeout(const Duration(seconds: 5));
+      expect(network.requests.single.uri.queryParameters['sig'], 'old');
+      Future<EnqueueResult> refresh(DownloadTask task, String url) => service.addTask(
+        workId: task.workId,
+        workTitle: 'Renamed',
+        fileName: task.fileName,
+        hash: task.hash,
+        downloadUrl: url,
+      );
+      expect(await refresh(paused, '${paused.downloadUrl}?sig=updated'), EnqueueResult.paused);
+      expect(await refresh(old, '$_cdn&sig=new'), EnqueueResult.retried);
+      await finish(1);
+      expect(network.requests.last.uri.queryParameters['sig'], 'new');
+      expect(service.tasks.last.status, _paused);
+      final done = service.tasksStream.firstWhere((t) => t.every((task) => task.status == _done));
+      await service.resumeTasks([service.tasks.last.id]);
+      await done.timeout(const Duration(seconds: 5));
+      expect(network.requests.last.uri.queryParameters['sig'], 'updated');
+      expect(network.requests, hasLength(3));
+    },
+  );
+
+  for (final target in [
+    'https://public.test/file.mp3',
+    '$_host/file.mp3',
+    'https://cdn.test/a.mp3?cookie=secret',
+    'http://public.test/file.mp3',
+  ]) {
+    test('EroVoice rechecks redirect to $target without account headers', () async {
+      await StorageService.setString('server_cookie', 'test=private-fixture');
+      service.updateSession(host: _host, token: 'private-fixture');
+      network.redirect = target;
+      network.bytes = _mp3;
+      final allowed = target == 'https://public.test/file.mp3';
+      final finalState = service.tasksStream.firstWhere(
+        (tasks) => tasks.isNotEmpty && tasks.single.status == (allowed ? _done : _failed),
+      );
+      await restore([_task('ero_voice:42:a', _pending, url: _cdn)], ready: false);
+      network.release.complete();
+      await finalState.timeout(const Duration(seconds: 5));
+      expect(network.requests.length, allowed ? 2 : 1);
+      for (final request in network.requests) {
+        expect(request.followRedirects, isFalse);
+        expect(
+          request.headers.keys.map((k) => k.toLowerCase()),
+          isNot(anyElement(isIn(['authorization', 'cookie']))),
+        );
+        expect(request.uri.toString(), isNot(contains('private-fixture')));
+      }
+    });
+  }
 
   for (final redirect in [false, true]) {
     test(
@@ -359,7 +534,7 @@ void main() {
   test('restored provider-local files stay offline until the actual file disappears', () async {
     const hash = 'ero_voice:BJ123456:0';
     final file = await File('${downloads.path}/-42/EroVoice/a.mp3').create(recursive: true);
-    await file.writeAsString('audio');
+    await file.writeAsBytes(_mp3);
     await restore([
       DownloadTask(
         id: 'local',

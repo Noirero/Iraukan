@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kikoeru_flutter/src/extensions/asmr18_audio_extension.dart';
@@ -8,6 +10,7 @@ import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/source_html_parser.dart';
@@ -17,6 +20,118 @@ import 'package:kikoeru_flutter/src/utils/source_request_headers.dart';
 import 'fixtures/detail_pages.dart';
 
 void main() {
+  test('EroVoice rejects a different work returned at the same post URL', () async {
+    final adapter = EroVoiceSourceAdapter(
+      dio: fixtureClient(eroPage.replaceAll('RJ123456', 'RJ654321')),
+    );
+    await expectLater(adapter.loadTracks(eroRef), throwsFormatException);
+    await expectLater(adapter.loadDetail(eroRef), throwsFormatException);
+  });
+
+  test('EroVoice does not read download labels as credits or repeat the release row', () async {
+    final adapter = EroVoiceSourceAdapter(
+      dio: fixtureClient('''
+      <article><p><a href="/Rain.zip">Voice Actor: Download</a></p>
+      <div class="description">Release: Sep/02/2026<br>Evening rain.</div></article>
+    '''),
+    );
+    final work = await adapter.loadDetail(eroRef);
+    expect(work.vas, isNull);
+    expect(work.release, '2026-09-02');
+    expect(work.description, 'Evening rain.');
+  });
+
+  test('EroVoice fresh retry cannot reuse an older in-flight response', () async {
+    final client = Dio();
+    final first = Completer<void>();
+    final release = Completer<void>();
+    client.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (request, handler) async {
+          final old = !first.isCompleted;
+          if (old) {
+            first.complete();
+            await release.future;
+          }
+          handler.resolve(
+            Response<String>(
+              requestOptions: request,
+              statusCode: 200,
+              data: old ? eroPage : eroPage.replaceAll('Rain.mp3', 'Wind.mp3'),
+            ),
+          );
+        },
+      ),
+    );
+    final adapter = EroVoiceSourceAdapter(dio: client);
+    final original = adapter.loadTracks(eroRef);
+    await first.future;
+    final fresh = adapter.loadTracks(eroRef);
+    release.complete();
+    expect((await original).first['title'], 'Rain.mp3');
+    expect((await fresh).first['title'], 'Wind.mp3');
+  });
+
+  test('EroVoice reads labeled post data and real downloads, never streaming URLs', () async {
+    final adapter = EroVoiceSourceAdapter(dio: fixtureClient(eroPage));
+    final work = await adapter.loadDetail(eroRef);
+    expect((work.name, work.age, work.release), ('North Studio', 'R18', '2026-09-02'));
+    expect(work.vas!.single.name, 'Nara');
+    expect(work.tags!.map((t) => t.name), ['Rain', 'Garden']);
+    expect(work.description, 'Quiet footsteps in a rainy garden.');
+    final files = await adapter.loadTracks(eroRef);
+    expect(files.map((f) => f['title']), ['Rain.mp3', 'Garden.zip']);
+    expect(files.map((f) => f['type']), ['audio', 'archive']);
+    expect(files.first['size'], 2048);
+    expect(files.last['sizeLabel'], '4 MB');
+    expect(files.last['mediaDownloadUrl'], 'https://e.erovoice.us/Garden.zip');
+    expect(files.every((f) => f['mediaStreamUrl'] == null), isTrue);
+    expect(work.children!.map((f) => f.hash), files.map((f) => f['hash']));
+  });
+
+  test('EroVoice skips absent metadata, unrelated origins and hidden content', () async {
+    final adapter = EroVoiceSourceAdapter(
+      dio: fixtureClient('''
+      <article><h1>Night</h1><div hidden>Rating: R18</div>
+      <nav>Circle: Unknown</nav><a href="javascript:fake()">a.mp3</a>
+      <a href="https://user@files.invalid/a.mp3">Link</a></article>
+    '''),
+    );
+    final work = await adapter.loadDetail(eroRef);
+    expect([
+      work.age,
+      work.release,
+      work.vas,
+      work.tags,
+      work.name,
+      work.description,
+    ], everyElement(isNull));
+    expect(await adapter.loadTracks(eroRef), isEmpty);
+    expect(EroVoiceSourceAdapter.publicPage('https://erovoice.us.example.org/work'), isNull);
+    expect(
+      EroVoiceSourceAdapter.publicPage('${eroRef.detailUrl}?token=private#detail').toString(),
+      eroRef.detailUrl,
+    );
+  });
+
+  test(
+    'EroVoice link identity ignores order, labels and expiry but keeps file selectors',
+    () async {
+      Future<List<dynamic>> files(String html) =>
+          EroVoiceSourceAdapter(dio: fixtureClient(html)).loadTracks(eroRef);
+      final original = await files(eroPage);
+      final updated = await files('''
+      <a href="/Garden.zip">Another title</a>
+      <a href="https://files.invalid/audio/Rain.mp3?expires=567&amp;sig=new">Wind</a>
+      <a href="https://files.invalid/audio/Rain.mp3?part=2">Part two</a>
+    ''');
+      expect(updated[0]['hash'], original[1]['hash']);
+      expect(updated[1]['hash'], original[0]['hash']);
+      expect(updated[1]['hash'], isNot(updated[2]['hash']));
+      expect(updated[1]['mediaDownloadUrl'], endsWith('sig=new'));
+    },
+  );
+
   const directRef = UnifiedSourceRef(
     source: UnifiedSourceKind.hentaiAsmr,
     localId: 'RJ123456',

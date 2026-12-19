@@ -30,6 +30,7 @@ import 'package:kikoeru_flutter/src/services/subtitle_language_settings.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
@@ -154,6 +155,8 @@ class _Queue extends Fake implements DownloadService {
   List<DownloadTask> tasks = [];
   final paths = <String, String>{};
   final queued = <String>[];
+  final urls = <String>[];
+  final files = <String, (String, String)>{};
   final keys = <String, String>{};
   @override
   Stream<List<DownloadTask>> get tasksStream => changes.stream;
@@ -177,7 +180,9 @@ class _Queue extends Fake implements DownloadService {
     String? relativePath,
   }) async {
     queued.add('$workId:$fileName');
+    urls.add(downloadUrl);
     keys[fileName] = hash!;
+    files[hash] = (fileName, downloadUrl);
     return EnqueueResult.added;
   }
 
@@ -188,8 +193,8 @@ class _Queue extends Fake implements DownloadService {
           id: hash,
           workId: work.id,
           workTitle: 'Work',
-          fileName: hash,
-          downloadUrl: 'https://media.invalid/$hash',
+          fileName: files[hash]?.$1 ?? hash,
+          downloadUrl: files[hash]?.$2 ?? 'https://media.invalid/$hash',
           hash: hash,
           createdAt: DateTime(2026),
           totalBytes: 200,
@@ -987,7 +992,7 @@ void main() {
       await UnifiedSourcePreferences.savePreferredSource(second);
       await show(t, work);
       await choose(t, a.kind.label);
-      expect(find.text('Sumber: EroVoice'), findsOneWidget);
+      expect(find.text('Sumber: EroVoice · Khusus unduhan'), findsOneWidget);
       expect(find.text('track JapaneseASMR'), findsNothing);
       expect(find.byIcon(Icons.play_arrow), findsNothing);
       expect(await UnifiedSourcePreferences.loadPreferredSource(), second);
@@ -1082,34 +1087,222 @@ void main() {
     },
   );
 
-  testWidgets(
-    'EroVoice remains download-only when files are unreadable and on retry',
-    (t) async {
-      only(UnifiedSourceKind.eroVoice);
-      a.tracks = () async => [];
-      await show(t, work);
-      expect(find.text('Resource Files · Khusus unduhan'), findsOneWidget);
-      expect(
-        find.text('File unduhan belum dapat dibaca otomatis.'),
-        findsOneWidget,
-      );
-      expect(find.byTooltip('Buka EroVoice'), findsOneWidget);
-      expect(find.byTooltip('Unduh file'), findsNothing);
-      a.tracks = () async => [direct('voice.mp3')];
-      await t.tap(find.text('Coba lagi'));
+  testWidgets('EroVoice remains download-only when files are unreadable and on retry', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [];
+    await show(t, work);
+    expect(find.text('Resource Files · Khusus unduhan'), findsOneWidget);
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsOneWidget);
+    expect(find.byTooltip('Buka EroVoice'), findsOneWidget);
+    expect(find.text('Buka EroVoice'), findsOneWidget);
+    expect(find.byTooltip('Lihat file unduhan'), findsOneWidget);
+    await t.tap(find.byTooltip('Lihat file unduhan'));
+    await t.pumpAndSettle();
+    expect(find.byType(CheckboxListTile), findsNothing);
+    expect(find.text('Download'), findsNothing);
+    expect(find.byTooltip('Unduh file'), findsNothing);
+    a.tracks = () async => [direct('voice.mp3')];
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Unduh file'), findsOneWidget);
+    expect(find.text('voice.mp3'), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    await t.tap(find.byIcon(Icons.bookmark_border));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Ditandai'));
+    await t.pump();
+    await t.tap(find.text('Konfirmasi'));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Mark · Ditandai'), findsOneWidget);
+  });
+
+  testWidgets('EroVoice shows verified credits and queues a subset or all without playback', (
+    t,
+  ) async {
+    registry.clear();
+    registry.register(
+      const UnifiedWorkBundle(work: work, canonicalKey: 'id:RJ123456', sources: [eroRef]),
+    );
+    final q = _Queue();
+    await show(
+      t,
+      work,
+      adapter: EroVoiceSourceAdapter(dio: fixtureClient(eroPage)),
+      queue: q,
+    );
+    await t.pumpAndSettle();
+    expect(find.byType(BackButton), findsOneWidget);
+    expect(find.byType(AspectRatio), findsWidgets);
+    for (final label in [
+      'RJ123456',
+      'Evening garden',
+      'Sumber: EroVoice · Khusus unduhan',
+      'Tidak bisa diputar langsung dari EroVoice.',
+      'Tanggal rilis: 2026-09-02',
+      'Tag (2)',
+      'Deskripsi',
+      'Rain.mp3',
+      'Garden.zip',
+      'MP3 · 2.0 KB',
+      'ZIP · 4 MB',
+      'Favorit',
+      'Beri rating',
+      'Koleksi',
+    ]) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.textContaining('Rating R18'), findsOneWidget);
+    expect(find.textContaining('Circle: North Studio'), findsOneWidget);
+    expect(find.textContaining('Pengisi suara: Nara'), findsOneWidget);
+    expect(find.byTooltip('Terjemahkan nama folder dan file'), findsOneWidget);
+    expect(find.text('Belum diunduh'), findsNWidgets(2));
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(
+      t.getTopLeft(find.text('Favorit')).dy,
+      greaterThan(t.getTopLeft(find.text('Garden.zip')).dy),
+    );
+    expect(
+      t.getTopLeft(find.byTooltip('Unduh file')).dx,
+      lessThan(t.getTopLeft(find.byIcon(Icons.bookmark_border)).dx),
+    );
+    await t.tap(find.byTooltip('Unduh file'));
+    await t.pumpAndSettle();
+    await t.tap(find.widgetWithText(CheckboxListTile, 'Garden.zip'));
+    await t.pump();
+    await t.tap(find.text('Unduh (1)'));
+    await t.pumpAndSettle();
+    expect(q.urls.single, endsWith('Rain.mp3?sig=old'));
+    await t.tap(find.byTooltip('Unduh file'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Unduh (2)'));
+    await t.pumpAndSettle();
+    expect(q.urls, hasLength(3));
+    expect(q.urls.last, endsWith('Garden.zip'));
+    expect(q.keys.values.toSet(), hasLength(2));
+  });
+
+  testWidgets('EroVoice follows pending, progress, retry, local resume, archive and deletion', (
+    t,
+  ) async {
+    only(UnifiedSourceKind.eroVoice);
+    final q = _Queue();
+    final playback = _Playback();
+    var sig = 'expired';
+    a.tracks = () async => [
+      {...direct('Rain.mp3'), 'mediaDownloadUrl': 'https://media.invalid/Rain.mp3?sig=$sig'},
+      direct('Garden.zip', type: 'archive'),
+    ];
+    await show(t, work, playback: playback, queue: q);
+    await t.tap(find.byTooltip('Unduh Rain.mp3'));
+    await t.pumpAndSettle();
+    final key = q.keys.values.single;
+    q.paths[key] = '/sandbox/Rain.mp3';
+    for (final (state, label) in [
+      (DownloadStatus.pending, 'Menunggu'),
+      (DownloadStatus.downloading, 'Mengunduh · 25%'),
+      (DownloadStatus.paused, 'Lanjutkan unduhan'),
+      (DownloadStatus.failed, 'Coba unduh lagi'),
+    ]) {
+      q.emit(state);
       await t.pumpAndSettle();
-      expect(find.byTooltip('Unduh file'), findsOneWidget);
-      expect(find.text('voice.mp3'), findsOneWidget);
+      expect(find.text(label), findsOneWidget);
       expect(find.byIcon(Icons.play_arrow), findsNothing);
-      await t.tap(find.byIcon(Icons.bookmark_border));
-      await t.pumpAndSettle();
-      await t.tap(find.text('Ditandai'));
-      await t.pump();
-      await t.tap(find.text('Konfirmasi'));
-      await t.pumpAndSettle();
-      expect(find.byTooltip('Mark · Ditandai'), findsOneWidget);
-    },
-  );
+    }
+    sig = 'renewed';
+    await t.tap(find.text('Coba unduh lagi'));
+    await t.pumpAndSettle();
+    expect(q.urls.last, endsWith('sig=renewed'));
+    expect(q.keys.values.single, key);
+    await t.tap(find.byTooltip('Unduh Garden.zip'));
+    q.paths[q.keys.values.last] = '/sandbox/Garden.zip';
+    q.emit(DownloadStatus.completed);
+    await t.pumpAndSettle();
+    expect(find.text('Tersedia offline'), findsNWidgets(2));
+    expect(find.textContaining('Arsip perlu diekstrak'), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+    expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
+    await t.tap(find.byTooltip('Putar file lokal Rain.mp3'));
+    await t.pumpAndSettle();
+    final local = playback.currentTrack!;
+    expect(
+      (local.hash, local.url, local.sourceKey),
+      (key, 'file:///sandbox/Rain.mp3', 'ero_voice'),
+    );
+    expect(local.playbackHeaders, isEmpty);
+    await TrackPlaybackProgressStore.instance.save(
+      local,
+      const Duration(seconds: 16),
+      duration: const Duration(seconds: 64),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('Rain.mp3 · 00:16'), findsOneWidget);
+    await t.tap(find.textContaining('Lanjutkan mendengarkan'));
+    await t.pumpAndSettle();
+    expect(playback.position, const Duration(seconds: 16));
+    a.tracks = () async => [];
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pumpAndSettle();
+    expect(find.byIcon(Icons.play_arrow), findsNWidgets(2));
+    expect(find.text('Buka EroVoice'), findsOneWidget);
+    q.paths.remove(key);
+    q.emit(DownloadStatus.completed);
+    await t.pumpAndSettle();
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
+    expect(find.text('Tersedia offline'), findsOneWidget);
+  });
+
+  testWidgets('EroVoice manual view keeps local Mark and ignores late files after Automatic', (
+    t,
+  ) async {
+    registry.clear();
+    register(work, [UnifiedSourceKind.eroVoice, second]);
+    a = Adapter(UnifiedSourceKind.eroVoice);
+    var api = 0;
+    final delayed = Completer<List<dynamic>>();
+    a.tracks = () => delayed.future;
+    await show(t, work, onApi: () => api++);
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+    await choose(t, 'EroVoice');
+    expect(find.text('track JapaneseASMR'), findsNothing);
+    expect(find.text('Resource Files · Khusus unduhan'), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    await t.tap(find.byIcon(Icons.bookmark_border));
+    await t.pump(const Duration(seconds: 1));
+    await t.pump(const Duration(seconds: 1));
+    await t.tap(find.text('Ditunda'));
+    await t.pump();
+    await t.tap(find.text('Konfirmasi'));
+    await t.pump(const Duration(seconds: 1));
+    await t.pump(const Duration(seconds: 1));
+    await choose(t, 'Otomatis');
+    delayed.complete([direct('old.mp3')]);
+    await t.pumpAndSettle();
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+    expect(find.text('old.mp3'), findsNothing);
+    expect(find.byTooltip('Mark · Ditunda'), findsOneWidget);
+    expect(api, 0);
+  });
+
+  testWidgets('EroVoice narrow dark English layout keeps long names and actions accessible', (
+    t,
+  ) async {
+    only(UnifiedSourceKind.eroVoice);
+    final name = '${'long ' * 12}rain.mp3';
+    a.detail = () async => work.copyWith(title: 'Evening garden ' * 6);
+    a.tracks = () async => [direct(name)];
+    await show(t, work, narrow: true, english: true);
+    expect(find.text('Resource Files · Download only'), findsOneWidget);
+    expect(find.text('Not downloaded'), findsOneWidget);
+    expect(find.text(name), findsOneWidget);
+    expect(find.textContaining('Rating R18'), findsNothing);
+    expect(find.text('Description'), findsNothing);
+    expect(find.byTooltip('Download $name'), findsOneWidget);
+    await t.tap(find.byTooltip('Download files'));
+    await t.pumpAndSettle();
+    expect(find.text('Download (1)'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
 
   for (final (label, files) in [
     (
