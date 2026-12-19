@@ -123,6 +123,40 @@ void main() {
     }
   });
 
+  testWidgets('missing heartbeats expire a previously valid connection', (t) async {
+    phase = 'connected';
+    await vpn.run('connect', id: 'a');
+    expect(VpnRoute.blocked, isFalse);
+    await t.pump(const Duration(seconds: 91));
+    expect(VpnRoute.blocked, isTrue);
+    expect(vpn.phase, VpnPhase.failed);
+    expect(vpn.ip, isNull);
+    await vpn.refresh();
+    expect(VpnRoute.blocked, isTrue);
+  });
+
+  test('a switch cannot use proof from the previous profile', () async {
+    phase = 'connected';
+    await vpn.run('connect', id: 'a');
+    messenger.setMockMethodCallHandler(channel, (_) async => state());
+    await vpn.run('connect', id: 'b');
+    expect(VpnRoute.blocked, isTrue);
+    expect(vpn.phase, VpnPhase.failed);
+    expect(vpn.ip, isNull);
+  });
+
+  test('failure to persist VPN intent blocks the permission flow', () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'require') throw PlatformException(code: 'storage');
+      return state();
+    });
+    await vpn.run('connect', id: 'a');
+    expect(calls, ['status', 'require']);
+    expect(vpn.reason, 'storage');
+    expect(VpnRoute.blocked, isTrue);
+  });
+
   test('manual and system proxy modes are preserved and cannot be stacked', () async {
     for (final mode in [ProxyMode.system, ProxyMode.manual]) {
       ProxyConfig.mode = mode;
@@ -154,6 +188,13 @@ void main() {
         isNot(contains(marker)),
       );
     }
+    expect(LogService.instance.logs.any((e) => e.message.contains(marker)), isFalse);
+    const nested = {
+      'notes': ['[Interface]\nPresharedKey = $marker'],
+      'wg_preshared_key': marker,
+    };
+    expect(const PortableBackupSanitizer().sanitizeMap(nested).toString(), isNot(contains(marker)));
+    LogService.instance.captureOutput('Pre-shared_key: $marker');
     expect(LogService.instance.logs.any((e) => e.message.contains(marker)), isFalse);
   });
 

@@ -32,6 +32,10 @@ final class VpnProfile {
         return name;
     }
 
+    private static boolean invalidAddress(InetAddress address) {
+        return address.isLoopbackAddress() || address.isAnyLocalAddress() || address.isMulticastAddress();
+    }
+
     static Config parse(String text, String packageId) throws Invalid {
         if (text.isEmpty() || text.length() > MAX_BYTES) throw new Invalid("format");
         // wg-quick permits repeated sections/last-value-wins. Never guess which
@@ -45,8 +49,14 @@ final class VpnProfile {
             else if (line.equals("[peer]") && section == 1) section = 2;
             else {
                 int eq = line.indexOf('=');
-                if (section == 0 || eq <= 0 || line.startsWith("[")
-                        || !fields.add(line.substring(0, eq).trim())) throw new Invalid("format");
+                if (section == 0 || eq <= 0 || line.startsWith("[")) throw new Invalid("format");
+                String field = line.substring(0, eq).trim();
+                if (!fields.add(field)) throw new Invalid("format");
+                if (field.equals("endpoint") && (line.contains("@") || line.contains("%")))
+                    throw new Invalid("endpoint");
+                // InetNetwork treats a negative prefix like an omitted mask.
+                if (line.contains("/-") && (field.equals("address") || field.equals("allowedips")))
+                    throw new Invalid(field.equals("address") ? "address" : "routes");
             }
         }
         if (section != 2) throw new Invalid("format");
@@ -65,14 +75,16 @@ final class VpnProfile {
             if (endpoint.getPort() == 0 || endpoint.getHost() == null) throw new Invalid("endpoint");
             // A hostname would need DNS before the tunnel exists.
             try {
-                InetAddresses.parse(endpoint.getHost().replace("[", "").replace("]", ""));
+                if (invalidAddress(InetAddresses.parse(endpoint.getHost().replace("[", "").replace("]", ""))))
+                    throw new Invalid("endpoint");
             } catch (Exception e) {
                 throw new Invalid("endpoint");
             }
-            if (iface.getAddresses().stream().noneMatch(a -> a.getAddress() instanceof Inet4Address))
+            if (iface.getAddresses().stream().noneMatch(a -> a.getAddress() instanceof Inet4Address)
+                    || iface.getAddresses().stream().anyMatch(a -> invalidAddress(a.getAddress())))
                 throw new Invalid("address");
             if (iface.getDnsServers().isEmpty() || !iface.getDnsSearchDomains().isEmpty()
-                    || iface.getDnsServers().stream().anyMatch(InetAddress::isLoopbackAddress))
+                    || iface.getDnsServers().stream().anyMatch(VpnProfile::invalidAddress))
                 throw new Invalid("dns");
             boolean ipv6 = iface.getAddresses().stream().anyMatch(a -> a.getAddress() instanceof Inet6Address)
                     || iface.getDnsServers().stream().anyMatch(a -> a instanceof Inet6Address);

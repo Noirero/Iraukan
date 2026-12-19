@@ -71,6 +71,13 @@ final class VpnRuntime {
             up = state == State.UP;
             if (!up) lost();
         }
+        @Override public void onAvailable(Network candidate) {
+            // Only API 26+ guarantees an initial link properties callback.
+            if (Build.VERSION.SDK_INT < 26) {
+                LinkProperties links = cm.getLinkProperties(candidate);
+                if (links != null) onLinkPropertiesChanged(candidate, links);
+            }
+        }
         @Override public void onLinkPropertiesChanged(Network candidate, LinkProperties links) {
             if (network != null || lost) return;
             NetworkCapabilities caps = cm.getNetworkCapabilities(candidate);
@@ -122,7 +129,7 @@ final class VpnRuntime {
     }
 
     void arm(String id) throws Exception {
-        store.require(true);
+        if (!store.required()) throw new VpnProfile.Invalid("storage");
         failure = "permission";
         stop();
         store.edit("connect", id, null, null);

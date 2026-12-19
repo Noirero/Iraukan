@@ -455,7 +455,9 @@ class AudioPlayerService {
     if (_audioHandler case final _AudioPlayerHandler handler) {
       handler.mediaItem.add(null);
     }
-    await _clearPlaybackSession();
+    // A closed VPN gate during cold start is temporary. Keep the saved
+    // queue and position for the next restore, but expose no loaded track.
+    if (!_isRestoringSession || !VpnRoute.blocked) await _clearPlaybackSession();
   }
 
   Future<void> _loadTrack(

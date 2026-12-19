@@ -31,6 +31,7 @@ import 'src/services/download_service.dart';
 import 'src/services/audio_haptics_service.dart';
 import 'src/services/floating_lyric_service.dart';
 import 'src/services/log_service.dart';
+import 'src/services/log_export_redactor.dart';
 import 'src/services/audio_player_service.dart';
 import 'src/services/playback_history_service.dart';
 import 'src/services/platform_appearance_service.dart';
@@ -361,6 +362,7 @@ void main(List<String> args) async {
     },
     zoneSpecification: ZoneSpecification(
       print: (self, parent, zone, line) {
+        if (containsVpnSecret(line)) return;
         parent.print(zone, line);
         LogService.instance.captureOutput(line);
       },

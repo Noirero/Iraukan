@@ -25,7 +25,7 @@ String redactLogForExport(String entry) {
 }
 
 final _vpnSecret = RegExp(
-  r'\[Interface\]|\b(?:PrivateKey|PresharedKey|wireguard[_-]?Config|vpn[_-]?Config)["\x27]?\s*[:=]',
+  r'\[Interface\]|(?:private|pre[-_ ]?shared)[-_ ]?key["\x27]?\s*[:=]|(?:wireguard|vpn)[_-]?config["\x27]?\s*[:=]',
   caseSensitive: false,
 );
 
@@ -87,4 +87,5 @@ bool _isSensitive(String name) =>
     name.endsWith('secret') ||
     name.endsWith('secretkey') ||
     name.endsWith('privatekey') ||
+    name.endsWith('presharedkey') ||
     name.endsWith('signature');

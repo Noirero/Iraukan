@@ -25,6 +25,7 @@ public final class VpnBridge {
     private final MethodChannel channel;
     private final Consumer<Map<String, Object>> listener;
     private MethodChannel.Result pending;
+    private int pendingCode;
     private String pendingName;
     private boolean detached;
 
@@ -72,10 +73,12 @@ public final class VpnBridge {
         try {
             switch (call.method) {
                 case "status": submit(result, () -> {}); break;
+                case "require": submit(result, () -> vpn.store.require(true)); break;
                 case "check": submit(result, vpn::check); break;
                 case "off": submit(result, vpn::off); break;
                 case "connect":
                     pending = result;
+                    pendingCode = PERMISSION;
                     vpn.worker.execute(() -> {
                         try {
                             vpn.arm(id);
@@ -87,6 +90,7 @@ public final class VpnBridge {
                     break;
                 case "file":
                     pending = result;
+                    pendingCode = DOCUMENT;
                     pendingName = name;
                     activity.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                             .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), DOCUMENT);
@@ -126,12 +130,13 @@ public final class VpnBridge {
 
     public boolean handleActivityResult(int code, int outcome, Intent data) {
         if (code != PERMISSION && code != DOCUMENT) return false;
+        if (code != pendingCode) return true;
         MethodChannel.Result result = pending;
         pending = null;
         if (result == null) return true;
         if (code == PERMISSION) {
             if (outcome == Activity.RESULT_OK) submit(result, vpn::connect);
-            else submit(result, () -> {}); // arm already persisted the closed gate
+            else submit(result, () -> {}); // VPN intent is already persistent
         } else if (outcome == Activity.RESULT_OK && data != null && data.getData() != null) {
             String label = pendingName;
             Uri uri = data.getData();

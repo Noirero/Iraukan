@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -24,10 +25,12 @@ class VpnController extends ChangeNotifier {
   bool get wanted => phase != VpnPhase.off;
   bool get direct => ProxyConfig.mode == ProxyMode.direct;
   int _revision = 0;
+  static const _proofLifetime = Duration(seconds: 90);
+  Timer? _expiry;
 
   Future<void> initialize() async {
     channel.setMethodCallHandler((call) async {
-      if (call.method == 'changed' && (!busy || call.arguments['state'] == 'failed')) {
+      if (call.method == 'changed' && (phase != VpnPhase.connecting || call.arguments['state'] == 'failed')) {
         _revision++;
         await _apply(call.arguments as Map);
       }
@@ -51,11 +54,15 @@ class VpnController extends ChangeNotifier {
     checked = null;
   }
 
-  Future<void> _close() async {
+  Future<void> _close({bool requireVpn = false}) async {
+    _expiry?.cancel();
     VpnRoute.close();
     _clearIp();
     final downloads = DownloadService.instance;
     await Future.wait([
+      // Record intent before waiting for media and download shutdown. Do not
+      // request permission or unbind the old route until all three succeed.
+      if (requireVpn) channel.invokeMethod<void>('require'),
       downloads.pauseTasks(downloads.tasks.map((t) => t.id)),
       AudioPlayerService.stopForRouteChange(),
     ]);
@@ -75,7 +82,8 @@ class VpnController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _apply(Map state, {bool allowOff = false, bool connecting = false}) async {
+  Future<void> _apply(Map state, {bool allowOff = false, bool connecting = false, String? requested}) async {
+    final expected = requested ?? (connecting ? null : selected);
     if (state['profiles'] is Map) {
       profiles = Map<String, String>.from(state['profiles'] as Map);
       selected = state['selected'] as String;
@@ -89,16 +97,23 @@ class VpnController extends ChangeNotifier {
       country = state['country'];
       checked = DateTime.fromMillisecondsSinceEpoch(state['checked']);
     }
+    final age = checked == null ? _proofLifetime : DateTime.now().difference(checked!).abs();
     if (on &&
         (connecting || phase == VpnPhase.connected) &&
         direct &&
+        (expected == null || selected == expected) &&
         profiles.containsKey(selected) &&
         ip != null &&
         InternetAddress.tryParse(ip!) != null &&
         RegExp(r'^[A-Z]{2}$').hasMatch(country!) &&
-        DateTime.now().difference(checked!).abs() < const Duration(seconds: 90)) {
+        age < _proofLifetime) {
       phase = VpnPhase.connected;
+      // A lost platform callback or stalled probe must not leave the previous
+      // result on screen or keep the gate open indefinitely.
+      _expiry?.cancel();
+      _expiry = Timer(_proofLifetime - age, () => unawaited(_fail('interrupted')));
     } else if (state['state'] == 'off' && allowOff) {
+      _expiry?.cancel();
       phase = VpnPhase.off;
     } else {
       await _fail(reason ?? 'interrupted');
@@ -127,14 +142,20 @@ class VpnController extends ChangeNotifier {
       phase = VpnPhase.connecting;
       reason = null;
     }
-    notifyListeners();
     try {
-      if (change) await _close();
+      final closing = change ? _close(requireVpn: action == 'connect') : null;
+      notifyListeners();
+      if (closing != null) await closing;
       final state = await channel.invokeMapMethod(action, {
         if (id != null) 'id': id,
         if (name != null) 'name': name,
       });
-      await _apply(state!, allowOff: action == 'off' || !wanted, connecting: action == 'connect');
+      await _apply(
+        state!,
+        allowOff: action == 'off' || !wanted,
+        connecting: action == 'connect',
+        requested: action == 'connect' ? id : null,
+      );
     } catch (error) {
       final code = error is PlatformException ? error.code : 'service';
       if (change || (checking && wanted)) {

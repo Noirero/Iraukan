@@ -338,6 +338,27 @@ void main() {
     },
   );
 
+  test('blocked cold start preserves the saved queue without starting HLS', () async {
+    final player = _Player();
+    final service = AudioPlayerService.forTesting(player);
+    addTearDown(service.dispose);
+    addTearDown(() => VpnRoute.blocked = false);
+    const store = SharedPreferencesPlaybackSessionStore();
+    const track = AudioTrack(id: 'vpn', title: 'track', url: 'https://media.invalid/a.m3u8');
+    await store.save(const PlaybackSessionSnapshot(
+      queue: [track], currentIndex: 0, position: Duration(seconds: 18), ownerKey: '$authOrigin\nfixture',
+    ));
+    VpnRoute.close();
+    await service.restorePlaybackSession();
+    expect(player.received, isNull);
+    expect(service.currentTrack, isNull);
+    expect((await store.load())?.position, const Duration(seconds: 18));
+    VpnRoute.blocked = false;
+    await service.restorePlaybackSession();
+    expect(service.currentTrack?.id, 'vpn');
+    expect(player.starts, 0);
+  });
+
   test('a lost VPN blocks HLS start and replay', () async {
     final player = _Player();
     final service = AudioPlayerService.forTesting(player);
