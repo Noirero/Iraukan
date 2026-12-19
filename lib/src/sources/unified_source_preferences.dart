@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/work.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'unified_source_registry.dart';
 
 class UnifiedSourcePreferences {
   static const _enabledKey = 'unified_sources_enabled_v1';
@@ -121,13 +122,14 @@ class UnifiedSourcePreferences {
         );
       }
       if (sources.isEmpty) return null;
-      return UnifiedWorkBundle(
+      final bundle = UnifiedWorkBundle(
         work: work,
         canonicalKey: item['canonicalKey']?.toString() ??
             canonicalKey ??
             'work:${work.id}',
         sources: sources,
       );
+      if (UnifiedSourceRegistry.matchesWork(work, bundle)) return bundle;
     }
     return null;
   }

@@ -5,6 +5,7 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as parser;
 
 import '../models/work.dart';
+import '../utils/source_request_headers.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'japanese_asmr_verified_catalog.dart';
 import 'labeled_audio_metadata.dart';
@@ -713,11 +714,19 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     );
   }
 
+  Future<JapaneseAsmrPageParser> _page(UnifiedSourceRef ref) async {
+    final html = await _getSourceText(ref.detailUrl);
+    SourceHtmlParser.requireMatchingWork(
+      ref.canonicalId ?? ref.localId,
+      SourceHtmlParser.extractTitle(html),
+    );
+    return JapaneseAsmrPageParser._(html);
+  }
+
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final html = await _getSourceText(ref.detailUrl);
+    final page = await _page(ref);
     final pageUri = Uri.parse(ref.detailUrl);
-    final page = JapaneseAsmrPageParser._(html);
     final canonical = ref.canonicalId ?? page._canonical;
     final parsedTitle = page._title(ref.title ?? ref.localId, canonical);
     final metadata = page._metadata(parsedTitle);
@@ -751,9 +760,8 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    final html = await _getSourceText(ref.detailUrl);
+    final page = await _page(ref);
     final pageUri = Uri.parse(ref.detailUrl);
-    final page = JapaneseAsmrPageParser._(html);
     final totalDuration = page._total ?? page._metadata('').duration ?? ref.durationSeconds;
     final chapters = page._chapters(totalDuration);
     final key = SourceHtmlParser.canonicalMatchKey(
@@ -804,21 +812,6 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
 
   static String _publicPage(Uri uri) => '${uri.origin}${uri.path}';
 
-  // Only the provider and its bundled catalog's media origin may receive
-  // player headers. A successful HEAD on an unrelated ad is not proof.
-  static bool _playerOrigin(String url) {
-    final uri = Uri.tryParse(url);
-    return uri != null &&
-        uri.scheme == 'https' &&
-        uri.userInfo.isEmpty &&
-        uri.host.isNotEmpty &&
-        const {
-          baseUrl,
-          'https://www.japaneseasmr.com',
-          'https://v.weeab0o.xyz',
-        }.contains(uri.origin);
-  }
-
   Future<String?> _resolveMedia(JapaneseAsmrPageParser page, Uri pageUri, String? code) async {
     final candidates = SourceHtmlParser.extractPlayableUrls(page._body.innerHtml, base: pageUri);
     final direct = await _firstReachable(candidates, pageUri, code);
@@ -840,7 +833,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     // Player 1 / Player 2 are commonly embedded documents. Preserve DOM order
     // so the first usable player wins, and only continue when it cannot resolve.
     for (final playerUrl in JapaneseAsmrPageParser.embeddedPlayerUrls(page._raw, pageUri)) {
-      if (!_playerOrigin(playerUrl)) continue;
+      if (!isPlayerOrigin(kind, playerUrl)) continue;
       try {
         final playerHtml = await _getHtml(playerUrl, referer: _publicPage(pageUri));
         final candidates = SourceHtmlParser.extractPlayableUrls(
@@ -861,7 +854,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
     final direct = candidates.where((url) => !_looksHls(url));
     final hls = candidates.where(_looksHls);
     for (final candidate in <String>[...direct, ...hls]) {
-      if (!_playerOrigin(candidate)) continue;
+      if (!isPlayerOrigin(kind, candidate)) continue;
       final mediaCode = SourceHtmlParser.canonicalMatchKey(Uri.parse(candidate).path);
       if (code != null && mediaCode != null && mediaCode != code) continue;
       if (await _probe(candidate, referer)) return candidate;
@@ -955,7 +948,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter {
   }
 
   Future<String> _getSourceText(String url) async {
-    if (!_playerOrigin(url) || !_isDetailUrl(Uri.parse(url))) {
+    if (!isPlayerOrigin(kind, url) || !_isDetailUrl(Uri.parse(url))) {
       throw const FormatException('Invalid JapaneseASMR detail origin');
     }
     url = _publicPage(Uri.parse(url));

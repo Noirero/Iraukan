@@ -500,6 +500,40 @@ void main() {
     expect(switched.source.source, _one);
   });
 
+  testWidgets('History fallback drops stale credentials and private page queries', (tester) async {
+    registry.register(_bundle([_japanese]));
+    adapters[_japanese]!.files = [];
+    final saved = _saved.copyWith(
+      url: 'https://v.weeab0o.xyz/RJ123456.m3u8',
+      playbackHeaders: const {
+        'Cookie': 'old-cookie',
+        'Authorization': 'old-account',
+        'X-Account': 'old-id',
+        'Referer': 'https://japaneseasmr.com/123/?session=private#old',
+        'Origin': 'https://japaneseasmr.com',
+      },
+    );
+    await showCard(tester, _work, saved);
+    await resume(tester);
+    expect(player.selected?.playbackHeaders, {
+      'Referer': 'https://japaneseasmr.com/123/',
+      'Origin': 'https://japaneseasmr.com',
+    });
+    expect(player.relative, const Duration(seconds: 42));
+  });
+
+  testWidgets('History fallback keeps provider headers off unrelated origins', (tester) async {
+    registry.register(_bundle([_japanese]));
+    adapters[_japanese]!.files = [];
+    final saved = _saved.copyWith(
+      url: 'https://v.weeab0o.xyz.invalid/RJ123456.m3u8',
+      playbackHeaders: const {'Referer': 'https://japaneseasmr.com/123/'},
+    );
+    await showCard(tester, _work, saved);
+    await resume(tester);
+    expect(player.selected?.playbackHeaders, isEmpty);
+  });
+
   testWidgets('unavailable original mirror keeps the saved local chapter', (tester) async {
     registry.register(_bundle([_one, _japanese]));
     adapters[_japanese]!.files = [];

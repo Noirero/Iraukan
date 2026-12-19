@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
+import '../utils/source_request_headers.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
@@ -401,10 +402,18 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     }
   }
 
+  Future<(Uri, String)> _page(UnifiedSourceRef ref) async {
+    final expected = ref.canonicalId ?? ref.localId;
+    final uri = SourceHtmlParser.publicDetailUri(ref.detailUrl, baseUrl, expected);
+    if (!_isDetailUrl(uri)) throw const FormatException('Invalid ASMR+18 permalink');
+    final html = await _getHtml(uri.toString());
+    SourceHtmlParser.requireMatchingWork(expected, SourceHtmlParser.extractTitle(html));
+    return (uri, html);
+  }
+
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final html = await _getHtml(ref.detailUrl);
-    final pageUri = Uri.parse(ref.detailUrl);
+    final (pageUri, html) = await _page(ref);
     final canonical = ref.canonicalId ?? Asmr18PageParser.canonicalId(html);
     final parsedTitle = Asmr18PageParser.title(
       html,
@@ -431,15 +440,14 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
           ref.durationSeconds,
       images: cover == null ? null : <String>[cover],
       description: metadata.description,
-      sourceUrl: ref.detailUrl,
+      sourceUrl: pageUri.toString(),
       sourceId: canonical,
     );
   }
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    final html = await _getHtml(ref.detailUrl);
-    final pageUri = Uri.parse(ref.detailUrl);
+    final (pageUri, html) = await _page(ref);
     final canonical = ref.canonicalId ?? Asmr18PageParser.canonicalId(html);
     final metadata = Asmr18PageParser.metadata(html);
     final chapters = Asmr18PageParser.chapters(html, totalDuration: metadata.duration);
@@ -451,7 +459,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     if (media.isEmpty) return const [];
 
     final headers = <String, String>{
-      'Referer': ref.detailUrl,
+      'Referer': pageUri.toString(),
       'Origin': baseUrl,
       'User-Agent': _userAgent,
     };
@@ -553,6 +561,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
   }
 
   Future<bool> _probe(String url, Uri referer) async {
+    if (!isPlayerOrigin(kind, url)) return false;
     final headers = <String, String>{
       'Referer': referer.toString(),
       'Origin': baseUrl,
@@ -565,31 +574,30 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
           options: Options(
             responseType: ResponseType.plain,
             headers: headers,
+            followRedirects: false,
             sendTimeout: const Duration(seconds: 8),
             receiveTimeout: const Duration(seconds: 8),
             validateStatus: (status) =>
                 status != null && status >= 200 && status < 400,
           ),
         );
-        return (response.data ?? '').contains('#EXTM3U');
+        return response.statusCode! < 300 && (response.data ?? '').contains('#EXTM3U');
       }
 
       final response = await _client.head<void>(
         url,
         options: Options(
           headers: headers,
+          followRedirects: false,
           sendTimeout: const Duration(seconds: 8),
           receiveTimeout: const Duration(seconds: 8),
           validateStatus: (status) =>
               status != null && status >= 200 && status < 400,
         ),
       );
-      return response.statusCode != null;
+      return response.statusCode! < 300;
     } catch (_) {
-      final uri = Uri.tryParse(url);
-      return uri != null &&
-          (uri.scheme == 'http' || uri.scheme == 'https') &&
-          _looksDirectAudio(url);
+      return _looksDirectAudio(url);
     }
   }
 
@@ -615,12 +623,9 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
       url,
       options: Options(
         responseType: ResponseType.plain,
-        headers: <String, String>{
-          'Referer': '$baseUrl/',
-          'User-Agent': _userAgent,
-        },
-        validateStatus: (status) =>
-            status != null && status >= 200 && status < 400,
+        followRedirects: false,
+        headers: <String, String>{'Referer': '$baseUrl/', 'User-Agent': _userAgent},
+        validateStatus: (status) => status != null && status >= 200 && status < 300,
       ),
     );
     return response.data ?? '';

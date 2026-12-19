@@ -145,6 +145,97 @@ void main() {
     detailUrl: 'https://asmr18.fans/boys/rj123456/',
   );
 
+  for (final (source, page) in [(directRef, directPage), (chapterRef, chapterPage)]) {
+    test('${source.source.label} limits History requests to the public detail page', () async {
+      final dio = fixtureClient(page);
+      final requests = <RequestOptions>[];
+      dio.interceptors.insert(
+        0,
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            requests.add(request);
+            handler.next(request);
+          },
+        ),
+      );
+      final adapter = source == directRef
+          ? HentaiAsmrSourceAdapter(dio: dio)
+          : Asmr18SourceAdapter(dio: dio);
+      final restored = source.copyWith(detailUrl: '${source.detailUrl}?session=private#saved');
+      final detail = await adapter.loadDetail(restored);
+      final files = await adapter.loadTracks(restored);
+      expect(requests.take(2).map((r) => r.uri.toString()), [source.detailUrl, source.detailUrl]);
+      expect(detail.sourceUrl, source.detailUrl);
+      expect(files, isNotEmpty);
+      for (final request in requests) {
+        expect(request.followRedirects, isFalse);
+        expect(request.headers.toString(), isNot(contains('private')));
+      }
+      expect(files.first['headers'].toString(), isNot(contains('private')));
+      final count = requests.length;
+      final foreign = source.copyWith(detailUrl: 'https://unrelated.invalid/rj123456/');
+      await expectLater(adapter.loadDetail(foreign), throwsFormatException);
+      await expectLater(adapter.loadTracks(foreign), throwsFormatException);
+      expect(requests, hasLength(count));
+    });
+  }
+
+  for (final source in [directRef, chapterRef, japaneseRef]) {
+    test(
+      '${source.source.label} rejects a conflicting work title before using its media',
+      () async {
+        final dio = fixtureClient('''
+        <h1>[RJ654321] Another work</h1>
+        <audio src="/public.mp3"></audio>
+      ''');
+        final adapter = switch (source.source) {
+          UnifiedSourceKind.hentaiAsmr => HentaiAsmrSourceAdapter(dio: dio),
+          UnifiedSourceKind.asmr18 => Asmr18SourceAdapter(dio: dio),
+          _ => JapaneseAsmrSourceAdapter(dio: dio),
+        };
+        await expectLater(adapter.loadDetail(source), throwsFormatException);
+        await expectLater(adapter.loadTracks(source), throwsFormatException);
+      },
+    );
+  }
+
+  test('JapaneseASMR cover headers require the matching HTTPS origin', () {
+    for (final origin in ['http://pic.weeabo0.xyz', 'https://pic.weeabo0.xyz:9443']) {
+      expect(sourceImageHeadersFor('$origin/cover.jpg'), isNull);
+    }
+  });
+
+  test('ASMR+18 only probes the provider or its public media origin', () async {
+    final dio = fixtureClient('''
+      <audio src="https://cdn3.cloudintech.net.invalid/ad.mp3"></audio>
+      <audio src="https://cdn3.cloudintech.net/file/RJ123456/1.m3u8"></audio>
+    ''');
+    final hosts = <String>[];
+    dio.interceptors.insert(
+      0,
+      InterceptorsWrapper(
+        onRequest: (request, handler) {
+          hosts.add(request.uri.host);
+          handler.next(request);
+        },
+      ),
+    );
+    final files = await Asmr18SourceAdapter(dio: dio).loadTracks(chapterRef);
+    expect(hosts, ['asmr18.fans', 'cdn3.cloudintech.net']);
+    expect(files.single['mediaStreamUrl'], endsWith('/RJ123456/1.m3u8'));
+  });
+
+  test('ASMR Hentai rejects transcript cues outside the playable duration', () {
+    const track = AudioTrack(id: 'a_one', title: 'Rain', url: '', duration: Duration(seconds: 10));
+    final result = SourceSubtitleService.parseAsmrHentaiTranscript({
+      'b': [
+        {'a': 10, 'b': 'At the end'},
+        {'a': 12, 'b': 'Too late'},
+      ],
+    }, track: track);
+    expect(result, isNull);
+  });
+
   test('HentaiASMR matches names and durations by URL, not page position', () async {
     final adapter = HentaiAsmrSourceAdapter(dio: fixtureClient(directPage));
     final work = await adapter.loadDetail(directRef);
@@ -293,7 +384,7 @@ void main() {
       const html = '''
       <h1>Night garden</h1>
       <script>const ad = '<a>01 Ad00:00:00</a>';
-        const stream = 'https://cdn.example.test/main.m3u8';</script>
+        const stream = 'https://cdn3.cloudintech.net/main.m3u8';</script>
     ''';
       final files = await Asmr18SourceAdapter(dio: fixtureClient(html)).loadTracks(chapterRef);
       expect(files.single['title'], 'Night garden');

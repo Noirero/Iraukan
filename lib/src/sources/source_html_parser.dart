@@ -20,6 +20,27 @@ class SourceHtmlParser {
     return '$prefix$digits';
   }
 
+  // Restored permalinks may include private query parameters or fragments.
+  static Uri publicDetailUri(String url, String baseUrl, String expected) {
+    final uri = Uri.parse(url);
+    if (uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        uri.host.isEmpty ||
+        (uri.origin != baseUrl && uri.origin != baseUrl.replaceFirst('://', '://www.'))) {
+      throw const FormatException('Invalid detail origin');
+    }
+    requireMatchingWork(expected, uri.path);
+    return Uri.parse('${uri.origin}${uri.path}');
+  }
+
+  static void requireMatchingWork(String expected, String? actual) {
+    final key = canonicalMatchKey(expected);
+    final found = canonicalMatchKey(actual);
+    if (key != null && found != null && key != found) {
+      throw const FormatException('Provider returned another work');
+    }
+  }
+
   /// Stable Work.id for a logical unified work.
   ///
   /// RJ identifiers deliberately map to their numeric component so a unified

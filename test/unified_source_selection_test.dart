@@ -243,7 +243,11 @@ void main() {
             UnifiedSourceRef(
               source: k,
               localId: '${w.id}',
-              detailUrl: 'https://example.invalid/${w.id}',
+              detailUrl: switch (k) {
+                UnifiedSourceKind.hentaiAsmr => 'https://hentaiasmr.moe/rj${w.id}.html',
+                UnifiedSourceKind.asmr18 => 'https://asmr18.fans/boys/rj${w.id}/',
+                _ => 'https://example.invalid/${w.id}',
+              },
             ),
         ],
       ),
@@ -536,6 +540,101 @@ void main() {
     await t.pumpAndSettle();
     expect(find.textContaining('Subtitle'), findsNothing);
     expect(find.byTooltip('Putar Rain'), findsOneWidget);
+  });
+
+  testWidgets('Direct picker excludes paused and busy files until an explicit resume', (t) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    final queue = _Queue();
+    addTearDown(queue.changes.close);
+    a.tracks = () async => [direct('rain.mp3'), direct('wind.mp3')];
+    await show(t, work, queue: queue);
+    await t.tap(find.byTooltip('Unduh file'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Unduh (2)'));
+    await t.pumpAndSettle();
+    queue.paths[queue.keys.values.first] = '/download/rain.mp3';
+    queue.emit(DownloadStatus.paused);
+    await t.pumpAndSettle();
+    expect(find.text('Lanjutkan unduhan'), findsOneWidget);
+    await t.tap(find.byTooltip('Unduh file'));
+    await t.pumpAndSettle();
+    expect(find.widgetWithText(CheckboxListTile, 'rain.mp3'), findsNothing);
+    await t.tap(find.text('Unduh (1)'));
+    await t.pumpAndSettle();
+    expect(queue.queued.last, endsWith('/wind.mp3'));
+    queue.paths[queue.keys.values.last] = '/download/wind.mp3';
+    for (final state in [
+      DownloadStatus.pending,
+      DownloadStatus.downloading,
+      DownloadStatus.paused,
+    ]) {
+      queue.emit(state);
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Unduh file'), findsNothing);
+    }
+  });
+
+  testWidgets('Direct downloads recheck disk on return before offering another download', (
+    t,
+  ) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    final queue = _Queue();
+    addTearDown(queue.changes.close);
+    a.tracks = () async => [direct('rain.mp3')];
+    await show(t, work, queue: queue);
+    await t.tap(find.byTooltip('Unduh file'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Unduh (1)'));
+    await t.pumpAndSettle();
+    queue.paths[queue.keys.values.single] = '/download/rain.mp3';
+    queue.emit(DownloadStatus.completed);
+    await t.pumpAndSettle();
+    expect(find.text('Tersedia offline'), findsOneWidget);
+    queue.paths.clear();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(find.text('Tersedia offline'), findsNothing);
+    expect(find.text('Belum diunduh'), findsOneWidget);
+    expect(find.byTooltip('Unduh file'), findsOneWidget);
+  });
+
+  test('External resolution excludes account media and private playback headers', () {
+    final resolved = ResolvedSourceTracks(
+      source: registry.bundleFor(work.id)!.sources.last,
+      usedFallback: false,
+      files: [
+        {...direct('account.mp3'), 'mediaStreamUrl': '$host/private.mp3'},
+        {
+          ...direct('public.mp3'),
+          'mediaStreamUrl': 'https://v.weeab0o.xyz/public.mp3',
+          'headers': {
+            'Cookie': 'other-session',
+            'authorization': 'Bearer old',
+            'X-Account': 'account',
+            'Referer': 'https://japaneseasmr.com/123456/',
+          },
+        },
+      ],
+    );
+    final tracks = service.buildAudioTracks(work: work, resolved: resolved, host: host, token: '');
+    expect(tracks.map((t) => t.title), ['public.mp3']);
+    expect(tracks.single.playbackHeaders, {'Referer': 'https://japaneseasmr.com/123456/'});
+  });
+
+  test('External resolution keeps public headers on the declared media origin', () {
+    final resolved = ResolvedSourceTracks(
+      source: registry.bundleFor(work.id)!.sources.last,
+      usedFallback: false,
+      files: [
+        {
+          ...direct('unrelated.mp3'),
+          'headers': {'Referer': 'https://japaneseasmr.com/123456/'},
+        },
+      ],
+    );
+    final tracks = service.buildAudioTracks(work: work, resolved: resolved, host: host, token: '');
+    expect(tracks.single.playbackHeaders, isEmpty);
   });
 
   testWidgets('HentaiASMR keeps the original queue file for a named track', (
@@ -944,6 +1043,7 @@ void main() {
             ...direct('stream.mp3'),
             'hash': 'shared',
             'title': 'Scene $i',
+            'mediaStreamUrl': 'https://v.weeab0o.xyz/stream.mp3',
             'sourceTrackId': 'part-$i',
             'startOffset': 100 * i,
             'endOffset': 100 * (i + 1),
@@ -1096,6 +1196,7 @@ void main() {
     expect(find.byTooltip('Buka EroVoice'), findsOneWidget);
     expect(find.text('Buka EroVoice'), findsOneWidget);
     expect(find.byTooltip('Lihat file unduhan'), findsOneWidget);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
     await t.tap(find.byTooltip('Lihat file unduhan'));
     await t.pumpAndSettle();
     expect(find.byType(CheckboxListTile), findsNothing);
@@ -1218,6 +1319,8 @@ void main() {
     q.emit(DownloadStatus.completed);
     await t.pumpAndSettle();
     expect(find.text('Tersedia offline'), findsNWidgets(2));
+    expect(find.byTooltip('Unduh file'), findsNothing);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
     expect(find.textContaining('Arsip perlu diekstrak'), findsOneWidget);
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);

@@ -280,17 +280,21 @@ class HentaiAsmrSourceAdapter
     return title;
   }
 
+  Future<(Uri, String)> _page(UnifiedSourceRef ref) async {
+    final expected = ref.canonicalId ?? ref.localId;
+    final base = SourceHtmlParser.publicDetailUri(ref.detailUrl, baseUrl, expected);
+    final html = await _getHtml(base.toString());
+    SourceHtmlParser.requireMatchingWork(expected, SourceHtmlParser.extractTitle(html));
+    return (base, html);
+  }
+
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final html = await _getHtml(ref.detailUrl);
-    final base = Uri.parse(ref.detailUrl);
-    final rawTitle =
-        SourceHtmlParser.extractTitle(html) ?? ref.title ?? ref.localId;
-    final canonical =
-        ref.canonicalId ?? SourceHtmlParser.extractCanonicalId('$rawTitle $html');
+    final (base, html) = await _page(ref);
+    final rawTitle = SourceHtmlParser.extractTitle(html) ?? ref.title ?? ref.localId;
+    final canonical = ref.canonicalId ?? SourceHtmlParser.extractCanonicalId('$rawTitle $html');
     final title = _cleanDetailTitle(rawTitle, canonical);
-    final cover =
-        SourceHtmlParser.extractFirstImage(html, base: base) ?? ref.coverUrl;
+    final cover = SourceHtmlParser.extractFirstImage(html, base: base) ?? ref.coverUrl;
     final metadata = LabeledAudioMetadata(html, source: kind.id);
     final description = metadata.description;
     final repeatedTitle =
@@ -307,7 +311,7 @@ class HentaiAsmrSourceAdapter
       age: metadata.age,
       duration: metadata.duration ?? ref.durationSeconds,
       images: cover == null ? null : [cover],
-      sourceUrl: ref.detailUrl,
+      sourceUrl: base.toString(),
       sourceId: canonical,
       description: repeatedTitle ? null : description,
       children: _audioFiles(html, base),
@@ -402,8 +406,7 @@ class HentaiAsmrSourceAdapter
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    final html = await _getHtml(ref.detailUrl);
-    final base = Uri.parse(ref.detailUrl);
+    final (base, html) = await _page(ref);
     final files = _audioFiles(html, base);
     return files.asMap().entries.map((entry) {
       final file = entry.value;
@@ -444,8 +447,8 @@ class HentaiAsmrSourceAdapter
       options: Options(
         responseType: ResponseType.plain,
         headers: {'Referer': '$baseUrl/'},
-        validateStatus: (status) =>
-            status != null && status >= 200 && status < 400,
+        followRedirects: false,
+        validateStatus: (status) => status != null && status >= 200 && status < 300,
       ),
     );
     return response.data ?? '';

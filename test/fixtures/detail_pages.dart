@@ -45,7 +45,7 @@ const chapterPage = '''
   <a href="#t4">06-α00:08:00</a>
   <a href="#t5">06-β00:10:00</a>
   <a href="#t6">EX00:13:00</a>
-  <script>const stream = "https://cdn.example.test/media/main.m3u8";</script>
+  <script>const stream = "https://cdn3.cloudintech.net/media/main.m3u8";</script>
 ''';
 
 Dio fixtureClient(String html) {

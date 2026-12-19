@@ -23,7 +23,7 @@ class UnifiedWorkCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final bundle = UnifiedSourceRegistry.instance.bundleFor(work.id);
+    final bundle = UnifiedSourceRegistry.instance.bundleForWork(work);
     if (bundle == null) return const SizedBox.shrink();
     final auth = ref.watch(
       authProvider.select(

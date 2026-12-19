@@ -83,6 +83,7 @@ class SourceSubtitleService {
     if (rawLines is! List || rawLines.isEmpty) return null;
 
     final points = <({Duration start, String text})>[];
+    final logicalDuration = track.segmentDuration ?? track.duration;
     for (final raw in rawLines) {
       if (raw is! Map) continue;
       final entry = Map<String, dynamic>.from(raw);
@@ -97,12 +98,13 @@ class SourceSubtitleService {
           text.trim().isEmpty) {
         continue;
       }
-      points.add((start: Duration(milliseconds: (seconds * 1000).round()), text: text.trim()));
+      final start = Duration(milliseconds: (seconds * 1000).round());
+      if (logicalDuration != null && start >= logicalDuration) continue;
+      points.add((start: start, text: text.trim()));
     }
     if (points.isEmpty) return null;
 
     points.sort((a, b) => a.start.compareTo(b.start));
-    final logicalDuration = track.segmentDuration ?? track.duration;
     final lyrics = <LyricLine>[];
 
     for (var index = 0; index < points.length; index++) {

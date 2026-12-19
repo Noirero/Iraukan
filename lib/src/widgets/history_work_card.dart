@@ -13,6 +13,7 @@ import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
 import '../services/ero_voice_file.dart';
 import '../utils/local_file_url.dart';
+import '../utils/source_request_headers.dart';
 import 'unified_resource_files.dart';
 import '../services/cache_service.dart';
 import '../services/log_service.dart';
@@ -70,7 +71,10 @@ class HistoryWorkCard extends ConsumerWidget {
                 track.workId == work.id &&
                 EroVoiceFile.audio.contains(
                   EroVoiceFile.extension(
-                    ref.watch(eroVoiceOfflineProvider(work.id)).valueOrNull?[track.hash] ?? '',
+                    ref
+                            .watch(unifiedOfflineProvider((work.id, UnifiedSourceKind.eroVoice)))
+                            .valueOrNull?[track.hash] ??
+                        '',
                   ),
                 )));
     final unifiedBundle = isUnifiedExternal
@@ -518,7 +522,7 @@ class HistoryWorkCard extends ConsumerWidget {
             .getDownloadedFilePath(work.id, lastTrack.hash);
         if (!context.mounted) return;
         if (path == null || !EroVoiceFile.audio.contains(EroVoiceFile.extension(path))) {
-          ref.invalidate(eroVoiceOfflineProvider(work.id));
+          ref.invalidate(unifiedOfflineProvider((work.id, UnifiedSourceKind.eroVoice)));
           return;
         }
         final controller = ref.read(audioPlayerControllerProvider.notifier);
@@ -576,7 +580,15 @@ class HistoryWorkCard extends ConsumerWidget {
       if (!context.mounted) return;
       try {
         final player = ref.read(audioPlayerServiceProvider);
-        await player.updateQueue([lastTrack]);
+        final uri = AudioFileUrlResolver.httpUri(lastTrack.url);
+        if (uri != null && uri.origin == AudioFileUrlResolver.serverUri(host)?.origin) {
+          throw StateError('External track points to the account server');
+        }
+        await player.updateQueue([
+          lastTrack.copyWith(
+            playbackHeaders: publicPlaybackHeaders(source, lastTrack.url, lastTrack.playbackHeaders),
+          ),
+        ]);
         await player.seek(Duration(milliseconds: record.lastPositionMs));
         await player.play();
         if (context.mounted) {
