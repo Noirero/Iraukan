@@ -4,6 +4,29 @@ import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 
 // Synthetic pages using the same audio links and timestamp anchors as the
 // parser fixtures. Neither page is a capture of a particular provider work.
+const eroRef = UnifiedSourceRef(
+  source: UnifiedSourceKind.eroVoice,
+  localId: 'RJ123456',
+  canonicalId: 'RJ123456',
+  detailUrl: 'https://e.erovoice.us/2026/09/garden.html',
+);
+const eroPage = '''
+  <h1 class="post-title">[RJ123456] Evening garden</h1>
+  <article class="post-body">
+    <div>Circle: North Studio<br>Voice Actor: Nara<br>Release: Sep/02/2026<br>Rating: R18</div>
+    <p>Tags: Rain、Garden</p>
+    <p class="description">Quiet footsteps in a rainy garden.</p>
+    <a href="https://files.invalid/audio/Rain.mp3?sig=old" data-size="2048">Rain</a>
+    <a href="/Garden.zip">Garden (4 MB)</a>
+    <a href="/Garden.zip#download">Download</a>
+    <a href="/playlist.m3u8">Playlist</a>
+    <a href="/redirect?file=voice.mp3">Interstitial</a>
+    <aside><a href="/ad.mp3">Advertisement</a></aside>
+    <script>const url = '/hidden.mp3';</script>
+  </article>
+  <a href="/another.mp3">Next post</a>
+''';
+
 const directPage = '''
   <h1>[RJ123456] Rain &amp; Wind - HentaiASMR</h1>
   <meta name="description" content="RJ123456: Rain &amp; Wind">

@@ -4,22 +4,64 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
+import '../models/audio_track.dart';
 import '../models/download_task.dart';
 import '../models/work.dart';
 import '../providers/audio_provider.dart';
 import '../services/download_file_path_service.dart';
 import '../services/download_service.dart';
+import '../services/ero_voice_file.dart';
 import '../services/file_name_translation_service.dart';
 import '../services/track_playback_progress_store.dart';
 import '../services/translation_service.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_tree_utils.dart';
+import '../utils/local_file_url.dart';
+import '../utils/string_utils.dart' show formatBytes;
 
 final unifiedDownloadsProvider = Provider((ref) => DownloadService.instance);
+
+// Share the same on-disk check between detail and History. Queue progress
+// from other works must not trigger another scan of every completed file.
+final eroVoiceOfflineProvider = StreamProvider.autoDispose.family<Map<String, String>, int>((
+  ref,
+  workId,
+) {
+  final queue = ref.watch(unifiedDownloadsProvider);
+  return Stream<List<DownloadTask>>.multi((stream) {
+        final sub = queue.tasksStream.listen(stream.add);
+        stream.onCancel = sub.cancel;
+        stream.add(queue.tasks);
+      })
+      .map(
+        (tasks) => tasks
+            .where(
+              (t) =>
+                  t.workId == workId &&
+                  t.status == DownloadStatus.completed &&
+                  t.hash?.startsWith('ero_voice:') == true,
+            )
+            .toList(),
+      )
+      .distinct(listEquals)
+      .asyncMap((tasks) async {
+        final paths = <String, String>{};
+        for (final task in tasks) {
+          try {
+            final path = await queue.getDownloadedFilePath(workId, task.hash);
+            if (path != null) paths[task.hash!] = path;
+          } on FileSystemException {
+            // Storage may be unmounted.
+          }
+        }
+        return paths;
+      });
+});
 final unifiedNameTranslatorProvider = Provider<FileNameTranslator>(
   (ref) => TranslationService().translate,
 );
@@ -43,12 +85,12 @@ String _type(Map file) => file['type']?.toString().toLowerCase() ?? '';
 String _url(Map file) =>
     (file['mediaDownloadUrl'] ?? file['mediaStreamUrl'] ?? file['url'] ?? '').toString().trim();
 
-typedef _Download = ({String hash, String taskHash, String url, String path});
+typedef _Download = ({String hash, String taskHash, String url, String path, String label});
 
 /// One physical file may serve multiple chapters. Only the download picker
 /// groups by hash; playback and progress always use the resolver's queue.
 class UnifiedFiles {
-  UnifiedFiles(this.resolved, this.work, this.queue, this.host) {
+  UnifiedFiles(this.resolved, this.work, this.queue, this.host, {this.offline = const {}}) {
     final source = resolved.source.source;
     // HentaiASMR can expose a display label different from the physical file.
     final downloadTree = source == UnifiedSourceKind.hentaiAsmr
@@ -91,7 +133,12 @@ class UnifiedFiles {
         final headers = file['headers'];
         if (headers != null && (headers is! Map || headers.isNotEmpty)) continue;
         final uri = Uri.parse(url);
-        if (!RegExp(
+        final ero = source == UnifiedSourceKind.eroVoice;
+        if (ero) {
+          if (uri.pathSegments.isEmpty) continue;
+          final ext = EroVoiceFile.extension(uri.pathSegments.last);
+          if (!EroVoiceFile.audio.contains(ext) && !EroVoiceFile.archives.contains(ext)) continue;
+        } else if (!RegExp(
           r'\.(mp3|m4a|aac|ogg|opus|wav|flac|wma|m4b|jpg|jpeg|png|webp|txt|srt|vtt|lrc)$',
           caseSensitive: false,
         ).hasMatch(uri.path)) {
@@ -102,15 +149,29 @@ class UnifiedFiles {
         final path = segmented
             ? DownloadFilePathService.safePathSegment(uri.pathSegments.last)
             : paths[hash]!;
-        // Some adapter hashes are list positions or contain the page URL.
-        // Keep them for playback, but identify the queued file by its own URL.
+        final key = ero ? EroVoiceFile.key(uri) : sha256.convert(utf8.encode(url)).toString();
+        final taskHash = '${source.id}:${work.id}:$key';
+        // Older builds hashed the entire signed URL. Reuse an exact task
+        // for the same resource without renaming any user files.
+        final prior = ero
+            ? queue.tasks.where((t) {
+                if (t.workId != work.id || t.hash?.startsWith('ero_voice:') != true) return false;
+                final saved = Uri.tryParse(t.downloadUrl);
+                return t.hash == taskHash || (saved != null && EroVoiceFile.key(saved) == key);
+              }).firstOrNull
+            : null;
         downloads.putIfAbsent(
           hash,
           () => (
             hash: hash,
-            taskHash: '${source.id}:${work.id}:${sha256.convert(utf8.encode(url))}',
+            taskHash: prior?.hash ?? taskHash,
             url: url,
-            path: path,
+            path: ero
+                ? DownloadFilePathService.safePathSegment(
+                    '${key.substring(0, 16)}-${uri.pathSegments.last.replaceAll('%', '_')}',
+                  )
+                : path,
+            label: ero ? _name(file) : path,
           ),
         );
       }
@@ -123,14 +184,92 @@ class UnifiedFiles {
   final ResolvedSourceTracks resolved;
   final DownloadService queue;
   final String? host;
+  final Map<String, String> offline;
   final downloads = <String, _Download>{};
   String? taskHash(String? hash) =>
       resolved.source.source == UnifiedSourceKind.asmrOne ? hash : downloads[hash]?.taskHash;
   bool hasSubtitle = false;
   final subtitleLanguages = <String>{};
 
+  // The EroVoice adapter never supplies playable tracks. Project only
+  // completed, verified local files into the normal progress/player model.
+  ResolvedSourceTracks localEroVoice() {
+    final rows = [...resolved.files];
+    final source = resolved.source;
+    final keys = {for (final item in downloads.values) item.hash: item.taskHash};
+    for (final task in queue.tasks) {
+      final key = task.hash;
+      if (task.workId != work.id ||
+          key == null ||
+          !offline.containsKey(key) ||
+          keys.containsValue(key)) {
+        continue;
+      }
+      final name =
+          Uri.tryParse(task.downloadUrl)?.pathSegments.lastOrNull ?? task.fileName.split('/').last;
+      rows.add({
+        'title': name,
+        'hash': key,
+        'type': EroVoiceFile.audio.contains(EroVoiceFile.extension(name)) ? 'audio' : 'archive',
+        'localOnly': true,
+      });
+      keys[key] = key;
+    }
+    final tracks = <AudioTrack>[];
+    final indices = Map<Map, int>.identity();
+    for (final file in rows.whereType<Map>()) {
+      final key = keys[file['hash']];
+      final path = offline[key];
+      if (key == null ||
+          path == null ||
+          _type(file) != 'audio' ||
+          !EroVoiceFile.audio.contains(EroVoiceFile.extension(path))) {
+        continue;
+      }
+      indices[file] = tracks.length;
+      tracks.add(
+        AudioTrack(
+          id: key,
+          hash: key,
+          title: _name(file),
+          url: LocalFileUrl.fromPath(path),
+          workId: work.id,
+          sourceKey: source.source.id,
+          sourceWorkId: source.localId,
+          sourceTrackId: key,
+          sourcePath: source.detailUrl,
+        ),
+      );
+    }
+    return ResolvedSourceTracks(
+      source: source,
+      files: rows,
+      tracks: tracks,
+      trackIndices: indices,
+      usedFallback: false,
+    );
+  }
+
+  bool get canChoose => _choices.isNotEmpty;
+  List<_Download> get _choices {
+    final ero = resolved.source.source == UnifiedSourceKind.eroVoice;
+    final unavailable = {
+      if (ero)
+        for (final t in queue.tasks)
+          if (t.workId == work.id &&
+              (t.status == DownloadStatus.paused ||
+                  t.status == DownloadStatus.downloading ||
+                  t.status == DownloadStatus.pending ||
+                  offline.containsKey(t.hash)))
+            t.hash,
+    };
+    return downloads.values.where((item) => !unavailable.contains(item.taskHash)).toList();
+  }
+
   Future<void> choose(BuildContext context, bool Function() current) async {
-    final selected = downloads.keys.toSet();
+    final choices = _choices;
+    if (choices.isEmpty) return;
+    final selected = choices.map((item) => item.hash).toSet();
     final s = S.of(context);
     final confirm = _text(context, 'Unduh', 'Download');
     final accepted = await showModalBottomSheet<bool>(
@@ -149,14 +288,14 @@ class UnifiedFiles {
                   tristate: true,
                   value: selected.isEmpty
                       ? false
-                      : selected.length == downloads.length
+                      : selected.length == choices.length
                       ? true
                       : null,
                   onChanged: (_) => update(() {
-                    if (selected.length == downloads.length) {
+                    if (selected.length == choices.length) {
                       selected.clear();
                     } else {
-                      selected.addAll(downloads.keys);
+                      selected.addAll(choices.map((item) => item.hash));
                     }
                   }),
                 ),
@@ -164,9 +303,9 @@ class UnifiedFiles {
                   child: ListView(
                     shrinkWrap: true,
                     children: [
-                      for (final item in downloads.values)
+                      for (final item in choices)
                         CheckboxListTile(
-                          title: Text(item.path),
+                          title: Text(item.label),
                           value: selected.contains(item.hash),
                           onChanged: (checked) => update(() {
                             if (checked == true) {
@@ -202,8 +341,9 @@ class UnifiedFiles {
   Future<void> enqueue(
     BuildContext context,
     Iterable<String> hashes,
-    bool Function() current,
-  ) async {
+    bool Function() current, {
+    bool resume = false,
+  }) async {
     var failed = 0;
     for (final hash in hashes) {
       if (!current()) return;
@@ -217,11 +357,15 @@ class UnifiedFiles {
         final existing = tasks
             .where((t) => t.workId == work.id && t.hash == item.taskHash)
             .firstOrNull;
-        if (existing?.status == DownloadStatus.paused) {
+        final ero = resolved.source.source == UnifiedSourceKind.eroVoice;
+        if (existing?.status == DownloadStatus.paused && !ero) {
           await queue.resumeTasks([existing!.id]);
           continue;
         }
-        final path = '${resolved.source.source.label}/${item.path}';
+        if (ero && existing?.status == DownloadStatus.paused && !resume) continue;
+        final path = ero && existing != null
+            ? existing.fileName
+            : '${resolved.source.source.label}/${item.path}';
         if (tasks.any(
           (t) => t.workId == work.id && t.hash != item.taskHash && t.fileName == path,
         )) {
@@ -236,6 +380,9 @@ class UnifiedFiles {
           hash: item.taskHash,
         );
         if (result == EnqueueResult.unavailable) failed++;
+        if (resume && result == EnqueueResult.paused && existing != null && current()) {
+          await queue.resumeTasks([existing.id]);
+        }
       } catch (_) {
         failed++;
       }
@@ -263,11 +410,13 @@ class UnifiedResourceFiles extends ConsumerStatefulWidget {
     required this.progress,
     required this.onPlay,
     required this.onPlayAll,
+    this.retryDownload,
   });
   final UnifiedFiles files;
   final Map<String, TrackPlaybackProgress> progress;
   final ValueChanged<int> onPlay;
   final VoidCallback onPlayAll;
+  final void Function(String, bool)? retryDownload;
 
   @override
   ConsumerState<UnifiedResourceFiles> createState() => _UnifiedResourceFilesState();
@@ -364,13 +513,13 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
         if (_translating) const LinearProgressIndicator(),
         if (_failed)
           Text(_textFor('Nama belum dapat diterjemahkan.', 'Names could not be translated.')),
-        if (tracks.isNotEmpty)
+        if (!only && tracks.isNotEmpty)
           FilledButton.tonalIcon(
             onPressed: widget.onPlayAll,
             icon: const Icon(Icons.play_arrow),
             label: Text('${_textFor("Putar semua", "Play All")} (${tracks.length})'),
           ),
-        if (files.downloads.isEmpty && resolved.files.isNotEmpty)
+        if (!only && files.downloads.isEmpty && resolved.files.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Text(
@@ -424,7 +573,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                   : (elapsed.inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0);
               final hash = file['hash']?.toString().trim();
               final item = files.downloads[hash];
-              final task = tasks[files.taskHash(hash)];
+              final task = tasks[file['localOnly'] == true ? hash : files.taskHash(hash)];
               final preview =
                   (FileTreeUtils.isImage(file) ||
                       FileTreeUtils.isText(file) ||
@@ -434,7 +583,9 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
               final title = name.isEmpty
                   ? track?.title ?? _textFor('File tanpa nama', 'Unnamed file')
                   : name;
-              final action = track != null
+              final action = only && track != null
+                  ? '${_textFor("Putar file lokal", "Play local file")} $title'
+                  : track != null
                   ? '${_textFor("Putar", "Play")} $title'
                   : '${s.view} $title';
               return Card(
@@ -462,6 +613,26 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                             ),
                         ],
                       ),
+                      if (only) ...[
+                        Text(
+                          [
+                            EroVoiceFile.extension(original).toUpperCase(),
+                            if (file['sizeLabel'] != null)
+                              file['sizeLabel'].toString()
+                            else if (file['size'] is int)
+                              formatBytes(file['size'] as int)
+                            else if ((task?.totalBytes ?? 0) > 0)
+                              formatBytes(task!.totalBytes!),
+                          ].join(' · '),
+                        ),
+                        if (_type(file) == 'archive')
+                          Text(
+                            _textFor(
+                              'Arsip perlu diekstrak sebelum diputar.',
+                              'Extract the archive before playing its contents.',
+                            ),
+                          ),
+                      ],
                       if (track != null) ...[
                         Wrap(
                           spacing: 12,
@@ -486,7 +657,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                             padding: const EdgeInsets.only(top: 6),
                             child: LinearProgressIndicator(value: fraction),
                           ),
-                      ] else if (!preview && item == null)
+                      ] else if (!preview && item == null && file['localOnly'] != true)
                         Text(
                           _textFor(
                             'File belum dapat dibuka. Periksa halaman sumber.',
@@ -516,6 +687,24 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
   Widget _status(_Download? item, DownloadTask? task) {
     final s = S.of(context);
     final missing = _textFor('Belum diunduh', 'Not downloaded');
+    final only = files.resolved.source.source == UnifiedSourceKind.eroVoice;
+    if (only && task?.status == DownloadStatus.completed && files.offline.containsKey(task?.hash)) {
+      return Text(_textFor('Tersedia offline', 'Available offline'));
+    }
+    if (only && (task == null || task.status == DownloadStatus.completed)) {
+      return Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(missing),
+          if (item != null)
+            IconButton(
+              tooltip: '${_textFor("Unduh", "Download")} ${item.label}',
+              icon: const Icon(Icons.download_outlined),
+              onPressed: () => files.enqueue(context, [item.hash], () => mounted),
+            ),
+        ],
+      );
+    }
     switch (task?.status) {
       case DownloadStatus.completed:
         return FutureBuilder<String?>(
@@ -547,7 +736,9 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
             Text(failed ? s.downloadStatusFailed : s.downloadStatusPaused),
             if (item != null)
               TextButton.icon(
-                onPressed: () => files.enqueue(context, [item.hash], () => mounted),
+                onPressed: only && widget.retryDownload != null
+                    ? () => widget.retryDownload!(item.hash, !failed)
+                    : () => files.enqueue(context, [item.hash], () => mounted, resume: !failed),
                 icon: const Icon(Icons.refresh),
                 label: Text(
                   failed

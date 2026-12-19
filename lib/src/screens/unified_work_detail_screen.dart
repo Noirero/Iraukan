@@ -22,6 +22,7 @@ import '../services/audio_file_url_resolver.dart';
 import '../services/history_database.dart';
 import '../services/source_subtitle_service.dart';
 import '../services/track_playback_progress_store.dart';
+import '../sources/ero_voice_source_adapter.dart';
 import '../sources/japanese_asmr_source_adapter.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/unified_source_preferences.dart';
@@ -78,6 +79,11 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   UnifiedSourceRef? _source;
   Work? _detail;
   ResolvedSourceTracks? _resolved;
+  ResolvedSourceTracks? _downloadList;
+  Map<String, String> _offline = const {};
+  ProviderSubscription<AsyncValue<Map<String, String>>>? _offlineSubscription;
+  final _resources = GlobalKey();
+  late final AppLifecycleListener _lifecycle;
   List<AudioTrack> get _tracks => _resolved?.tracks ?? const [];
   UnifiedSourceKind? _preferredSource;
   bool _fromHistory = false;
@@ -113,6 +119,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(onResume: _checkDisk);
     _progressSubscription = _store.changes.listen((identity) {
       if (_tracks.any((track) => _store.identityFor(track) == identity)) {
         unawaited(_reloadProgress(_generation));
@@ -134,17 +141,61 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     _progressSubscription.cancel();
     super.dispose();
   }
 
   void _switchTo(UnifiedSourceRef? source) {
+    _offlineSubscription?.close();
+    _offlineSubscription = null;
+    _downloadList = null;
+    _offline = const {};
     _source = source;
     _detail = null;
     _resolved = null;
     _progress = const {};
     _detailError = _trackError = false;
     _loadingDetail = _loadingTracks = false;
+    if (source?.source == UnifiedSourceKind.eroVoice) {
+      final disk = eroVoiceOfflineProvider(widget.work.id);
+      _offline = ref.read(disk).valueOrNull ?? const {};
+      _offlineSubscription = ref.listenManual(disk, (_, next) {
+        if (!mounted || _source != source || !next.hasValue || next.isLoading) return;
+        setState(() {
+          _offline = next.requireValue;
+          _updateLocalFiles();
+        });
+        if (_tracks.isNotEmpty) unawaited(_reloadProgress(_generation));
+      });
+      _updateLocalFiles();
+    }
+  }
+
+  void _checkDisk() {
+    if (mounted && _source?.source == UnifiedSourceKind.eroVoice) {
+      ref.invalidate(eroVoiceOfflineProvider(widget.work.id));
+    }
+  }
+
+  void _showResources() {
+    final target = _resources.currentContext;
+    if (target != null) {
+      Scrollable.ensureVisible(target, duration: const Duration(milliseconds: 250));
+    }
+  }
+
+  void _updateLocalFiles() {
+    final list =
+        _downloadList ??
+        ResolvedSourceTracks(source: _source!, files: const [], usedFallback: false);
+    _resolved = UnifiedFiles(
+      list,
+      widget.work,
+      ref.read(unifiedDownloadsProvider),
+      ref.read(authProvider).host,
+      offline: _offline,
+    ).localEroVoice();
   }
 
   Future<void> _restorePreferenceAndLoad() async {
@@ -202,7 +253,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final same = work.sourceUrl == source.detailUrl || (single && work.sourceUrl == null);
     // Old JapaneseASMR history can contain raw page text in tags and
     // descriptions. Only the current parser can establish these credits.
-    if (single && same && source.source != UnifiedSourceKind.japaneseAsmr) {
+    if (single &&
+        same &&
+        source.source != UnifiedSourceKind.japaneseAsmr &&
+        source.source != UnifiedSourceKind.eroVoice) {
       return work.copyWith(
         sourceUrl: source.detailUrl,
         sourceId: work.sourceId ?? source.canonicalId,
@@ -228,7 +282,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (!_active(generation) || _source != source) return;
       setState(() {
         _detailError = identical(detail, catalog);
-        if (!_detailError) {
+        if (source.source == UnifiedSourceKind.eroVoice) {
+          _detail = _detailError ? null : detail;
+        } else if (!_detailError) {
           final previous = _detail ?? catalog;
           final fromPage =
               source.source == UnifiedSourceKind.japaneseAsmr ||
@@ -240,8 +296,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             vas: fromPage ? detail.vas : detail.vas ?? previous.vas,
             tags: fromPage ? detail.tags : detail.tags ?? previous.tags,
             description: switch (source.source) {
-              UnifiedSourceKind.asmrOne ||
-              UnifiedSourceKind.eroVoice => detail.description ?? previous.description,
+              UnifiedSourceKind.asmrOne => detail.description ?? previous.description,
               _ => detail.description,
             },
             images: detail.images ?? previous.images,
@@ -301,7 +356,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         _switchTo(source);
         _loadingDetail = true;
       }
-      if (result != null) _resolved = result;
+      if (source.source == UnifiedSourceKind.eroVoice) {
+        _downloadList = result;
+        _updateLocalFiles();
+      } else if (result != null) {
+        _resolved = result;
+      }
       _loadingTracks = false;
       _trackError = result == null || (source.source.canPlay && _tracks.isEmpty);
     });
@@ -340,8 +400,28 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     }
   }
 
-  Future<void> _refresh() =>
-      _loadContent(filesOnly: _source?.source.isDownloadOnly == true ? _source!.source : null);
+  Future<void> _refresh() {
+    _checkDisk();
+    return _loadContent(filesOnly: _source?.source.isDownloadOnly == true ? _source!.source : null);
+  }
+
+  Future<void> _retryFile(String hash, bool resume) async {
+    final generation = _generation + 1;
+    await _refresh();
+    if (!mounted || !_active(generation) || _resolved == null) return;
+    final files = UnifiedFiles(
+      _resolved!,
+      widget.work,
+      ref.read(unifiedDownloadsProvider),
+      ref.read(authProvider).host,
+      offline: _offline,
+    );
+    if (!files.downloads.containsKey(hash)) {
+      _message(_text('Tautan file belum tersedia.', 'The file link is unavailable.'));
+      return;
+    }
+    await files.enqueue(context, [hash], () => _active(generation), resume: resume);
+  }
 
   Future<void> _select(UnifiedSourceKind? source) async {
     if (source?.isDownloadOnly == true) return _loadContent(filesOnly: source);
@@ -381,7 +461,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       final offline = <String, String>{};
       final hashes = {
         for (final track in tracks)
-          if (files.taskHash(track.hash) case final key?) key: track.hash!,
+          if (files.resolved.source.source.isDownloadOnly)
+            track.hash!: track.hash!
+          else if (files.taskHash(track.hash) case final key?)
+            key: track.hash!,
       };
       for (final task in downloads.tasks) {
         if (task.workId != widget.work.id ||
@@ -399,6 +482,11 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         if (!current()) return;
       }
       if (!current()) return;
+      if (files.resolved.source.source.isDownloadOnly && offline.length != tracks.length) {
+        _checkDisk();
+        _message(_text('File lokal berubah. Coba lagi.', 'Local files changed. Try again.'));
+        return;
+      }
       final work = _detail ?? _catalog(_source!);
       await player.playTracks(
         [
@@ -432,7 +520,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   }
 
   Future<void> _openSource(UnifiedSourceRef source) async {
-    final uri = AudioFileUrlResolver.httpUri(source.detailUrl);
+    final uri = source.source == UnifiedSourceKind.eroVoice
+        ? EroVoiceSourceAdapter.publicPage(source.detailUrl)
+        : AudioFileUrlResolver.httpUri(source.detailUrl);
     try {
       if (uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
     } catch (_) {
@@ -532,7 +622,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final resolved = _resolved;
     final files = resolved == null
         ? null
-        : UnifiedFiles(resolved, work, ref.watch(unifiedDownloadsProvider), auth.host);
+        : UnifiedFiles(
+            resolved,
+            work,
+            ref.watch(unifiedDownloadsProvider),
+            auth.host,
+            offline: _offline,
+          );
     final active = ref.watch(currentTrackProvider).valueOrNull;
     final subtitle = ref.watch(currentTimedSubtitleProvider);
     final activeSubtitle =
@@ -558,6 +654,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     };
     final resume = _resume();
     final only = source?.source.isDownloadOnly == true;
+    // Keep the scroll target mounted even below a long expanded description.
+    List<Widget> sections(List<Widget> children) => only
+        ? [Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)]
+        : children;
+    final downloadOnly = _text('Khusus unduhan', 'Download only');
+    final unreadable = only && !_loadingTracks && (_trackError || files?.downloads.isEmpty == true);
     final manual = bundle == null ? null : _manualSource(bundle);
     final auto = _text('Otomatis', 'Automatic');
     final download = _text('Unduh file', 'Download files');
@@ -573,9 +675,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           (_detail != null ||
               (source.source != UnifiedSourceKind.hentaiAsmr &&
                   source.source != UnifiedSourceKind.japaneseAsmr &&
-                  source.source != UnifiedSourceKind.asmr18)) &&
-          source.source != UnifiedSourceKind.eroVoice)
-        work.age!.trim(),
+                  source.source != UnifiedSourceKind.asmr18 &&
+                  !only)))
+        only ? 'Rating ${work.age!.trim()}' : work.age!.trim(),
+      if (only) downloadOnly,
     ];
     // Only already resolved recommendations for a verified native mirror
     // apply here. External tag and actor IDs are not Kikoeru IDs.
@@ -598,11 +701,21 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             child: Text(label, style: const TextStyle(fontSize: 18)),
           ),
           actions: [
-            if (files != null && files.downloads.isNotEmpty)
+            if (only && (files == null || !files.canChoose))
+              IconButton(
+                tooltip: _text('Lihat file unduhan', 'View download files'),
+                icon: const Icon(Icons.download_outlined),
+                onPressed: _showResources,
+              )
+            else if (files != null && files.downloads.isNotEmpty)
               IconButton(
                 tooltip: download,
                 icon: const Icon(Icons.download_outlined),
-                onPressed: () => files.choose(context, () => mounted && _resolved == resolved),
+                onPressed: () {
+                  if (only && !files.canChoose) return _showResources();
+                  final generation = _generation;
+                  files.choose(context, () => _active(generation));
+                },
               ),
             IconButton(
               tooltip: status == null ? s.markWork : '${s.markButton} · ${_markLabel(status)}',
@@ -620,7 +733,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             key: ValueKey(widget.work.id),
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
-            children: [
+            children: sections([
               _cover(work),
               const SizedBox(height: 12),
               Text(
@@ -636,6 +749,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     child: Text(
                       [
                         '${_text("Sumber", "Source")}: ${only ? source!.source.label : manual?.label ?? auto}',
+                        if (only) downloadOnly,
                         if (source != null && manual == null && !only) source.source.label,
                         if (source != null &&
                             !only &&
@@ -663,6 +777,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     ),
                 ],
               ),
+              if (only)
+                Text(
+                  _text(
+                    'Tidak bisa diputar langsung dari EroVoice.',
+                    'Direct playback is unavailable from EroVoice.',
+                  ),
+                ),
               if (bundle != null && (bundle.sources.length > 1 || _preferredSource != null))
                 Wrap(
                   spacing: 6,
@@ -709,6 +830,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
               if (_detailError)
                 Text(_text('Detail belum dapat diperbarui.', 'Could not refresh details.')),
               const SizedBox(height: 12),
+              if (only) SizedBox(key: _resources),
               if (files != null)
                 UnifiedResourceFiles(
                   key: ObjectKey(resolved),
@@ -716,16 +838,17 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                   progress: _progress,
                   onPlay: (index) => _play(files, index),
                   onPlayAll: () => _play(files, 0, all: true),
+                  retryDownload: only ? _retryFile : null,
                 )
               else
                 Text(resourceHeading(context, only), style: style.titleMedium),
               if (_loadingTracks || (_restoring && !_trackError))
                 const Center(child: CircularProgressIndicator()),
-              if (_trackError)
+              if (_trackError || unreadable)
                 Text(
                   _restoring || bundle == null
                       ? _text('Sumber belum dapat dimuat.', 'Could not load the source.')
-                      : resolved != null && (_tracks.isNotEmpty || only)
+                      : !only && resolved != null && _tracks.isNotEmpty
                       ? _text(
                           'File belum dapat diperbarui. Menampilkan daftar sebelumnya.',
                           'Could not refresh files. Showing the previous list.',
@@ -745,18 +868,18 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                           'No playable audio from ${manual.label}. Retry or choose another source.',
                         ),
                 ),
-              if (_trackError || _detailError)
+              if (_trackError || _detailError || unreadable)
                 TextButton.icon(
                   onPressed: _refresh,
                   icon: const Icon(Icons.refresh),
                   label: Text(s.retry),
                 ),
               if (source != null) ...[
-                if (only && (_trackError || files?.downloads.isEmpty == true))
+                if (unreadable)
                   TextButton.icon(
                     onPressed: () => _openSource(source),
                     icon: const Icon(Icons.open_in_new),
-                    label: Text(_text('Buka halaman sumber', 'Open source page')),
+                    label: Text(_text('Buka EroVoice', 'Open EroVoice')),
                   ),
                 const SizedBox(height: 12),
                 UnifiedWorkLibraryActions(work: work),
@@ -772,7 +895,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     ),
                   ),
               ],
-            ],
+            ]),
           ),
         ),
       ),

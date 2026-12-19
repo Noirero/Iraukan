@@ -11,6 +11,9 @@ import '../providers/audio_provider.dart';
 import '../providers/history_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
+import '../services/ero_voice_file.dart';
+import '../utils/local_file_url.dart';
+import 'unified_resource_files.dart';
 import '../services/cache_service.dart';
 import '../services/log_service.dart';
 import '../services/audio_file_url_resolver.dart';
@@ -51,19 +54,25 @@ class HistoryWorkCard extends ConsumerWidget {
     final token = authState.token ?? '';
     final track = record.lastTrack;
     final pathSource = UnifiedSourceRegistry.sourceForUrl(track?.sourcePath);
-    final source = UnifiedSourceKind.values
-            .where((kind) => kind.id == track?.sourceKey)
-            .firstOrNull ??
+    final source =
+        UnifiedSourceKind.values.where((kind) => kind.id == track?.sourceKey).firstOrNull ??
         pathSource ??
         UnifiedSourceRegistry.sourceForUrl(record.work.sourceUrl);
-    final isUnifiedExternal = record.work.id < 0 ||
-        (source != null && source != UnifiedSourceKind.asmrOne);
-    final hasSourcePath =
-        isUnifiedExternal && pathSource != null && pathSource == source;
-    final work = hasSourcePath
-        ? record.work.copyWith(sourceUrl: track!.sourcePath)
-        : record.work;
+    final isUnifiedExternal =
+        record.work.id < 0 || (source != null && source != UnifiedSourceKind.asmrOne);
+    final hasSourcePath = isUnifiedExternal && pathSource != null && pathSource == source;
+    final work = hasSourcePath ? record.work.copyWith(sourceUrl: track!.sourcePath) : record.work;
     final showAgeRating = ref.watch(workCardDisplayProvider).showAgeRating;
+    final canResume =
+        track != null &&
+        (source != UnifiedSourceKind.eroVoice ||
+            (record.lastPositionMs > 0 &&
+                track.workId == work.id &&
+                EroVoiceFile.audio.contains(
+                  EroVoiceFile.extension(
+                    ref.watch(eroVoiceOfflineProvider(work.id)).valueOrNull?[track.hash] ?? '',
+                  ),
+                )));
     final unifiedBundle = isUnifiedExternal
         ? UnifiedSourceRegistry.instance.ensureFromWork(
             work,
@@ -167,7 +176,7 @@ class HistoryWorkCard extends ConsumerWidget {
                       right: 8,
                       child: AgeRatingChip(age: work.age, compact: true),
                     ),
-                  if (record.lastTrack != null)
+                  if (canResume)
                     Positioned(
                       right: 8,
                       bottom: 8,
@@ -499,6 +508,37 @@ class HistoryWorkCard extends ConsumerWidget {
     final host = authState.host ?? '';
     final token = authState.token ?? '';
     final l10n = S.of(context);
+
+    // Do not resolve a network stream or fall back to a historical URL for
+    // a download-only work. Verify the same task again at the time of use.
+    if (source == UnifiedSourceKind.eroVoice) {
+      try {
+        final path = await ref
+            .read(unifiedDownloadsProvider)
+            .getDownloadedFilePath(work.id, lastTrack.hash);
+        if (!context.mounted) return;
+        if (path == null || !EroVoiceFile.audio.contains(EroVoiceFile.extension(path))) {
+          ref.invalidate(eroVoiceOfflineProvider(work.id));
+          return;
+        }
+        final controller = ref.read(audioPlayerControllerProvider.notifier);
+        await controller.playTracks(
+          [lastTrack.copyWith(url: LocalFileUrl.fromPath(path), playbackHeaders: const {})],
+          work: work,
+          playlistMode: AudioTapPlaylistMode.replaceQueue,
+        );
+        if (controller.currentTrack?.hash == lastTrack.hash) {
+          await controller.seek(Duration(milliseconds: record.lastPositionMs));
+        }
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(l10n.playbackFailed(lastTrack.title))));
+        }
+      }
+      return;
+    }
 
     try {
       final service = ref.read(unifiedSourceServiceProvider);

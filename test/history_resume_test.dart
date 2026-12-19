@@ -9,6 +9,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/models/audio_tap_playlist_mode.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
+import 'package:kikoeru_flutter/src/models/download_task.dart';
 import 'package:kikoeru_flutter/src/models/history_record.dart';
 import 'package:kikoeru_flutter/src/models/local_work_mark.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
@@ -19,6 +20,7 @@ import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart'
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
+import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
 import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
@@ -29,6 +31,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/widgets/history_work_card.dart';
+import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
 import 'package:kikoeru_flutter/src/widgets/continue_listening_section.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -131,6 +134,8 @@ class _Auth extends StateNotifier<AuthState> implements AuthNotifier {
 class _Player extends StateNotifier<AudioPlayerState> implements AudioPlayerController {
   _Player() : super(const AudioPlayerState());
   AudioTrack? selected;
+  @override
+  AudioTrack? get currentTrack => selected;
   Duration? relative;
 
   @override
@@ -148,6 +153,30 @@ class _Player extends StateNotifier<AudioPlayerState> implements AudioPlayerCont
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Disk extends Fake implements DownloadService {
+  final updates = StreamController<List<DownloadTask>>.broadcast();
+  @override
+  Stream<List<DownloadTask>> get tasksStream => updates.stream;
+  @override
+  List<DownloadTask> tasks = [
+    DownloadTask(
+      id: 'one',
+      workId: _work.id,
+      workTitle: _work.title,
+      fileName: 'rain.mp3',
+      hash: 'ero_voice:local',
+      downloadUrl: '',
+      createdAt: DateTime(2026),
+      status: DownloadStatus.completed,
+    ),
+  ];
+  @override
+  Future<String?> getDownloadedFilePath(int workId, String? hash) async =>
+      tasks.isNotEmpty && workId == _work.id && hash == 'ero_voice:local'
+      ? '/device/rain.mp3'
+      : null;
 }
 
 class _History extends StateNotifier<HistoryState> implements HistoryNotifier {
@@ -223,6 +252,7 @@ void main() {
     Work work,
     AudioTrack track, {
     bool shelf = false,
+    _Disk? disk,
   }) async {
     final record = HistoryRecord(
       work: work,
@@ -237,6 +267,7 @@ void main() {
       ProviderScope(
         overrides: [
           authProvider.overrideWith((ref) => _Auth()),
+          if (disk != null) unifiedDownloadsProvider.overrideWithValue(disk),
           currentTrackProvider.overrideWith((ref) => const Stream.empty()),
           positionProvider.overrideWith((ref) => const Stream.empty()),
           durationProvider.overrideWith((ref) => const Stream.empty()),
@@ -273,6 +304,38 @@ void main() {
   }
 
   for (final shelf in [false, true]) {
+    testWidgets(
+      '${shelf ? "Continue Listening" : "History"} rechecks EroVoice files without a streaming fallback',
+      (tester) async {
+        final disk = _Disk();
+        const kind = UnifiedSourceKind.eroVoice;
+        await showCard(
+          tester,
+          _work.copyWith(sourceUrl: _urls[kind]),
+          _legacy.copyWith(
+            hash: 'ero_voice:local',
+            workId: _work.id,
+            sourceKey: kind.id,
+            sourceWorkId: 'RJ123456',
+            sourceTrackId: 'ero_voice:local',
+            url: 'https://old.invalid/stale.mp3',
+          ),
+          shelf: shelf,
+          disk: disk,
+        );
+        await tester.pumpAndSettle();
+        await resume(tester);
+        expect(player.selected?.url, 'file:///device/rain.mp3');
+        expect(player.relative, const Duration(seconds: 42));
+        expect(api.requests, isEmpty);
+        expect(adapters[kind]!.calls, 0);
+        disk.tasks.clear();
+        disk.updates.add([]);
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.play_arrow), findsNothing);
+      },
+    );
+
     testWidgets(
       '${shelf ? "Continue Listening" : "History"} opens the saved local Mark on its recorded mirror',
       (tester) async {

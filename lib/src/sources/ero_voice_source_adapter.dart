@@ -1,11 +1,148 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as html;
 
 import '../models/work.dart';
+import '../services/audio_file_url_resolver.dart';
+import '../services/ero_voice_file.dart';
+import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+
+class _Post {
+  _Post(String raw, this.base) : document = html.parse(raw) {
+    LabeledAudioMetadata.removeNonContent(document.documentElement!);
+    body =
+        document.querySelector('.post-body, .entry-content') ??
+        document.querySelector('article') ??
+        document.body!;
+  }
+
+  final Uri base;
+  final dom.Document document;
+  late final dom.Element body;
+
+  String? get title {
+    final value =
+        (document.querySelector('.post-title')?.text ??
+                document.querySelector('meta[property="og:title"]')?.attributes['content'] ??
+                document.querySelector('h1')?.text ??
+                document.querySelector('title')?.text)
+            ?.trim();
+    return value != null && value.isNotEmpty && LabeledAudioMetadata.cleanText(value)
+        ? value
+        : null;
+  }
+
+  String? get cover {
+    final raw =
+        document.querySelector('meta[property="og:image"]')?.attributes['content'] ??
+        body.querySelector('img[src]')?.attributes['src'];
+    final uri = raw == null ? null : base.tryResolve(raw);
+    return uri != null && AudioFileUrlResolver.httpUri(uri.toString()) != null
+        ? uri.toString()
+        : null;
+  }
+
+  String _normalize(String text) {
+    final line = text.trim().replaceFirst(
+      RegExp(r'^Release(?: Date)?\s*[:：]\s*', caseSensitive: false),
+      'Release Date: ',
+    );
+    if (!line.startsWith('Release Date: ')) return line;
+    final date = RegExp(r'^Release Date: ([a-zA-Z]{3})/(\d\d?)/(\d{4})$').firstMatch(line);
+    if (date == null) return line;
+    const months = [
+      'jan',
+      'feb',
+      'mar',
+      'apr',
+      'may',
+      'jun',
+      'jul',
+      'aug',
+      'sep',
+      'oct',
+      'nov',
+      'dec',
+    ];
+    final month = months.indexOf(date[1]!.toLowerCase()) + 1;
+    if (month == 0) return line;
+    return 'Release Date: ${date[3]}-${month.toString().padLeft(2, '0')}-${date[2]!.padLeft(2, '0')}';
+  }
+
+  late final metadata = _metadata();
+  LabeledAudioMetadata _metadata() {
+    final content = body.clone(true);
+    for (final node in content.querySelectorAll('br, p, div, li, tr, h1, h2')) {
+      node.nodes.add(dom.Text('\n'));
+    }
+    final rows = content.text.split(RegExp(r'\n|[|｜]')).map(_normalize);
+    final description =
+        body.querySelector('.description, [itemprop="description"]')?.innerHtml ??
+        document.querySelector('meta[name="description"]')?.attributes['content'];
+    return LabeledAudioMetadata.detail(
+      source: UnifiedSourceKind.eroVoice.id,
+      title: title ?? '',
+      rows: rows,
+      summary: description?.split(RegExp(r'\n|[|｜]')).map(_normalize).join('\n'),
+    );
+  }
+
+  List<Map<String, dynamic>> files() {
+    final files = <String, Map<String, dynamic>>{};
+    for (final link in body.querySelectorAll('a[href], audio[src], audio source[src]')) {
+      final raw = (link.attributes['href'] ?? link.attributes['src'])!.trim();
+      if (raw.isEmpty || raw.startsWith('#') || raw.contains(r'\')) continue;
+      final uri = base.tryResolve(raw)?.removeFragment();
+      if (uri == null || AudioFileUrlResolver.httpUri(uri.toString()) == null || uri.path.isEmpty) {
+        continue;
+      }
+      String name;
+      try {
+        name = uri.pathSegments.last;
+      } on FormatException {
+        continue;
+      }
+      if (!name.contains('.') ||
+          name.contains(RegExp(r'[/\\\x00-\x1f]')) ||
+          !LabeledAudioMetadata.cleanText(name)) {
+        continue;
+      }
+      final format = EroVoiceFile.extension(name);
+      final audio = EroVoiceFile.audio.contains(format);
+      if (!audio && !EroVoiceFile.archives.contains(format)) continue;
+      final key = EroVoiceFile.key(uri);
+      final size = int.tryParse(link.attributes['data-size'] ?? '');
+      final label = RegExp(
+        r'\b\d+(?:[.,]\d+)?\s*(?:[KMG]i?B|bytes?)\b',
+        caseSensitive: false,
+      ).firstMatch(link.text)?.group(0);
+      files.putIfAbsent(
+        key,
+        () => {
+          'title': name,
+          'type': audio ? 'audio' : 'archive',
+          'hash': 'ero_voice:$key',
+          'mediaDownloadUrl': uri.toString(),
+          if (size != null && size > 0) 'size': size,
+          if (label != null) 'sizeLabel': label,
+        },
+      );
+    }
+    return files.values.toList(growable: false);
+  }
+}
+
+extension on Uri {
+  Uri? tryResolve(String text) {
+    final uri = Uri.tryParse(text);
+    return uri == null ? null : resolveUri(uri);
+  }
+}
 
 class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
   static const List<String> _baseCandidates = [
@@ -19,6 +156,8 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
 
   EroVoiceSourceAdapter({Dio? dio}) : _dio = dio ?? Dio() {
     _dio.options
+      ..followRedirects = false
+      ..headers = {}
       ..connectTimeout = const Duration(seconds: 10)
       ..receiveTimeout = const Duration(seconds: 18)
       ..headers['User-Agent'] = 'Hiraukan/3.8 UnifiedSources'
@@ -89,10 +228,7 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
           ? SourceHtmlParser.stripTags(titleMap[r'$t']?.toString() ?? '')
           : '';
       final contentMap = raw['content'] ?? raw['summary'];
-      final content =
-          contentMap is Map ? contentMap[r'$t']?.toString() ?? '' : '';
-      final canonical =
-          SourceHtmlParser.extractCanonicalId('$title $content');
+      final content = contentMap is Map ? contentMap[r'$t']?.toString() ?? '' : '';
       final links = (raw['link'] as List?) ?? const [];
       String? detailUrl;
       for (final link in links) {
@@ -101,10 +237,10 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
           if (detailUrl != null) break;
         }
       }
-      detailUrl ??= raw['id'] is Map
-          ? (raw['id'] as Map)[r'$t']?.toString()
-          : null;
-      if (detailUrl == null || detailUrl.isEmpty) continue;
+      detailUrl ??= raw['id'] is Map ? (raw['id'] as Map)[r'$t']?.toString() : null;
+      if (detailUrl == null || publicPage(detailUrl) == null) continue;
+      final post = _Post(content, Uri.parse(detailUrl));
+      final canonical = SourceHtmlParser.extractCanonicalId('$title ${post.body.text}');
 
       if (content.isNotEmpty) {
         _entryContentByUrl[detailUrl] = content;
@@ -119,13 +255,9 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
             thumbnail,
             base: Uri.tryParse(usedBase ?? _baseCandidates.first),
           ) ??
-          SourceHtmlParser.extractFirstImage(
-            content,
-            base: Uri.tryParse(usedBase ?? _baseCandidates.first),
-          );
-      final circle = _extractMetadata(content, 'Circle');
-      final release = _extractMetadata(content, 'Release');
-      final voiceActor = _extractMetadata(content, 'Voice Actor');
+          post.cover;
+      final metadata = post.metadata;
+      final circle = metadata.circle;
       final effectiveTitle = title.isEmpty ? canonical ?? 'EroVoice' : title;
       final ref = UnifiedSourceRef(
         source: kind,
@@ -140,16 +272,10 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
         id: SourceHtmlParser.stableNegativeId('erovoice:$localId'),
         title: effectiveTitle,
         name: circle,
-        age: 'R18',
-        release: release,
-        vas: voiceActor == null
-            ? null
-            : [
-                Va(
-                  id: 'erovoice:${SourceHtmlParser.stableNegativeId(voiceActor)}',
-                  name: voiceActor,
-                ),
-              ],
+        age: metadata.age,
+        release: metadata.release,
+        vas: metadata.vas,
+        tags: metadata.tags,
         images: cover == null ? null : [cover],
         sourceUrl: detailUrl,
         sourceId: canonical,
@@ -166,77 +292,49 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
 
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final content = await _loadPageOrCachedContent(ref);
-    final title =
-        SourceHtmlParser.extractTitle(content) ?? ref.title ?? ref.localId;
-    final canonical = ref.canonicalId ??
-        SourceHtmlParser.extractCanonicalId('$title $content');
-    final cover = SourceHtmlParser.extractFirstImage(
-          content,
-          base: Uri.tryParse(ref.detailUrl),
-        ) ??
-        ref.coverUrl;
-    final circle = _extractMetadata(content, 'Circle') ?? ref.circle;
-    final release = _extractMetadata(content, 'Release');
-    final voiceActor = _extractMetadata(content, 'Voice Actor');
-    final audioUrls = SourceHtmlParser.extractAudioUrls(
-      content,
-      base: Uri.tryParse(ref.detailUrl),
-    );
+    final post = await _post(ref);
+    final title = post.title ?? ref.title ?? ref.canonicalId ?? kind.label;
+    final canonical =
+        ref.canonicalId ?? SourceHtmlParser.extractCanonicalId('$title ${post.body.text}');
+    final cover = post.cover ?? ref.coverUrl;
+    final metadata = post.metadata;
 
     return Work(
       id: SourceHtmlParser.stableNegativeId(
         'erovoice:${canonical ?? ref.localId}',
       ),
       title: title,
-      name: circle,
-      age: 'R18',
-      release: release,
-      vas: voiceActor == null
-          ? null
-          : [
-              Va(
-                id: 'erovoice:${SourceHtmlParser.stableNegativeId(voiceActor)}',
-                name: voiceActor,
-              ),
-            ],
+      name: metadata.circle ?? ref.circle,
+      age: metadata.age,
+      release: metadata.release,
+      vas: metadata.vas,
+      tags: metadata.tags,
       images: cover == null ? null : [cover],
       sourceUrl: ref.detailUrl,
       sourceId: canonical,
-      description: SourceHtmlParser.extractMetaContent(content, 'description'),
-      children: audioUrls
-          .asMap()
-          .entries
-          .map(
-            (entry) => AudioFile(
-              title: SourceHtmlParser.basenameFromUrl(
-                entry.value,
-                entry.key,
-              ),
-              type: 'audio',
-              mediaDownloadUrl: entry.value,
-            ),
-          )
-          .toList(growable: false),
+      description: metadata.description,
+      children: post.files().map(AudioFile.fromJson).toList(growable: false),
     );
   }
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    final content = await _loadPageOrCachedContent(ref);
-    final urls = SourceHtmlParser.extractAudioUrls(
-      content,
-      base: Uri.tryParse(ref.detailUrl),
-    );
-    return urls.asMap().entries.map((entry) {
-      return <String, dynamic>{
-        'title': SourceHtmlParser.basenameFromUrl(entry.value, entry.key),
-        'type': 'audio',
-        'hash': '${kind.id}:${ref.localId}:${entry.key}',
-        'mediaStreamUrl': entry.value,
-      };
-    }).toList(growable: false);
+    return (await _post(ref)).files();
   }
+
+  // Detail and files are requested concurrently. Share only that in-flight
+  // page, so Retry can resolve a new signed URL.
+  final _loading = <String, Future<_Post>>{};
+
+  Future<_Post> _post(UnifiedSourceRef ref) => _loading.putIfAbsent(ref.detailUrl, () async {
+    try {
+      final page = publicPage(ref.detailUrl);
+      if (page == null) throw const FormatException('Invalid EroVoice URL');
+      return _Post(await _loadPageOrCachedContent(ref), page);
+    } finally {
+      _loading.remove(ref.detailUrl);
+    }
+  });
 
   @override
   Future<UnifiedSourceHealth> checkHealth() async {
@@ -284,24 +382,22 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
     }
   }
 
-  String? _extractMetadata(String html, String label) {
-    final match = RegExp(
-      '${RegExp.escape(label)}\\s*:\\s*([^<&]+)',
-      caseSensitive: false,
-    ).firstMatch(html);
-    if (match == null) return null;
-    final value = SourceHtmlParser.decodeEntities(match.group(1)!)
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    return value.isEmpty ? null : value;
+  static Uri? publicPage(String url) {
+    final uri = AudioFileUrlResolver.httpUri(url);
+    if (uri == null ||
+        uri.hasPort ||
+        !(uri.host == 'erovoice.us' || uri.host.endsWith('.erovoice.us'))) {
+      return null;
+    }
+    return Uri.parse(url.split(RegExp('[?#]')).first);
   }
 
   Future<String> _getHtml(String url) async {
-    final candidates = <String>[url];
+    final candidates = <String>[url.split(RegExp('[?#]')).first];
     final uri = Uri.tryParse(url);
     if (uri != null && uri.host == 'e.erovoice.us') {
       final alternateScheme = uri.scheme == 'http' ? 'https' : 'http';
-      candidates.add(uri.replace(scheme: alternateScheme).toString());
+      candidates.add('$alternateScheme://${uri.host}${uri.path}');
     }
 
     Object? lastError;
@@ -311,8 +407,8 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
           candidate,
           options: Options(
             responseType: ResponseType.plain,
-            validateStatus: (status) =>
-                status != null && status >= 200 && status < 400,
+            followRedirects: false,
+            validateStatus: (status) => status != null && status >= 200 && status < 300,
           ),
         );
         if (Uri.tryParse(candidate)?.host == 'e.erovoice.us') {

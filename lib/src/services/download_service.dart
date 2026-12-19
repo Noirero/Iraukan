@@ -14,6 +14,7 @@ import 'storage_service.dart';
 import 'kikoeru_api_service.dart';
 import 'download_path_service.dart';
 import 'download_file_path_service.dart';
+import 'ero_voice_file.dart';
 import 'local_work_metadata_service.dart';
 import 'log_service.dart';
 
@@ -176,6 +177,8 @@ class DownloadService {
         _allowedOrigin(uri, null);
   }
 
+  bool _eroVoice(String? hash) => hash?.startsWith('ero_voice:') == true;
+
   // The provider prefix survives a restart and a change of account.
   bool _isExtensionTask(DownloadTask task) => UnifiedSourceKind.values.any(
     (source) => source != UnifiedSourceKind.asmrOne &&
@@ -212,6 +215,7 @@ class DownloadService {
     Uri source,
     String path, {
     bool publicFile = false,
+    String? eroFile,
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
   }) async {
@@ -235,13 +239,24 @@ class DownloadService {
         );
         if (publicFile && cancelToken?.isCancelled != true) {
           // An interstitial can return 200 even though no file was served.
-          final type = response.headers.value('content-type')?.split(';').first.trim().toLowerCase();
+          final type = response.headers
+              .value('content-type')
+              ?.split(';')
+              .first
+              .trim()
+              .toLowerCase();
           final file = File(path);
           const rejected = {
-            'text/html', 'application/xhtml+xml', 'application/json',
-            'application/vnd.apple.mpegurl', 'application/x-mpegurl',
+            'text/html',
+            'application/xhtml+xml',
+            'application/json',
+            'application/vnd.apple.mpegurl',
+            'application/x-mpegurl',
           };
-          if (rejected.contains(type) || await file.length() == 0) {
+          if (rejected.contains(type) ||
+              await file.length() == 0 ||
+              (eroFile != null &&
+                  (response.statusCode != 200 || !await EroVoiceFile.valid(file, eroFile)))) {
             await file.delete();
             throw const FormatException('No downloadable resource');
           }
@@ -258,6 +273,7 @@ class DownloadService {
         if (next == null) rethrow;
         final target = _httpUri(uri.resolveUri(next).toString());
         if (target == null ||
+            (eroFile != null && uri.scheme == 'https' && target.scheme != 'https') ||
             (publicFile && !acceptsPublicUrl(target.toString())) ||
             !_allowedOrigin(target, server, previous: source)) {
           rethrow;
@@ -705,17 +721,17 @@ class DownloadService {
     String? coverUrl,
   }) async {
     // 检查是否已存在
-    final existingTask = _findTask(
-      workId: workId,
-      hash: hash,
-      fileName: fileName,
-    );
+    final existingTask = _findTask(workId: workId, hash: hash, fileName: fileName);
     final uri = _httpUri(downloadUrl);
-    final validUrl = uri != null && _allowedOrigin(
-      uri,
-      _server ?? _serverUri(sourceHost),
-      previous: existingTask == null ? null : _httpUri(existingTask.downloadUrl),
-    );
+    final ero = _eroVoice(hash);
+    final validUrl =
+        uri != null &&
+        (!ero || acceptsPublicUrl(downloadUrl, host: sourceHost)) &&
+        _allowedOrigin(
+          uri,
+          _server ?? _serverUri(sourceHost),
+          previous: existingTask == null ? null : _httpUri(existingTask.downloadUrl),
+        );
 
     if (existingTask != null) {
       if (existingTask.status == DownloadStatus.completed) {
@@ -728,9 +744,12 @@ class DownloadService {
         }
       } else if (existingTask.status == DownloadStatus.pending ||
           existingTask.status == DownloadStatus.paused) {
-        final missingUrl = _httpUri(existingTask.downloadUrl) == null &&
+        final missingUrl =
+            _httpUri(existingTask.downloadUrl) == null &&
             !existingTask.downloadUrl.startsWith('/api/media/');
-        if (missingUrl || needsUrlRefresh(existingTask, host: sourceHost)) {
+        if (missingUrl ||
+            needsUrlRefresh(existingTask, host: sourceHost) ||
+            (ero && downloadUrl != existingTask.downloadUrl)) {
           if (!validUrl) return EnqueueResult.unavailable;
           _updateTask(existingTask.copyWith(downloadUrl: downloadUrl), immediate: true);
           if (existingTask.status == DownloadStatus.pending) {
@@ -746,12 +765,15 @@ class DownloadService {
       }
     }
 
-    final cachedPath = await CacheService.getCachedAudioFile(hash) ??
-        await CacheService.getCachedFileResource(
-          workId: workId,
-          hash: hash,
-          fileType: fileName.split('.').last.toLowerCase(),
-        );
+    // EroVoice has no streaming cache. Only a verified download can complete it.
+    final cachedPath = ero
+        ? null
+        : await CacheService.getCachedAudioFile(hash) ??
+              await CacheService.getCachedFileResource(
+                workId: workId,
+                hash: hash,
+                fileType: fileName.split('.').last.toLowerCase(),
+              );
     int? cachedBytes;
     if (cachedPath != null) {
       final cached = File(cachedPath);
@@ -958,7 +980,7 @@ class DownloadService {
 
     try {
       // 先检查缓存中是否已有此文件
-      if (task.hash != null && task.hash!.isNotEmpty) {
+      if (!_eroVoice(task.hash) && task.hash != null && task.hash!.isNotEmpty) {
         final fileType = task.fileName.split('.').last.toLowerCase();
         final cachedPath = await CacheService.getCachedFileResource(
           workId: task.workId,
@@ -1004,6 +1026,7 @@ class DownloadService {
         uri,
         tempFilePath,
         publicFile: _isExtensionTask(task),
+        eroFile: _eroVoice(task.hash) ? task.fileName : null,
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
           if (total != -1) {
@@ -1084,6 +1107,7 @@ class DownloadService {
         // A network interface can come up before DNS or the account does.
         // Wait for a readiness signal or Resume, not the worker's own refill.
         if (_restoredPending.contains(task.id) &&
+            !(_eroVoice(task.hash) && const {401, 403}.contains(e.response?.statusCode)) &&
             (e.type == DioExceptionType.connectionError ||
                 e.type == DioExceptionType.connectionTimeout ||
                 e.type == DioExceptionType.receiveTimeout ||
@@ -1399,6 +1423,7 @@ class DownloadService {
       ),
     );
     if (await file.exists() && await file.length() > 0) {
+      if (_eroVoice(hash) && !await EroVoiceFile.valid(file, task.fileName)) return null;
       return file.path;
     }
     return null;
