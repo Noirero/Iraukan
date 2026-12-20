@@ -12,6 +12,23 @@ class EroVoiceFile {
 
   static String extension(String name) => name.split('.').last.toLowerCase();
 
+  static bool supportedName(String name) =>
+      name.contains('.') &&
+      !name.startsWith('.') &&
+      !RegExp(r'[/\\?#&=\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]').hasMatch(name) &&
+      (audio.contains(extension(name)) || archives.contains(extension(name)));
+
+  // Only public HTTPS host names. Never treat a page link or a local
+  // service as a file host, including on a subsequent Dio redirect.
+  static bool fileHost(Uri uri) {
+    final host = uri.host;
+    return uri.scheme == 'https' && !uri.hasPort && uri.userInfo.isEmpty &&
+        RegExp(r'^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+$').hasMatch(host) &&
+        !host.endsWith('.local') && !host.endsWith('.localhost') &&
+        !const {'ouo.io', 'ouo.press', 'asmr.one'}.contains(host) &&
+        !host.endsWith('.asmr.one');
+  }
+
   static String key(Uri uri) {
     const temporary = {
       'signature',
@@ -36,7 +53,7 @@ class EroVoiceFile {
 
   // File hosts sometimes serve a login page or playlist as octet-stream.
   // Check the format on disk, including restored tasks, before offering Play.
-  static Future<bool> valid(File file, String name, {int? expectedBytes}) async {
+  static Future<bool> valid(File file, String name, {int? expectedBytes, bool incoming = false}) async {
     try {
       final handle = await file.open();
       try {
@@ -45,6 +62,25 @@ class EroVoiceFile {
         var bytes = await handle.read(512);
         if (bytes.length < 12) return false;
         final header = latin1.decode(bytes);
+        if (incoming && extension(name) == 'zip') {
+          // A local header alone also matches truncated transfers. Require
+          // the central directory and its end record without inflating data.
+          if (!header.startsWith('PK\x03\x04') || length < 98) return false;
+          final start = length > 65557 ? length - 65557 : 0;
+          await handle.setPosition(start);
+          final tail = await handle.read(length - start);
+          final end = latin1.decode(tail).lastIndexOf('PK\x05\x06');
+          if (end < 0 || end + 22 > tail.length) return false;
+          final record = ByteData.sublistView(tail, end);
+          final directory = record.getUint32(16, Endian.little);
+          if (end + 22 + record.getUint16(20, Endian.little) != tail.length ||
+              record.getUint16(10, Endian.little) == 0 ||
+              directory + record.getUint32(12, Endian.little) > start + end) {
+            return false;
+          }
+          await handle.setPosition(directory);
+          return latin1.decode(await handle.read(4)) == 'PK\x01\x02';
+        }
         if (extension(name) == 'mp3' && header.startsWith('ID3')) {
           // A tag alone is not an audio frame. ID3v2 encodes its length in
           // four seven-bit bytes, excluding the ten-byte header.

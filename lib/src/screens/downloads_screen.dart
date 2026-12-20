@@ -293,6 +293,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               overflow: TextOverflow.ellipsis,
             ),
           ],
+          if (task.fromBrowser && task.status == DownloadStatus.failed)
+            Text(Localizations.localeOf(context).languageCode == 'id'
+                ? 'Buka lagi tautan di detail karya. Jika perlu cookie, gunakan browser lain lalu Pilih file hasil unduhan.'
+                : 'Reopen the link in work details. If cookies are required, use another browser, then Choose downloaded file.'),
         ],
       ),
       trailing: _buildTaskActions(task),
@@ -332,11 +336,12 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            IconButton(
-              icon: const Icon(Icons.play_arrow),
-              onPressed: () => DownloadService.instance.resumeTask(task.id),
-              tooltip: S.of(context).resume,
-            ),
+            if (!task.needsBrowser)
+              IconButton(
+                icon: const Icon(Icons.play_arrow),
+                onPressed: () => DownloadService.instance.resumeTask(task.id),
+                tooltip: S.of(context).resume,
+              ),
             IconButton(
               icon: const Icon(Icons.delete),
               onPressed: () => _confirmDelete(task),

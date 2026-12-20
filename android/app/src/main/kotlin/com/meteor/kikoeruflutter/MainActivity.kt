@@ -27,6 +27,10 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "hiraukan/download-page",
+            DownloadPage.Factory(flutterEngine.dartExecutor.binaryMessenger)
+        )
         
         // 注册悬浮字幕插件
         floatingLyricPlugin = FloatingLyricPlugin.getInstance(this)

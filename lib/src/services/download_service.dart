@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
@@ -92,7 +93,9 @@ class DownloadService {
     await _loadTasks();
     // 恢复未完成的下载任务
     for (final task in _tasks) {
-      if (task.status == DownloadStatus.downloading) {
+      if (task.needsBrowser) {
+        _updateTask(task.copyWith(status: DownloadStatus.failed));
+      } else if (task.status == DownloadStatus.downloading) {
         _updateTask(task.copyWith(status: DownloadStatus.paused));
       } else if (task.status == DownloadStatus.pending) {
         _restoredPending.add(task.id);
@@ -217,6 +220,7 @@ class DownloadService {
     Uri source,
     String path, {
     bool publicFile = false,
+    bool browser = false,
     String? eroFile,
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
@@ -232,7 +236,7 @@ class DownloadService {
           uri.toString(),
           path,
           options: Options(
-            headers: publicFile
+            headers: browser ? null : publicFile
                 ? (redirects == 0 ? hentaiAsmrMediaHeaders(uri) : null)
                 : (uri.origin == source.origin ? headers : null),
             followRedirects: false,
@@ -272,6 +276,7 @@ class DownloadService {
                       !await EroVoiceFile.valid(
                         file,
                         eroFile,
+                        incoming: browser,
                         expectedBytes: response.headers.value('content-encoding') == null
                             ? int.tryParse(response.headers.value('content-length') ?? '')
                             : null,
@@ -292,6 +297,7 @@ class DownloadService {
         if (next == null) rethrow;
         final target = _httpUri(uri.resolveUri(next).toString());
         if (target == null ||
+            (browser && (!EroVoiceFile.fileHost(target) || location.contains(r'\'))) ||
             (eroFile != null && uri.scheme == 'https' && target.scheme != 'https') ||
             (publicFile && !acceptsPublicUrl(target.toString())) ||
             !_allowedOrigin(target, server, previous: source)) {
@@ -653,6 +659,113 @@ class DownloadService {
   }
 
   // 添加下载任务
+  Future<EnqueueResult> addBrowserDownload({
+    required int workId,
+    required String workTitle,
+    required String name,
+    required String url,
+    int? size,
+  }) async {
+    final uri = AudioFileUrlResolver.httpUri(url);
+    if (uri == null || !EroVoiceFile.fileHost(uri) || !acceptsPublicUrl(url) ||
+        !EroVoiceFile.supportedName(name) || VpnRoute.blocked) {
+      return EnqueueResult.unavailable;
+    }
+    final key = EroVoiceFile.key(uri);
+    final hash = 'ero_voice:browser:$key';
+    final existing = _tasks.where((t) => t.workId == workId && t.hash == hash).firstOrNull;
+    final fileName = existing?.fileName ?? _eroPath(key, name);
+    if (EroVoiceFile.extension(fileName) != EroVoiceFile.extension(name)) {
+      return EnqueueResult.unavailable;
+    }
+    final result = await addTask(
+      workId: workId,
+      workTitle: workTitle,
+      fileName: fileName,
+      hash: hash,
+      downloadUrl: url,
+      totalBytes: size,
+    );
+    if (result == EnqueueResult.paused && existing != null) {
+      await resumeTask(existing.id);
+      return EnqueueResult.retried;
+    }
+    return result;
+  }
+
+  String _eroPath(String key, String name) =>
+      'EroVoice/${DownloadFilePathService.safePathSegment('${key.substring(0, 16)}-$name')}';
+
+  // Reserve the name without overwriting an existing orphan or a second
+  // transfer. Only the short publication step runs on the caller's isolate.
+  void _publishNew(File copy, File file) {
+    file.createSync(exclusive: true);
+    try {
+      copy.renameSync(file.path);
+    } on FileSystemException {
+      file.deleteSync();
+      rethrow;
+    }
+  }
+
+  // Copy rather than move the user's file. Only the validated private copy
+  // becomes a completed task. A renamed copy has the same content identity.
+  Future<EnqueueResult> importEroVoice({
+    required int workId,
+    required String workTitle,
+    required String name,
+    required File source,
+    required int size,
+  }) async {
+    if (_isDisposing || !EroVoiceFile.supportedName(name) || size <= 0 ||
+        !await EroVoiceFile.valid(source, name, expectedBytes: size, incoming: true)) {
+      return EnqueueResult.unavailable;
+    }
+    final root = await _getWorkDownloadDirectory(workId);
+    final folder = Directory(p.join(root, 'EroVoice'));
+    await folder.create(recursive: true);
+    final scratch = await folder.createTemp('.import-');
+    try {
+      final copy = await source.copy(p.join(scratch.path, 'file.downloading'));
+      if (!await EroVoiceFile.valid(copy, name, expectedBytes: size, incoming: true)) {
+        return EnqueueResult.unavailable;
+      }
+      final key = (await sha256.bind(copy.openRead()).first).toString();
+      final hash = 'ero_voice:import:$key';
+      final path = _eroPath(key, name);
+      final file = File(p.join(root, path));
+      for (final task in tasks) {
+        if (task.workId != workId || !_eroVoice(task.hash) ||
+            task.status != DownloadStatus.completed || task.totalBytes != size) {
+          continue;
+        }
+        final local = await getDownloadedFilePath(workId, task.hash);
+        if (local != null && (task.hash == hash ||
+            (await sha256.bind(File(local).openRead()).first).toString() == key)) {
+          return EnqueueResult.available;
+        }
+      }
+      if (await file.exists() || _isDisposing || _tasks.any((t) =>
+          t.workId == workId && (t.hash == hash || t.fileName == path))) {
+        return EnqueueResult.unavailable;
+      }
+      final task = DownloadTask(
+        id: DownloadTask.createId(workId: workId, hash: hash, fileName: path),
+        workId: workId, workTitle: workTitle, hash: hash, fileName: path,
+        downloadUrl: '', status: DownloadStatus.completed,
+        totalBytes: size, downloadedBytes: size,
+        createdAt: DateTime.now(), completedAt: DateTime.now(),
+      );
+      _publishNew(copy, file);
+      _tasks.add(task);
+      _emitTasks();
+      await _saveTasks();
+      return EnqueueResult.added;
+    } finally {
+      await scratch.delete(recursive: true);
+    }
+  }
+
   Future<EnqueueResult> addTask({
     required int workId,
     required String workTitle,
@@ -974,7 +1087,9 @@ class DownloadService {
       rootPath: workDir,
       relativePath: task.fileName,
     );
-    final tempFilePath = '$filePath.downloading'; // 临时文件路径
+    final tempFilePath = task.fromBrowser
+        ? '$filePath.${DateTime.now().microsecondsSinceEpoch}.downloading'
+        : '$filePath.downloading';
     final file = File(filePath);
     final tempFile = File(tempFilePath);
 
@@ -997,7 +1112,16 @@ class DownloadService {
     final cancelToken = CancelToken();
     _cancelTokens[task.id] = cancelToken;
 
+    bool ownsTemp = false;
     try {
+      if (task.fromBrowser && (await file.exists() || _tasks.any((t) =>
+          t.id != task.id && t.workId == task.workId && t.fileName == task.fileName))) {
+        throw const FileSystemException('Destination occupied');
+      }
+      if (task.fromBrowser) {
+        await tempFile.create(exclusive: true);
+        ownsTemp = true;
+      }
       // 先检查缓存中是否已有此文件
       if (!_eroVoice(task.hash) && task.hash != null && task.hash!.isNotEmpty) {
         final fileType = task.fileName.split('.').last.toLowerCase();
@@ -1045,6 +1169,7 @@ class DownloadService {
         uri,
         tempFilePath,
         publicFile: isExtensionTask(task),
+        browser: task.fromBrowser,
         eroFile: _eroVoice(task.hash) ? task.fileName : null,
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
@@ -1092,7 +1217,15 @@ class DownloadService {
       // 下载完成，重命名临时文件为最终文件
       if (cancelToken.isCancelled) return;
       VpnRoute.requireOpen();
-      await tempFile.rename(filePath);
+      if (task.fromBrowser) {
+        if ((task.totalBytes ?? 0) > 0 && tempFile.lengthSync() != task.totalBytes) {
+          throw const FormatException('File size changed');
+        }
+        _publishNew(tempFile, file);
+        ownsTemp = false;
+      } else {
+        await tempFile.rename(filePath);
+      }
       final localBytes = await file.length();
       if (cancelToken.isCancelled) return;
 
@@ -1104,6 +1237,7 @@ class DownloadService {
         orElse: () => task,
       );
       final completedTask = currentTask.copyWith(
+        downloadUrl: task.fromBrowser ? '' : null,
         status: DownloadStatus.completed,
         completedAt: DateTime.now(),
         downloadedBytes: localBytes,
@@ -1151,6 +1285,7 @@ class DownloadService {
       if (identical(_cancelTokens[task.id], cancelToken)) {
         _cancelTokens.remove(task.id);
       }
+      if (ownsTemp && await tempFile.exists()) await tempFile.delete();
     }
   }
 
@@ -1228,6 +1363,7 @@ class DownloadService {
     final ids = taskIds.toSet();
     final selected = _tasks.where((task) =>
         ids.contains(task.id) &&
+        !task.needsBrowser &&
         (task.status == DownloadStatus.paused ||
             task.status == DownloadStatus.failed ||
             task.status == DownloadStatus.pending)).toList();
@@ -1310,7 +1446,7 @@ class DownloadService {
 
     // 检查该作品是否还有其他任务
     final remainingTasks = _tasks.where((t) => t.workId == workId).toList();
-    if (remainingTasks.isEmpty) {
+    if (remainingTasks.isEmpty && !task.fromBrowser && task.hash?.startsWith('ero_voice:import:') != true) {
       // 如果没有其他任务了，删除整个作品文件夹
       try {
         final workDir = await _getWorkDownloadDirectory(workId);

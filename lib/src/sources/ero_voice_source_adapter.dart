@@ -13,7 +13,7 @@ import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
 class _Post {
-  _Post(String raw, this.base) : document = html.parse(raw) {
+  _Post(String raw, this.base, {this.cached = false}) : document = html.parse(raw) {
     LabeledAudioMetadata.removeNonContent(document.documentElement!);
     body =
         document.querySelector('.post-body, .entry-content') ??
@@ -22,6 +22,7 @@ class _Post {
   }
 
   final Uri base;
+  final bool cached;
   final dom.Document document;
   late final dom.Element body;
 
@@ -81,6 +82,7 @@ class _Post {
       final path = Uri.tryParse(link.attributes['href'] ?? '')?.path ?? '';
       final ext = EroVoiceFile.extension(path);
       if (link.localName == 'audio' ||
+          _shortener(Uri.tryParse(link.attributes['href'] ?? '')?.host) ||
           link.attributes.containsKey('download') ||
           EroVoiceFile.audio.contains(ext) ||
           EroVoiceFile.archives.contains(ext)) {
@@ -102,12 +104,29 @@ class _Post {
     );
   }
 
-  List<Map<String, dynamic>> files() {
+  static bool _shortener(String? host) => host == 'ouo.io' || host == 'ouo.press';
+
+  List<Map<String, dynamic>> files({bool includePages = false}) {
     final files = <String, Map<String, dynamic>>{};
+    final pages = <Map<String, dynamic>>[];
     for (final link in body.querySelectorAll('a[href], audio[src], audio source[src]')) {
       final raw = (link.attributes['href'] ?? link.attributes['src'])!.trim();
       if (raw.isEmpty || raw.startsWith('#') || raw.contains(r'\')) continue;
       final uri = base.tryResolve(raw)?.removeFragment();
+      // A short URL is never media, even with an audio-looking suffix. Keep
+      // the original href and every label; two mirrors can share one href.
+      if (_shortener(uri?.host)) {
+        if (includePages && !cached && link.localName == 'a' &&
+            EroVoiceSourceAdapter.downloadPage(raw)) {
+          final label = link.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+          pages.add({
+            'type': 'downloadPage',
+            'title': label.isEmpty || label.contains('://') ? uri!.host : label,
+            'pageUrl': raw,
+          });
+        }
+        continue;
+      }
       if (uri == null || AudioFileUrlResolver.httpUri(uri.toString()) == null || uri.path.isEmpty) {
         continue;
       }
@@ -143,7 +162,7 @@ class _Post {
         },
       );
     }
-    return files.values.toList(growable: false);
+    return [...files.values, ...pages];
   }
 }
 
@@ -155,6 +174,14 @@ extension on Uri {
 }
 
 class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
+  static bool downloadPage(String raw) {
+    final uri = AudioFileUrlResolver.httpUri(raw);
+    return uri != null &&
+        RegExp(r'^https://ouo\.(io|press)/[^\s/]').hasMatch(raw) &&
+        !RegExp(r'[\x00-\x20\x7f]').hasMatch(raw) &&
+        uri.path.length > 1 && _Post._shortener(uri.host);
+  }
+
   static const List<String> _baseCandidates = [
     'https://e.erovoice.us',
     'http://e.erovoice.us',
@@ -325,7 +352,7 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    return (await _post(ref, files: true)).files();
+    return (await _post(ref, files: true)).files(includePages: true);
   }
 
   // Only pair the detail and file requests. A repeat of either is a new
@@ -347,7 +374,7 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
   Future<_Post> _readPost(UnifiedSourceRef ref) async {
     final page = publicPage(ref.detailUrl);
     if (page == null) throw const FormatException('Invalid EroVoice URL');
-    final post = _Post(await _loadPageOrCachedContent(ref), page);
+    final post = await _loadPageOrCachedContent(ref, page);
     final expected = SourceHtmlParser.canonicalMatchKey(ref.canonicalId ?? ref.localId);
     final actual = SourceHtmlParser.canonicalMatchKey(post.title);
     if (expected != null && actual != null && expected != actual) {
@@ -392,12 +419,12 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
     }
   }
 
-  Future<String> _loadPageOrCachedContent(UnifiedSourceRef ref) async {
+  Future<_Post> _loadPageOrCachedContent(UnifiedSourceRef ref, Uri page) async {
     try {
-      return await _getHtml(ref.detailUrl);
+      return _Post(await _getHtml(ref.detailUrl), page);
     } catch (_) {
       final cached = _entryContentByUrl[ref.detailUrl];
-      if (cached != null && cached.isNotEmpty) return cached;
+      if (cached != null && cached.isNotEmpty) return _Post(cached, page, cached: true);
       rethrow;
     }
   }

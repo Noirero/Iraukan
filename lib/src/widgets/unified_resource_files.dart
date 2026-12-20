@@ -13,12 +13,14 @@ import '../models/audio_track.dart';
 import '../models/download_task.dart';
 import '../models/work.dart';
 import '../providers/audio_provider.dart';
+import '../screens/ero_voice_browser.dart';
 import '../services/download_file_path_service.dart';
 import '../services/download_service.dart';
 import '../services/ero_voice_file.dart';
 import '../services/file_name_translation_service.dart';
 import '../services/track_playback_progress_store.dart';
 import '../services/translation_service.dart';
+import '../sources/ero_voice_source_adapter.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_tree_utils.dart';
 import '../utils/local_file_url.dart';
@@ -100,7 +102,10 @@ class UnifiedFiles {
     final savedKeys = <String, String>{};
     if (ero) {
       for (final task in queue.tasks) {
-        if (task.workId != work.id || task.hash?.startsWith('ero_voice:') != true) continue;
+        if (task.workId != work.id || task.fromBrowser ||
+            task.hash?.startsWith('ero_voice:') != true) {
+          continue;
+        }
         final saved = Uri.tryParse(task.downloadUrl);
         if (saved == null || !saved.hasAuthority) continue;
         final key = EroVoiceFile.key(saved);
@@ -193,6 +198,7 @@ class UnifiedFiles {
   final String? host;
   final Map<String, String> offline;
   final downloads = <String, _Download>{};
+  bool get hasPages => resolved.files.whereType<Map>().any((f) => f['type'] == 'downloadPage');
   String? taskHash(String? hash) =>
       resolved.source.source == UnifiedSourceKind.asmrOne ? hash : downloads[hash]?.taskHash;
   bool hasSubtitle = false;
@@ -213,7 +219,9 @@ class UnifiedFiles {
           listed.contains(key)) {
         continue;
       }
-      final name = native
+      final name = task.fromBrowser || key.startsWith('ero_voice:import:')
+          ? task.fileName.split('/').last.replaceFirst(RegExp(r'^[0-9a-f]{16}-'), '')
+          : native
           ? task.fileName
           : Uri.tryParse(task.downloadUrl)?.pathSegments.lastOrNull ?? task.fileName.split('/').last;
       if (native && !FileTreeUtils.isAudio({'title': name})) continue;
@@ -512,7 +520,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(resourceHeading(context, only), style: Theme.of(context).textTheme.titleMedium),
-            if (resolved.files.isNotEmpty)
+            if (resolved.files.whereType<Map>().any((f) => f['type'] != 'downloadPage'))
               Tooltip(
                 message: translate,
                 child: TextButton.icon(
@@ -530,6 +538,11 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
           ],
         ),
         if (_translating) const LinearProgressIndicator(),
+        if (only && files.hasPages)
+          Text(_textFor(
+            'Waspadai tombol unduh palsu pada halaman iklan. Beberapa label bisa membuka tautan yang sama.',
+            'Watch for fake download buttons on ad pages. Different labels may open the same link.',
+          )),
         if (_failed)
           Text(_textFor('Nama belum dapat diterjemahkan.', 'Names could not be translated.')),
         if (!only && tracks.isNotEmpty)
@@ -562,6 +575,24 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
               final children = file['children'];
               final index = resolved.trackIndices[file];
               final original = _name(file);
+              if (only && file['type'] == 'downloadPage') {
+                final origin = files;
+                final url = file['pageUrl']?.toString() ?? '';
+                if (!EroVoiceSourceAdapter.downloadPage(url)) return const SizedBox.shrink();
+                final shared = resolved.files.whereType<Map>().where((f) => f['pageUrl'] == url).length > 1;
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.language),
+                  title: Text('$original — ${_textFor("lewat halaman iklan", "via ad page")}'),
+                  subtitle: Text([
+                    Uri.parse(url).host,
+                    if (shared) _textFor('Tautan yang sama', 'Shared link'),
+                  ].join(' · ')),
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (_) => EroVoiceBrowser(work: origin.work, queue: origin.queue, url: url),
+                  )),
+                );
+              }
               final name = _showTranslation ? _translated[original] ?? original : original;
               if (children is List || _type(file) == 'folder') {
                 return ExpansionTile(

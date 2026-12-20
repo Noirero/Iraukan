@@ -43,6 +43,7 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = "Hiraukan"
     }
 
@@ -100,6 +101,8 @@ flutter {
 // artifacts aligned on 1.6.1, which contains the 32-bit FLAC extractor fix,
 // while retaining Android's native AudioTrack playback backend.
 dependencies {
+    implementation("androidx.webkit:webkit:1.14.0")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     implementation("com.wireguard.android:tunnel:1.0.20260102")
     // flutter_local_notifications 10+ requires core library desugaring on
     // Android even when scheduled notifications are not used.

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -178,6 +179,123 @@ void main() {
     if (ready) service.updateSession(host: _host);
     await service.initialize();
   }
+
+  test('Confirmed browser file follows public redirects, forgets the link and restores offline', () async {
+    await StorageService.setString('server_cookie', 'private-fixture');
+    service.updateSession(host: _host, token: 'private-fixture');
+    await restore([], ready: false);
+    network.bytes = _mp3;
+    network.redirect = 'https://cdn.test/other?signature=private-redirect';
+    final done = service.tasksStream.firstWhere((ts) => ts.firstOrNull?.status == _done);
+    expect(await service.addBrowserDownload(
+      workId: 1697569, workTitle: 'Example', name: 'Album.mp3',
+      url: 'https://files.test/dl?signature=private-link', size: _mp3.length,
+    ), EnqueueResult.added);
+    await network.started.future;
+    final serialized = (await StorageService.getPrefs()).getString('download_tasks')!;
+    expect(serialized, isNot(contains('private-link')));
+    expect(jsonEncode(service.tasks), isNot(contains('files.test')));
+    network.release.complete();
+    final task = (await done.timeout(const Duration(seconds: 5))).single;
+    expect(task.workId, 1697569);
+    expect(task.downloadUrl, isEmpty);
+    expect(network.requests, hasLength(2));
+    for (final request in network.requests) {
+      expect(request.headers.keys.map((k) => k.toLowerCase()),
+          isNot(anyElement(isIn(['authorization', 'cookie', 'referer']))));
+    }
+    await service.dispose();
+    service = DownloadService.resetForTesting(network);
+    await service.initialize();
+    expect(await service.getDownloadedFilePath(1697569, task.hash), endsWith('Album.mp3'));
+    expect(service.tasks, hasLength(1));
+  });
+
+  test('Browser links cannot target local/account services or replay an expired session', () async {
+    await restore([]);
+    for (final url in ['http://files.test/a', 'https://127.0.0.1/a', '$_host/a',
+        'https://files.test/a?cookie=fixture', 'https://asmr.one/a']) {
+      expect(await service.addBrowserDownload(
+        workId: 42, workTitle: 'Work', name: 'file.zip', url: url,
+      ), EnqueueResult.unavailable);
+    }
+    expect(service.tasks, isEmpty);
+    await service.dispose();
+    service = DownloadService.resetForTesting(network);
+    await restore([_task('ero_voice:browser:a', _pending, url: '$_cdn&sig=secret')]);
+    expect(service.tasks.single.needsBrowser, isTrue);
+    await service.resumeTask(service.tasks.single.id);
+    expect(service.tasks.single.status, _failed);
+    expect(network.requests, isEmpty);
+  });
+
+  test('Browser redirect to private host or a cookie wall never publishes a local file', () async {
+    await restore([]);
+    network.redirect = 'https://localhost/file';
+    network.bytes = _mp3;
+    network.release.complete();
+    final failed = service.tasksStream.firstWhere((ts) => ts.firstOrNull?.status == _failed);
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'a.mp3', url: _cdn);
+    final task = (await failed.timeout(const Duration(seconds: 5))).single;
+    expect(network.requests, hasLength(1));
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+    network.contentType = 'text/html';
+    final rejected = service.tasksStream.firstWhere((ts) => ts.firstOrNull?.status == _failed);
+    await service.resumeTask(task.id);
+    await rejected.timeout(const Duration(seconds: 5));
+    expect(network.requests, hasLength(2));
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+  });
+
+  test('File import rejects a truncated ZIP and keeps a complete archive closed', () async {
+    await restore([]);
+    final bytes = ZipEncoder().encode(Archive()..addFile(ArchiveFile('track.mp3', _mp3.length, _mp3)))!;
+    final picked = File('${root.path}/album.zip');
+    Future<EnqueueResult> pick() => service.importEroVoice(
+      workId: 42, workTitle: 'Work', name: 'album.zip', source: picked, size: picked.lengthSync(),
+    );
+    await picked.writeAsBytes(bytes.sublist(0, bytes.length - 22));
+    expect(await pick(), EnqueueResult.unavailable);
+    await picked.writeAsBytes(bytes);
+    expect(await pick(), EnqueueResult.added);
+    final path = await service.getDownloadedFilePath(42, service.tasks.single.hash);
+    expect(await File(path!).readAsBytes(), bytes);
+    expect(await downloads.list(recursive: true).where((f) => f.path.endsWith('mp3')).isEmpty, isTrue);
+  });
+
+  test('File import validates the copy, detects renamed duplicates and restores local work', () async {
+    await restore([]);
+    final picked = await File('${root.path}/picked').writeAsString('login page');
+    Future<EnqueueResult> pick(String name) => service.importEroVoice(
+      workId: -42, workTitle: 'Local', name: name, source: picked, size: picked.lengthSync(),
+    );
+    expect(await pick('broken.mp3'), EnqueueResult.unavailable);
+    await picked.writeAsBytes(_mp3);
+    expect(await pick('../bad.mp3'), EnqueueResult.unavailable);
+    expect(await pick('song.mp3'), EnqueueResult.added);
+    expect(await pick('renamed.mp3'), EnqueueResult.available);
+    expect(await picked.readAsBytes(), _mp3);
+    final hash = service.tasks.single.hash!;
+    await service.dispose();
+    service = DownloadService.resetForTesting(network);
+    await service.initialize();
+    final path = await service.getDownloadedFilePath(-42, hash);
+    expect(path, endsWith('song.mp3'));
+    final files = UnifiedFiles(
+      const ResolvedSourceTracks(
+        source: UnifiedSourceRef(source: UnifiedSourceKind.eroVoice, localId: 'local',
+          detailUrl: 'https://e.erovoice.us/local'),
+        files: [], usedFallback: false,
+      ),
+      const Work(id: -42, title: 'Local'), service, null, offline: {hash: path!},
+    ).localAudio();
+    expect(files.tracks.single.workId, -42);
+    expect(files.tracks.single.title, 'song.mp3');
+    expect(files.tracks.single.url, startsWith('file:'));
+    await File(path).delete();
+    expect(await service.getDownloadedFilePath(-42, hash), isNull);
+    expect(network.requests, isEmpty);
+  });
 
   Future<OfflinePackageResult> bulk(List<String> hashes) =>
       OfflinePackageService.instance.makeAvailableOffline(

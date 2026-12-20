@@ -1,7 +1,7 @@
 name: Hiraukan Beta Validation
 
-# Validation stays automatic; installable Beta APKs are built only by the
-# separate manual-only Hiraukan Beta Build workflow.
+# Automatic validation never uploads an APK. The manual PR acceptance
+# candidate is distinct from the official, beta-only Hiraukan Beta Build.
 on:
   pull_request:
     branches:
@@ -10,6 +10,15 @@ on:
     branches:
       - beta
   workflow_dispatch:
+    inputs:
+      browser_pr:
+        description: 'Optional: test the download browser on API 36 and build an ARM64 PR candidate'
+        type: string
+        required: false
+      candidate_sha:
+        description: 'Full head SHA of the open browser PR targeting beta'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -125,3 +134,94 @@ jobs:
           set -euo pipefail
           flutter build apk --debug --flavor beta --config-only --no-pub
           android/gradlew -p android --no-daemon :app:compileBetaDebugKotlin :app:compileBetaDebugJavaWithJavac
+
+  browser-acceptance:
+    if: github.event_name == 'workflow_dispatch' && inputs.browser_pr != '' && inputs.candidate_sha == github.sha
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Require an open same-repository beta PR and green validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.browser_pr }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" == feat/erovoice-browser ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and .head.ref == env.GITHUB_REF_NAME and .head.sha == env.GITHUB_SHA' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA" |
+            jq -e '[.workflow_runs[] | select(.conclusion=="success" and .head_sha==env.GITHUB_SHA)] |
+              any(.event=="workflow_dispatch" and .name=="Audio Extension Validation") and
+              any(.event=="pull_request" and .name=="Audio Extension Validation") and
+              any(.event=="pull_request" and .name=="Hiraukan Beta Validation")' >/dev/null
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+          cache: true
+      - name: Exercise WebView isolation and popup policy on a disposable Android 16 device
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter gen-l10n
+          flutter build apk --debug --flavor beta --config-only --no-pub
+          base64 -d .github/test-signing/hiraukan-test-key.jks.b64 > android/hiraukan-beta-key.jks
+          chmod 600 android/hiraukan-beta-key.jks
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          image='system-images;android-36;google_apis;x86_64'
+          sudo chmod 666 /dev/kvm
+          sdkmanager emulator "$image" > "$RUNNER_TEMP/sdk.log"
+          echo no | avdmanager create avd -n browser -k "$image" --device pixel_6
+          emulator -avd browser -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader -accel on -cores 2 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 180 adb wait-for-device
+          timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
+          adb shell wm dismiss-keyguard
+          adb shell dumpsys webviewupdate | grep 'Current WebView'
+          android/gradlew -p android --no-daemon :app:connectedBetaDebugAndroidTest
+          grep -r --include='*.xml' 'name="clearingTheTabRemovesOnlyItsProfileCookies"' build/app/outputs/androidTest-results
+      - name: Build and verify the test-signed ARM64 candidate
+        env:
+          PR: ${{ inputs.browser_pr }}
+          HIRAUAKAN_ONLINE_ASR_ENDPOINT: ${{ vars.HIRAUAKAN_ONLINE_ASR_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          code="$(date -u +%s)"
+          (( code > 0 && code <= 2099997999 ))
+          flutter build apk --release --flavor beta --target-platform android-arm64 --split-per-abi \
+            --dart-define=HIRAUAKAN_ONLINE_ASR_ENDPOINT="$HIRAUAKAN_ONLINE_ASR_ENDPOINT" --build-number="$code"
+          apk="Hiraukan-PR${PR}-${GITHUB_SHA:0:12}-arm64.apk"
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-beta-release.apk "$apk"
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.noirero.hiraukan.beta' versionCode='$((code + 2000))'" "$RUNNER_TEMP/badging"
+          grep -Fx "application-label:'Hiraukan Beta'" "$RUNNER_TEMP/badging"
+          grep -Ex "native-code: 'arm64-v8a' *" "$RUNNER_TEMP/badging"
+          "$tools/apksigner" verify --print-certs "$apk" |
+            grep -Fx 'Signer #1 certificate SHA-256 digest: c078bbb5af0d981625e1f05b52e0618c1111002c4ff2b2f11dc08a7bab702505'
+          stat -c '%s bytes' "$apk"
+          (( $(stat -c %s "$apk") <= 95 * 1024 * 1024 ))
+          sha256sum "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Remove decoded test key
+        if: always()
+        run: rm -f android/hiraukan-beta-key.jks
+      - uses: actions/upload-artifact@v6
+        with:
+          name: browser-acceptance-${{ github.sha }}
+          path: Hiraukan-PR*-arm64.apk
+          if-no-files-found: error
+          retention-days: 7

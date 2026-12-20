@@ -14,6 +14,9 @@ class DownloadTask extends Equatable {
   final String workTitle;
   final String fileName;
   final String downloadUrl;
+  bool get fromBrowser => hash?.startsWith('ero_voice:browser:') == true;
+  bool get needsBrowser =>
+      fromBrowser && downloadUrl.isEmpty && status != DownloadStatus.completed;
   final String? hash;
   final int? totalBytes;
   final int downloadedBytes;
@@ -94,7 +97,8 @@ class DownloadTask extends Equatable {
       'workId': workId,
       'workTitle': workTitle,
       'fileName': fileName,
-      'downloadUrl': downloadUrl,
+      // Host links may grant access via the path as well as the query.
+      'downloadUrl': fromBrowser ? '' : downloadUrl,
       'hash': hash,
       'totalBytes': totalBytes,
       'downloadedBytes': downloadedBytes,

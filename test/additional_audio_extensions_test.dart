@@ -74,6 +74,51 @@ String _japaneseCards(List<String> codes, {int? next}) =>
 ''';
 
 void main() {
+  test('RJ01697569 preserves five original ad labels even when mirrors share an href', () async {
+    const ref = UnifiedSourceRef(
+      source: UnifiedSourceKind.eroVoice,
+      localId: 'RJ01697569', canonicalId: 'RJ01697569',
+      detailUrl: 'https://e.erovoice.us/fixture.html',
+    );
+    final adapter = EroVoiceSourceAdapter(dio: fixtureClient('''
+      <h1>RJ01697569</h1><article>
+        <a href="https://ouo.io/a">TeraBox</a>
+        <a href="https://ouo.io/b">MEGA</a>
+        <a href="https://ouo.io/c"><b>Pixeldrain</b></a>
+        <a href="https://ouo.io/c">MediaFire</a>
+        <a href="https://ouo.io/d?x=1&amp;y=2#keep">ReSharer</a>
+      </article>
+    '''));
+    final rows = await adapter.loadTracks(ref);
+    expect(rows.map((r) => r['title']), ['TeraBox', 'MEGA', 'Pixeldrain', 'MediaFire', 'ReSharer']);
+    expect(rows.map((r) => r['pageUrl']), [
+      'https://ouo.io/a', 'https://ouo.io/b', 'https://ouo.io/c',
+      'https://ouo.io/c', 'https://ouo.io/d?x=1&y=2#keep',
+    ]);
+    for (final row in rows) {
+      expect(row.keys, unorderedEquals(['type', 'title', 'pageUrl']));
+      expect(row['type'], 'downloadPage');
+    }
+    expect((await adapter.loadDetail(ref)).children, isEmpty);
+  });
+
+  test('Only original HTTPS pages qualify; a short URL is never a direct audio file', () async {
+    Future<List<dynamic>> rows(String html) =>
+        EroVoiceSourceAdapter(dio: fixtureClient(html)).loadTracks(eroRef);
+    final invalid = [
+      'javascript:alert(1)', 'http://ouo.press/x', 'https://ouo.io.evil.test/x',
+      'intent://ouo.io/x', 'file:///a', 'content://local/x', 'https://me@ouo.io/x',
+      'https://ouo.io@evil.test/x', 'https://ouo.io/', 'https://ouo.io:444/x',
+    ].map((url) => '<a href="$url">Bad</a>').join();
+    expect(await rows(invalid), isEmpty);
+    final mixed = await rows('$invalid<a href="https://ouo.press/a.mp3">MH</a>'
+        '<a href="https://files.test/real.zip">Album</a>');
+    expect(mixed, hasLength(2));
+    expect(mixed.first['type'], 'archive');
+    expect(mixed.last['pageUrl'], 'https://ouo.press/a.mp3');
+    expect(mixed.last['mediaDownloadUrl'], isNull);
+  });
+
   test('EroVoice rejects a different work returned at the same post URL', () async {
     final adapter = EroVoiceSourceAdapter(
       dio: fixtureClient(eroPage.replaceAll('RJ123456', 'RJ654321')),

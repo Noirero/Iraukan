@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dio/dio.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -33,6 +34,7 @@ import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/subtitle_language_settings.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
+import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
@@ -174,6 +176,21 @@ class _Playback extends StateNotifier<AudioPlayerState>
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _CancelPicker extends FilePicker {
+  int calls = 0;
+  @override
+  Future<FilePickerResult?> pickFiles({
+    FileType type = FileType.any, List<String>? allowedExtensions, String? dialogTitle,
+    String? initialDirectory, Function(FilePickerStatus)? onFileLoading,
+    bool? allowCompression, bool? allowMultiple, bool? withData,
+    int? compressionQuality, bool? withReadStream, bool? lockParentWindow,
+    bool? readSequential,
+  }) async {
+    calls++;
+    return null;
+  }
+}
+
 class _Queue extends Fake implements DownloadService {
   final changes = StreamController<List<DownloadTask>>.broadcast();
   @override
@@ -181,6 +198,14 @@ class _Queue extends Fake implements DownloadService {
   final paths = <String, String>{};
   final queued = <String>[];
   final urls = <String>[];
+  final confirmed = <(int, String, String, int?)>[];
+  @override
+  Future<EnqueueResult> addBrowserDownload({
+    required int workId, required String workTitle, required String name, required String url, int? size,
+  }) async {
+    confirmed.add((workId, name, url, size));
+    return EnqueueResult.added;
+  }
   final files = <String, (String, String)>{};
   final keys = <String, String>{};
   @override
@@ -1894,6 +1919,105 @@ void main() {
       }
     },
   );
+
+  testWidgets('EroVoice does not keep ad links during refresh, failure or picker cancellation', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    final picker = _CancelPicker();
+    FilePicker.platform = picker;
+    final queue = _Queue();
+    a.tracks = () async => [
+      for (final label in ['MediaFire', 'Pixeldrain'])
+        {'type': 'downloadPage', 'title': label, 'pageUrl': 'https://ouo.io/same'},
+    ];
+    await show(t, work, queue: queue);
+    expect(find.textContaining('lewat halaman iklan'), findsNWidgets(2));
+    expect(find.textContaining('Tautan yang sama'), findsNWidgets(2));
+    expect(find.textContaining('tombol unduh palsu'), findsOneWidget);
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsNothing);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
+    await t.tap(find.text('Pilih file hasil unduhan'));
+    await t.pumpAndSettle();
+    expect(picker.calls, 1);
+    expect(queue.tasks, isEmpty);
+    final response = Completer<List<dynamic>>();
+    a.tracks = () => response.future;
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pump();
+    expect(find.textContaining('lewat halaman iklan'), findsNothing);
+    response.completeError(const FormatException());
+    await t.pumpAndSettle();
+    expect(find.textContaining('lewat halaman iklan'), findsNothing);
+    expect(find.text('Pilih file hasil unduhan'), findsOneWidget);
+  });
+
+  testWidgets('Only a confirmed browser event queues a file for the original work', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    const page = 'https://ouo.press/original';
+    const url = 'https://files.test/get?sig=private';
+    final queue = _Queue();
+    a.tracks = () async => [
+      {'type': 'downloadPage', 'title': 'MEGA', 'pageUrl': page},
+    ];
+    final messenger = t.binding.defaultBinaryMessenger;
+    late MethodChannel channel;
+    final actions = <MethodCall>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') {
+        channel = MethodChannel('hiraukan/download-page/${call.arguments['id']}');
+        messenger.setMockMethodCallHandler(channel, (method) async {
+          actions.add(method);
+          return true;
+        });
+        return 1;
+      }
+      if (call.method == 'resize') return call.arguments;
+      return null;
+    });
+    void fire(String event, Object? args) {
+      unawaited(messenger.handlePlatformMessage(channel.name,
+          channel.codec.encodeMethodCall(MethodCall(event, args)), null));
+    }
+    final vpn = VpnController.instance;
+    final prior = vpn.phase;
+    addTearDown(() => vpn.phase = prior);
+    vpn.phase = VpnPhase.connected;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t, work, queue: queue, narrow: true);
+    await t.tap(find.textContaining('MEGA —'));
+    await t.pumpAndSettle();
+    expect(actions.single.arguments, page);
+    expect(find.textContaining('VPN Hiraukan: tersambung'), findsOneWidget);
+    expect(find.text('Buka di browser lain'), findsOneWidget);
+    fire('host', 'files.test');
+    fire('blocked', null);
+    await t.pumpAndSettle();
+    expect(find.text('files.test'), findsOneWidget);
+    expect(find.textContaining('diblokir'), findsOneWidget);
+    fire('download', [url, 'Album.zip', 1024]);
+    fire('download', [url, 'Unwanted.zip', 1024]);
+    await t.pumpAndSettle();
+    expect(find.textContaining('Album.zip'), findsOneWidget);
+    expect(find.textContaining('Unwanted.zip'), findsNothing);
+    expect(find.textContaining('sig='), findsNothing);
+    await t.tap(find.text('Batal'));
+    await t.pumpAndSettle();
+    expect(queue.confirmed, isEmpty);
+    fire('download', [url, 'Track.mp3', 417]);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Unduh'));
+    await t.pumpAndSettle();
+    expect(queue.confirmed, [(work.id, 'Track.mp3', url, 417)]);
+    await t.tap(find.byTooltip('Muat ulang'));
+    await t.pump();
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Hapus sesi browser'));
+    await t.pumpAndSettle();
+    expect(actions.map((m) => m.method), ['open', 'reload', 'clear']);
+    expect(find.byType(AndroidView), findsNothing);
+    expect(vpn.phase, VpnPhase.connected);
+  });
 
   testWidgets('EroVoice remains download-only when files are unreadable and on retry', (t) async {
     only(UnifiedSourceKind.eroVoice);
