@@ -422,6 +422,67 @@ void main() {
   }
 
   const tryReader = 'Coba pembaca publik (Jina)';
+  testWidgets('RJ01784743 Automatic keeps the ten-entry HentaiASMR reader pinned without postid', (t) async {
+    const target = Work(id: 1784743, title: 'Fixture', sourceId: 'RJ01784743');
+    final source = UnifiedSourceRef(
+      source: readerRef.source,
+      localId: 'RJ01784743',
+      canonicalId: 'RJ01784743',
+      detailUrl: readerRef.detailUrl.replaceFirst('01790699', '01784743'),
+    );
+    registry.clear();
+    registry.register(UnifiedWorkBundle(work: target, canonicalKey: 'id:RJ1784743', sources: [source]));
+    final http = _DetailHttp();
+    await show(t, target, adapter: HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http));
+    await t.pumpAndSettle();
+    expect(find.text('Sumber: Otomatis · HentaiASMR'), findsOneWidget);
+    expect(find.textContaining('HTTP 403'), findsOneWidget);
+    expect(find.textContaining('pihak ketiga'), findsOneWidget);
+    expect(http.requests.single.uri.toString(), source.detailUrl);
+    final data = readerWithoutPostId(count: 10).replaceAll('01790699', '01784743')
+        .replaceFirst('</article>', '<input type="password"><button id="show-downloads-button"></button>'
+            '${'<article data-post-id="654321"></article>' * 8}</article>')
+        .padRight(70000);
+    http.reader = () async => ResponseBody.fromString(data, 200, headers: {
+      'content-type': ['text/plain'],
+    });
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Tahap:'), findsNothing);
+    expect(find.text('Putar semua (10)'), findsOneWidget);
+    expect(find.text('Sumber: Otomatis · HentaiASMR'), findsOneWidget);
+    final files = t.widget<UnifiedResourceFiles>(find.byType(UnifiedResourceFiles)).files;
+    expect(files.resolved.source, source);
+    expect(files.resolved.usedFallback, isFalse);
+    expect(files.downloads, hasLength(10));
+    for (final (i, track) in files.resolved.tracks.indexed) {
+      expect(track.sourceKey, source.source.id);
+      expect(track.url == readerMedia(i + 1) && files.downloads[track.hash]?.url == track.url, isTrue);
+    }
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
+    expect(b.calls, 0);
+  });
+
+  testWidgets('Jina download-only uses only explicit matching CDN files without offering Play', (t) async {
+    final http = await deniedDetail(t);
+    final data = readerWithoutPostId().replaceFirst(RegExp('<script>.*?</script>', dotAll: true),
+        '<a download href="${readerMedia(1)}">Download</a><a href="#">Download</a>');
+    http.reader = () async => ResponseBody.fromString(data, 200, headers: {
+      'content-type': ['text/plain'],
+    });
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Khusus unduhan'), findsOneWidget);
+    final files = t.widget<UnifiedResourceFiles>(find.byType(UnifiedResourceFiles)).files;
+    expect(files.resolved.source, readerRef);
+    expect(files.resolved.tracks, isEmpty);
+    expect(files.downloads.values.single.url == readerMedia(1), isTrue);
+    expect(find.byTooltip('Unduh file'), findsOneWidget);
+    expect(find.textContaining('Putar semua'), findsNothing);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
+  });
+
   testWidgets('RJ01790699 direct 403 offers a manual public detail reader', (t) async {
     final player = _Playback();
     final http = await deniedDetail(t, player: player);

@@ -1596,6 +1596,92 @@ void main() {
       }
     });
 
+    test('Jina splits HTML class whitespace and never ignores conflicting body IDs', () async {
+      for (final space in [' ', '\t', '\n', '\r', '\f']) {
+        for (final classes in ['single${space}postid-123456', 'postid-123456${space}single',
+          'postid-123456${space}postid-123456']) {
+          reply = page(readerDetail.replaceFirst('single postid-123456', classes));
+          expect((await (await offer()).read()).children, hasLength(8));
+        }
+        final data = readerWithoutPostId().replaceFirst('post-123456 type-post', 'post-123456${space}type-post');
+        reply = page(data);
+        expect((await (await offer()).read()).children, hasLength(8));
+        for (final classes in ['single${space}postid-9', 'postid-123456${space}postid-9']) {
+          reply = page(data.replaceFirst('class="single"', 'class="$classes"'));
+          final denied = await offer();
+          await expectLater(denied.read(), throwsFormatException);
+          expect(denied.stage, HentaiReaderStage.article);
+        }
+        reply = page(data.replaceFirst('class="single"', 'class="single${space}login-action-login"'));
+        await expectLater((await offer()).read(), throwsA(isA<HentaiAsmrChallenge>()));
+      }
+    });
+
+    test('Jina without postid requires matching page, main article, player and CDN identities', () async {
+      final data = readerWithoutPostId();
+      final og = '<meta property="og:url" content="${readerRef.detailUrl}">';
+      const shortlink = '<link rel="shortlink" href="$origin/?p=123456">';
+      reply = page(data.replaceFirst(og, '$og$og$shortlink'));
+      final accepted = await offer();
+      expect((await accepted.read()).children, hasLength(8));
+      expect((accepted.validTracks, accepted.validUrls, accepted.structure), (8, 8, null));
+      for (final (invalid, stage) in [
+        (data.replaceFirst(og, ''), HentaiReaderStage.article),
+        (data.replaceFirst(og, '$og${shortlink.replaceFirst("123456", "9")}'), HentaiReaderStage.article),
+        (data.replaceFirst(og, '$og<meta property="og:url" content="$origin/rj999999.html">'),
+            HentaiReaderStage.metadata),
+        (data.replaceFirst(readerRef.detailUrl, '$origin/rj999999.html'), HentaiReaderStage.canonical),
+        (data.replaceFirst('Rain', 'RJ999999'), HentaiReaderStage.identity),
+        (data.replaceFirst('post-123456 type-post', 'type-post'), HentaiReaderStage.article),
+        (data.replaceFirst('post-123456 type-post', 'post-123456 post-9'), HentaiReaderStage.article),
+        (data.replaceFirst('class="single"', 'class="single postid-9"'), HentaiReaderStage.article),
+        (data.replaceFirst('class="single"', 'class="single postid-"'), HentaiReaderStage.article),
+        (data.replaceFirst('type-post"', 'type-post" data-post-id="9"'), HentaiReaderStage.article),
+        ('$data<article id="post-9"></article>', HentaiReaderStage.article),
+        ('$data<div id="post-123456"></div>', HentaiReaderStage.article),
+        ('<article></article>$data', HentaiReaderStage.article),
+        ('$data<article data-post-id="123456"></article>', HentaiReaderStage.article),
+        ('$data<article class="related\tpost-123456"></article>', HentaiReaderStage.article),
+        (data.replaceFirst('<script>', '<article><script>').replaceFirst('</script>', '</script></article>'),
+            HentaiReaderStage.playlist),
+        (data.replaceFirst('<script>', '</article><article><script>'), HentaiReaderStage.playlist),
+        ('$data<script>playlist.push({});</script>', HentaiReaderStage.playlist),
+        (data.replaceFirst('Track 5', 'Track 8'), HentaiReaderStage.track),
+        (data.replaceFirst('jwplayer(', 'missing('), HentaiReaderStage.setup),
+        (data.replaceFirst('/mf/123456/', '/mf/9/'), HentaiReaderStage.cdn),
+        (data.replaceFirst(readerMedia(4), readerMedia(5)), HentaiReaderStage.cdn),
+        (data.replaceFirst('cdn.hentaiasmr.moe', 'other.invalid'), HentaiReaderStage.cdn),
+        (data.replaceFirst(readerMedia(1), '${readerMedia(1)}?private'), HentaiReaderStage.cdn),
+      ]) {
+        reply = page(invalid);
+        final denied = await offer();
+        await expectLater(denied.read(), throwsFormatException);
+        expect(denied.stage, stage);
+        if (stage == HentaiReaderStage.cdn) expect(denied.structure!.entries, 8);
+      }
+    });
+
+    test('Jina download-only rejects untrusted links, nested articles and partial players', () async {
+      final data = readerWithoutPostId();
+      final player = RegExp('<script>.*?</script>', dotAll: true);
+      final link = '<a download href="${readerMedia(1)}">Download</a>';
+      for (final body in [
+        '<article>$link</article>', link.replaceFirst(' download', ''),
+        link.replaceFirst('/mf/123456/', '/mf/9/'), link.replaceFirst('https:', 'http:'),
+        link.replaceFirst('cdn.hentaiasmr.moe', 'other.invalid'),
+        link.replaceFirst('.mp3', '.mp3?private'), link.replaceFirst('.mp3', '.zip'),
+        link.replaceFirst('1.mp3', '1234567890123.mp3'),
+        '<script>playlist.push({});</script><script>playlist.push({});</script>$link',
+        '<script>const playlist = [];</script>$link',
+      ]) {
+        reply = page(data.replaceFirst(player, body));
+        final denied = await offer();
+        await expectLater(denied.read(), throwsFormatException);
+        expect(denied.stage, HentaiReaderStage.playlist);
+        expect(denied.structure, isNotNull);
+      }
+    });
+
     test('article diagnostics distinguish missing, malformed and conflicting identity markers', () async {
       final prefix = readerDetail.split('<article').first;
       for (final (data, articles, posts, valid, bodyIds, entries) in [

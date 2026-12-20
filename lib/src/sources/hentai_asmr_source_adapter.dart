@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:html/dom.dart' show Element;
 import 'package:html/parser.dart' as html;
 
 import '../models/work.dart';

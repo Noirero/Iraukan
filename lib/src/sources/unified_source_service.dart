@@ -254,6 +254,15 @@ class UnifiedSourceService {
         final detail = reader != null
             ? await reader.read()
             : adapter is HentaiAsmrSourceAdapter ? await adapter.loadDetail(ref) : null;
+        // Explicit download anchors must bypass the MP3 playback heuristic.
+        if (reader != null && detail != null && detail.children?.firstOrNull?.type == 'download') {
+          return ResolvedSourceTracks(
+            source: ref,
+            detail: detail.copyWith(id: work.id),
+            files: [for (final file in detail.children!) file.toJson()],
+            usedFallback: false,
+          );
+        }
         final files = detail == null
             ? await adapter.loadTracks(ref)
             : HentaiAsmrSourceAdapter.trackFiles(detail.children ?? const []);

@@ -98,6 +98,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   final _resources = GlobalKey();
   late final AppLifecycleListener _lifecycle;
   List<AudioTrack> get _tracks => _resolved?.tracks ?? const [];
+  bool get _readerDownloadsOnly =>
+      _resolved?.source.source == UnifiedSourceKind.hentaiAsmr &&
+      _resolved?.detail?.children?.firstOrNull?.type == 'download';
   UnifiedSourceKind? _preferredSource;
   bool _fromHistory = false;
   bool _restoring = true;
@@ -452,7 +455,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         _resolved = result;
       }
       _loadingTracks = false;
-      _trackError = result == null || (source.source.canPlay && _tracks.isEmpty);
+      _trackError = result == null || (source.source.canPlay && _tracks.isEmpty && !_readerDownloadsOnly);
       // A VPN interface can still be present when the transport has gone.
       if (source.source == UnifiedSourceKind.asmrOne && result == null &&
           (VpnRoute.blocked || cause is SocketException ||
@@ -516,6 +519,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           HentaiReaderStage.identity || HentaiReaderStage.article =>
         _text('Identitas karya tidak dapat diverifikasi.', 'Could not verify the work identity.'),
       HentaiReaderStage.cdn => _text('Tautan audio tidak valid.', 'Invalid audio link.'),
+      HentaiReaderStage.playlist => _text(
+        'Playlist atau tautan unduhan tidak dapat diverifikasi.',
+        'Could not verify a playlist or download link.',
+      ),
       HentaiReaderStage.playback =>
         _text('Audio tidak dapat disiapkan.', 'Could not prepare audio.'),
       _ => _text('Daftar audio tidak lengkap atau tidak valid.', 'Incomplete or invalid audio list.'),
@@ -919,7 +926,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                   source.source != UnifiedSourceKind.asmr18 &&
                   !only)))
         only ? 'Rating ${work.age!.trim()}' : work.age!.trim(),
-      if (only) downloadOnly,
+      if (only || _readerDownloadsOnly) downloadOnly,
     ];
     // Only already resolved recommendations for a verified native mirror
     // apply here. External tag and actor IDs are not Kikoeru IDs.

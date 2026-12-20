@@ -12,7 +12,9 @@ const readerRef = UnifiedSourceRef(
 // Synthetic post ID and media. The provider repeats the same RJ in both
 // document titles and embeds the player in the main article.
 String readerMedia(int n) => 'https://cdn.hentaiasmr.moe/mf/123456/$n.mp3';
-final readerDetail = '''
+final readerDetail = readerPage();
+
+String readerPage({int count = 8}) => '''
 <html><head><title>[RJ01790699] RJ01790699 Rain - HentaiASMR</title>
 <link rel="canonical" href="${readerRef.detailUrl}">
 <meta property="og:url" content="${readerRef.detailUrl}">
@@ -22,11 +24,15 @@ final readerDetail = '''
 <script>
 const playlist = [];
 const trackListContainer = document.getElementById("tracks");
-${[for (var n = 1; n <= 8; n++) 'playlist.push({file: "${readerMedia(n)}", image: "https://example.invalid/cover", title: "Track $n"});'].join('\n')}
+${[for (var n = 1; n <= count; n++) 'playlist.push({file: "${readerMedia(n)}", image: "https://example.invalid/cover", title: "Track $n"});'].join('\n')}
 jwplayer("player").setup({playlist: playlist});
 </script></body></html>
 <h1>Rain</h1></article><article><a href="/rj999999.html">Related</a></article>
 </body></html>''';
+
+String readerWithoutPostId({int count = 8}) => readerPage(count: count)
+    .replaceFirst('single postid-123456', 'single')
+    .replaceFirst('id="post-123456"', 'id="post-123456" class="post-123456 type-post"');
 
 // Synthetic pages using the same audio links and timestamp anchors as the
 // parser fixtures. Neither page is a capture of a particular provider work.
