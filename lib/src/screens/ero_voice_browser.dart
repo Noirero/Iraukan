@@ -177,6 +177,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             uri.host,
             name,
             size,
+            if (work.id > 0) work.displayId,
             work.title,
             _t(
               'Tanpa cookie browser. Setelah aplikasi ditutup, buka lagi tautan untuk mencoba ulang.',
@@ -260,11 +261,18 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
       child: Scaffold(
         appBar: AppBar(
           leading: BackButton(onPressed: _clearing ? null : _back),
-          title: Text(
-            _host,
-            textDirection: TextDirection.ltr,
-            maxLines: 2,
-            style: Theme.of(context).textTheme.titleSmall,
+          title: Tooltip(
+            message: _host,
+            child: SingleChildScrollView(
+              key: ValueKey(_host),
+              scrollDirection: Axis.horizontal,
+              reverse: true,
+              child: Text(
+                _host,
+                textDirection: TextDirection.ltr,
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+            ),
           ),
           actions: [
             if (!_unavailable)

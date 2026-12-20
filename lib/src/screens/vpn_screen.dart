@@ -250,8 +250,8 @@ class VpnScreen extends ConsumerWidget {
                         if (failed) ...[
                           Text(
                             t(
-                              'Koneksi Iraukan diblokir. Coba lagi, pilih config lain atau matikan VPN.',
-                              'Iraukan traffic is blocked. Retry, choose another config or turn off the VPN.',
+                              'Browser tautan unduhan bisa terhubung langsung. Coba lagi, pilih config lain atau matikan VPN.',
+                              'The download browser may connect directly. Retry, choose another config or turn off the VPN.',
                             ),
                           ),
                           FilledButton(

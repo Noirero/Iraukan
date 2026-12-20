@@ -101,6 +101,12 @@ class UnifiedFiles {
     // Index matching tasks once, without renaming existing files.
     final savedKeys = <String, String>{};
     if (ero) {
+      for (final file in resolved.files.whereType<Map>()) {
+        if (file['type'] == 'downloadPage' && file['pageUrl'] is String) {
+          final url = file['pageUrl'] as String;
+          pageCounts[url] = (pageCounts[url] ?? 0) + 1;
+        }
+      }
       for (final task in queue.tasks) {
         if (task.workId != work.id || task.fromBrowser ||
             task.hash?.startsWith('ero_voice:') != true) {
@@ -198,7 +204,8 @@ class UnifiedFiles {
   final String? host;
   final Map<String, String> offline;
   final downloads = <String, _Download>{};
-  bool get hasPages => resolved.files.whereType<Map>().any((f) => f['type'] == 'downloadPage');
+  final pageCounts = <String, int>{};
+  bool get hasPages => pageCounts.isNotEmpty;
   String? taskHash(String? hash) =>
       resolved.source.source == UnifiedSourceKind.asmrOne ? hash : downloads[hash]?.taskHash;
   bool hasSubtitle = false;
@@ -579,7 +586,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                 final origin = files;
                 final url = file['pageUrl']?.toString() ?? '';
                 if (!EroVoiceSourceAdapter.downloadPage(url)) return const SizedBox.shrink();
-                final shared = resolved.files.whereType<Map>().where((f) => f['pageUrl'] == url).length > 1;
+                final shared = (files.pageCounts[url] ?? 0) > 1;
                 return ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.language),
