@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -38,6 +39,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
@@ -114,6 +116,7 @@ public final class Lab extends Activity {
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         focused = hasFocus;
+        if (!hasFocus && view != null) shutdown();
     }
     @Override public void onPause() {
         log("STATE pause " + phase);
@@ -365,8 +368,13 @@ public final class Lab extends Activity {
         });
 
         phase = "calibration";
-        Network plain = getSystemService(ConnectivityManager.class).getActiveNetwork();
-        require(plain != null && "192.0.2.1".equals(plain.getByName("calibrate.lab.test").getHostAddress()),
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        await(() -> {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
+            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        }, "modem");
+        Network plain = cm.getActiveNetwork();
+        require("192.0.2.1".equals(plain.getByName("calibrate.lab.test").getHostAddress()),
                 "direct_dns");
         barrier("calibration");
         phase = "features";
@@ -418,9 +426,36 @@ public final class Lab extends Activity {
         transitions(ids);
     }
 
+    // Lab comparison: an independent deadline must not queue behind the 8s
+    // native check. Only the synthetic peer is probed at this frequency.
+    private void watchPeer() {
+        try {
+            while (!closed) {
+                Thread.sleep(1000);
+                if (closed) return;
+                vpn.worker.submit(vpn::check).get(1, TimeUnit.SECONDS);
+            }
+        } catch (TimeoutException timeout) {
+            proxy.block();
+            log("STATE watchdog_deadline");
+            runOnUiThread(this::shutdown);
+        } catch (Exception e) {
+            proxy.block();
+            runOnUiThread(this::shutdown);
+            log("FAIL watchdog");
+        }
+    }
+
     private void transitions(String[] ids) throws Exception {
-        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "off", "revoke"}) {
+        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "watch", "off", "revoke"}) {
             open(step, true);
+            Thread watcher = null;
+            if ("watch".equals(step)) {
+                worker(() -> { vpn.check(); return null; });
+                require(verified(true) != null, "healthy_probe");
+                watcher = new Thread(this::watchPeer, "lab-deadline");
+                watcher.start();
+            }
             barrier(step);
             long start = SystemClock.elapsedRealtime();
             long change = -1;
@@ -441,6 +476,9 @@ public final class Lab extends Activity {
                     worker(() -> { vpn.check(); return null; });
                     require(verified(true) == null, "failed_probe");
                     await(() -> closed, "loss_callback");
+                    break;
+                case "watch":
+                    await(() -> closed, "watchdog");
                     break;
                 case "revoke":
                     require(VpnService.prepare(this) != null, "permission");
@@ -464,6 +502,10 @@ public final class Lab extends Activity {
             require(proxy.blocked() && closed, "active_after_transition");
             require(change < 0 || closedAt <= change, "late_shutdown");
             if (change < 0) barrier("sealed_" + step);
+            if (watcher != null) {
+                watcher.join(3000);
+                require(!watcher.isAlive() && verified(true) == null, "watchdog_stale");
+            }
             if ("background".equals(step)) {
                 barrier("resume");
                 await(() -> foreground && focused && closed, "resume");
@@ -471,7 +513,7 @@ public final class Lab extends Activity {
             log("STATE " + step + " gate_ms=" + (blockedAt - start) + " closed_ms=" + (closedAt - start)
                     + " change_ms=" + (change < 0 ? -1 : change - start));
             barrier("end_" + step);
-            if ("off".equals(step) || "loss".equals(step)) connect(ids[1]);
+            if ("off".equals(step) || "loss".equals(step) || "watch".equals(step)) connect(ids[1]);
             log("PASS local_shutdown_" + step);
         }
     }

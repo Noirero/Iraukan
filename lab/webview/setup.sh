@@ -85,6 +85,9 @@ kill -0 "$emu" "$dns"
 timeout 180 adb wait-for-device
 timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
 adb shell input keyevent 82
+# The emulator's -tcpdump monitors the virtual modem, not the separate Wi-Fi simulator.
+adb shell svc wifi disable
+adb shell svc data enable
 adb install -t build/outputs/apk/debug/*-debug.apk
 adb shell appops set com.noirero.lab.webview ACTIVATE_VPN allow
 adb shell wm dismiss-keyguard

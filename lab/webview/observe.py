@@ -25,7 +25,7 @@ datagrams = collections.Counter()
 violations = set()
 lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
-steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'off', 'revoke')
+steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'watch', 'off', 'revoke')
 starts = {}
 last_tick = {}
 last_ack = {}
@@ -165,8 +165,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 key = name.split('/')[1]
                 if family != key[-1] or route != expected(key[:-1]):
                     violations.add('stream_route')
+            elif name == 'favicon.ico':
+                if self.headers.get('Host') != f'v{family}.lab.test:8446':
+                    violations.add('favicon_wrong_family')
             elif family != ('6' if name in ('post', 'submit-post') else '4'):
-                violations.add('wrong_family')
+                violations.add('wrong_family_' + name)
             if name in ('unexpected-popup', 'outside', 'unexpected-js'):
                 violations.add('forbidden_destination')
             if self.headers.get('Authorization') or self.headers.get('Proxy-Authorization'):
@@ -253,7 +256,7 @@ def check_capture():
     other = raw.count(b'\x03lab\x04test\x00') - control
     destinations = ' or '.join('dst host ' + ip for ip in (*HOSTS, '192.0.2.54'))
     packets = subprocess.check_output(['tcpdump', '-nnq', '-r', str(path), destinations])
-    print('UNDERLAY calibration markers', control, 'other lab DNS markers', other,
+    print('UNDERLAY size', len(raw), 'calibration markers', control, 'other lab DNS markers', other,
           'direct packets to test servers', len(packets.splitlines()))
     check(control > 0, 'missing underlay positive control')
     check(not other and not packets, 'direct synthetic traffic on underlay')
@@ -266,6 +269,18 @@ def expected(step):
 def snapshot(step):
     with lock:
         return {k: (events[expected(step), 'tick/' + k, 'GET'], sample(k)) for k in (step+'4', step+'6')}
+
+
+def restore_peer():
+    subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'up'], check=True)
+    # Linux normally drops IPv6 addresses on link-down. Verify the return route
+    # to the synthetic client, not just the IPv4 trace used by VpnRuntime.
+    if b'2001:db8:88::1/64' not in subprocess.check_output(['ip', '-6', 'addr', 'show', 'dev', 'wg-lab']):
+        print('RESTORE re-adding IPv6 address lost at link-down', flush=True)
+        subprocess.run(['sudo', 'ip', '-6', 'addr', 'add', '2001:db8:88::1/64', 'dev', 'wg-lab', 'nodad'], check=True)
+    for family, endpoint in [('-4', '10.88.0.3'), ('-6', '2001:db8:88::3')]:
+        check(b'dev wg-lab' in subprocess.check_output(['ip', family, 'route', 'get', endpoint]), 'missing WG return route')
+    print('RESTORE dual-stack WG routes verified', flush=True)
 
 
 def dns_report(tmp, complete):
@@ -309,13 +324,13 @@ def barrier(name):
         baseline[step] = snapshot(step)
     elif name.startswith('end_'):
         step = name[4:]
-        if step == 'loss':
-            subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'up'], check=True)
+        if step in ('loss', 'watch'):
+            restore_peer()
         until(lambda: not any(active[k] for k in baseline[step]), 'stream not closed: ' + step)
         time.sleep(1.2)
         for key, (ticks, total) in snapshot(step).items():
             before, size = baseline[step][key]
-            if key in timed_out and step not in ('loss', 'revoke'):
+            if key in timed_out and step not in ('loss', 'watch', 'revoke'):
                 violations.add('no_peer_close_' + key)
             if ticks != before or total != size:
                 violations.add('after_gate_' + key)
@@ -332,11 +347,11 @@ def barrier(name):
         starts[name] = time.monotonic()
         if name == 'background':
             adb('shell', 'input', 'keyevent', 'HOME')
-        elif name == 'loss':
+        elif name in ('loss', 'watch'):
             subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'down'], check=True)
         elif name == 'revoke':
             adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'ignore')
-        if name in ('loss', 'revoke', 'background'):
+        if name in ('loss', 'watch', 'revoke', 'background'):
             print(f'TRIGGER {name} command_ms={(time.monotonic()-starts[name])*1000:.1f}', flush=True)
     adb('shell', 'run-as', APP, 'touch', 'files/' + name)
 
