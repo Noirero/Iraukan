@@ -14,8 +14,10 @@ import '../utils/subtitle_filter.dart';
 import '../utils/paged_collection.dart';
 import '../utils/persistent_enum_preference.dart';
 import '../sources/unified_source_models.dart';
+import '../sources/catalog_filter.dart';
 import '../sources/unified_source_preferences.dart';
 import '../sources/unified_source_provider.dart';
+import '../sources/unified_source_registry.dart';
 
 enum SearchLayoutType {
   list,
@@ -56,6 +58,7 @@ class SearchResultState extends Equatable {
   final Map<String, dynamic>? searchParams;
   final Set<UnifiedSourceKind> enabledSources;
   final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
+  final int loadedCount;
 
   int get pageSize => SubtitleFilterMode.fromValue(subtitleFilter).isActive
       ? basePageSize * 2
@@ -88,6 +91,7 @@ class SearchResultState extends Equatable {
       UnifiedSourceKind.asmrHentaiNet,
     },
     this.sourceHealth = const {},
+    this.loadedCount = 0,
   });
 
   SearchResultState copyWith({
@@ -110,6 +114,7 @@ class SearchResultState extends Equatable {
     Map<String, dynamic>? searchParams,
     Set<UnifiedSourceKind>? enabledSources,
     Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
+    int? loadedCount,
   }) {
     return SearchResultState(
       works: works ?? this.works,
@@ -128,9 +133,10 @@ class SearchResultState extends Equatable {
       subtitleFilter: subtitleFilter ?? this.subtitleFilter,
       basePageSize: basePageSize ?? this.basePageSize,
       keyword: keyword ?? this.keyword,
-      searchParams: searchParams ?? this.searchParams,
+      searchParams: keyword == null ? this.searchParams : searchParams,
       enabledSources: enabledSources ?? this.enabledSources,
       sourceHealth: sourceHealth ?? this.sourceHealth,
+      loadedCount: loadedCount ?? this.loadedCount,
     );
   }
 
@@ -155,6 +161,7 @@ class SearchResultState extends Equatable {
         searchParams,
         enabledSources,
         sourceHealth,
+        loadedCount,
       ];
 }
 
@@ -164,6 +171,10 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   final KikoeruApiService _apiService;
   final Ref _ref;
   final PagedRequestGate _requestGate = PagedRequestGate();
+  final _loaded = <int, Set<int>>{};
+  int? _failedPage;
+  bool _sourceChanged = false;
+  late final Future<void> _sourcesReady;
   final _layoutPreference = PersistentEnumPreference<SearchLayoutType>(
     key: layoutPreferenceKey,
     values: SearchLayoutType.values,
@@ -173,7 +184,7 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   SearchResultNotifier(this._apiService, this._ref, {int initialPageSize = 20})
       : super(SearchResultState(basePageSize: initialPageSize)) {
     unawaited(_loadLayoutPreference());
-    unawaited(_loadSourcePreferences());
+    _sourcesReady = _loadSourcePreferences();
   }
 
   Future<void> _loadLayoutPreference() async {
@@ -188,17 +199,12 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
 
   Future<void> _loadSourcePreferences() async {
     final enabled = await UnifiedSourcePreferences.loadEnabledSources();
-    if (!mounted ||
+    if (!mounted || _sourceChanged ||
         (enabled.length == state.enabledSources.length &&
             enabled.containsAll(state.enabledSources))) {
       return;
     }
     state = state.copyWith(enabledSources: enabled);
-    if (state.keyword.trim().isNotEmpty &&
-        state.searchParams == null &&
-        _supportsFederatedSearch(state.keyword)) {
-      await loadResults(targetPage: 1, supersede: true);
-    }
   }
 
   Future<void> initializeSearch({
@@ -218,7 +224,7 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   void updatePageSize(int newSize) {
     if (state.basePageSize == newSize) return;
     state = state.copyWith(basePageSize: newSize);
-    if (state.keyword.isNotEmpty || state.searchParams != null) refresh();
+    changeContentFilter();
   }
 
   Future<void> loadResults({
@@ -230,7 +236,12 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
     if (requestToken == null) return;
 
     final page = targetPage ?? state.currentPage;
+    final reset = state.rawWorks.isEmpty && page == 1;
+    if (reset) _loaded.clear();
     state = state.copyWith(
+      sourceHealth: reset ? const {} : state.sourceHealth,
+      hasMore: reset ? false : state.hasMore,
+      loadedCount: _loaded.values.expand((ids) => ids).toSet().length,
       isLoading: true,
       isRefreshing: !append,
       isLoadingMore: append,
@@ -242,7 +253,8 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
       List<Work> pageWorks;
       int totalCount;
       bool hasMore;
-      var health = state.sourceHealth;
+      Map<UnifiedSourceKind, UnifiedSourceHealth> health = const {};
+      final filter = _ref.read(catalogFilterProvider);
       const serverSubtitleParam = 0;
 
       if (state.searchParams?.containsKey('vaId') == true) {
@@ -270,12 +282,19 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
         totalCount = _totalCount(result, pageWorks.length);
         hasMore = _hasMoreFromTotal(page, totalCount);
       } else if (_supportsFederatedSearch(state.keyword)) {
+        await _sourcesReady;
+        if (!mounted || !_requestGate.isCurrent(requestToken)) return;
         final result = await _ref.read(unifiedSourceServiceProvider).search(
               keyword: state.keyword,
               page: page,
               pageSize: state.pageSize,
               enabledSources: state.enabledSources,
+              filter: filter,
+              shouldRegisterResults: () => mounted && _requestGate.isCurrent(requestToken),
             );
+        if (result.status == UnifiedSearchStatus.failed) {
+          throw StateError('Search unavailable');
+        }
         pageWorks = result.works;
         totalCount = result.totalCount;
         hasMore = result.hasMore;
@@ -294,19 +313,26 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
         hasMore = _hasMoreFromTotal(page, totalCount);
       }
 
-      if (!_requestGate.isCurrent(requestToken)) return;
+      if (!mounted || !_requestGate.isCurrent(requestToken)) return;
 
-      final rawWorks = mergePagedItems<Work, int>(
-        existing: append ? state.rawWorks : const [],
-        incoming: pageWorks,
-        idOf: (work) => work.id,
-        replace: !append,
-      );
+      final partial = health.values.any((h) =>
+          h == UnifiedSourceHealth.broken || h == UnifiedSourceHealth.degraded);
+      final rawWorks = partial && page == state.currentPage
+          ? UnifiedSourceRegistry.instance.mergeCatalogRows(state.rawWorks, pageWorks)
+          : mergePagedItems<Work, int>(
+              existing: state.rawWorks,
+              incoming: pageWorks,
+              idOf: (work) => work.id,
+              replace: !append,
+            );
       final blockedItems = _ref.read(blockedItemsProvider);
       final filteredWorks = _filterWorks(rawWorks, blockedItems);
+      _failedPage = partial ? page : null;
+      _loaded[page] = filteredWorks.map((work) => work.id).toSet();
 
       state = state.copyWith(
         works: filteredWorks,
+        loadedCount: _loaded.values.expand((ids) => ids).toSet().length,
         rawWorks: rawWorks,
         currentPage: page,
         totalCount: totalCount,
@@ -318,9 +344,10 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
         loadMoreError: null,
         sourceHealth: health,
       );
-    } catch (e) {
-      if (!_requestGate.isCurrent(requestToken)) return;
-      final message = e.toString();
+    } catch (_) {
+      if (!mounted || !_requestGate.isCurrent(requestToken)) return;
+      _failedPage = page;
+      const message = 'Search unavailable';
       state = state.copyWith(
         isLoading: false,
         isRefreshing: false,
@@ -334,8 +361,8 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   }
 
   List<Work> _parseWorks(Object? raw) {
-    final list = raw is List ? raw : const [];
-    return list.map((item) {
+    if (raw is! List) throw const FormatException('Missing search results');
+    return raw.map((item) {
       if (item is Work) return item;
       return Work.fromJson(Map<String, dynamic>.from(item as Map));
     }).toList(growable: false);
@@ -358,6 +385,7 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   }
 
   void setSourceEnabled(UnifiedSourceKind source, bool enabled) {
+    _sourceChanged = true;
     final next = {...state.enabledSources};
     if (enabled) {
       next.add(source);
@@ -375,10 +403,11 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
       rawWorks: [],
     );
     unawaited(UnifiedSourcePreferences.saveEnabledSources(next));
-    unawaited(refresh());
+    unawaited(loadResults(targetPage: 1, supersede: true));
   }
 
   void enableAllSources() {
+    _sourceChanged = true;
     final all = UnifiedSourceKind.values.toSet();
     state = state.copyWith(
       enabledSources: all,
@@ -387,15 +416,37 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
       rawWorks: [],
     );
     unawaited(UnifiedSourcePreferences.saveEnabledSources(all));
-    unawaited(refresh());
+    unawaited(loadResults(targetPage: 1, supersede: true));
+  }
+
+  void changeContentFilter() {
+    _failedPage = null;
+    _requestGate.invalidate();
+    _loaded.clear();
+    state = state.copyWith(
+      works: [], rawWorks: [], currentPage: 1, sourceHealth: const {}, loadedCount: 0,
+    );
+    if (state.keyword.isNotEmpty || state.searchParams != null || state.isLoading) {
+      unawaited(refresh());
+    }
   }
 
   void reapplyFilters() {
     final blockedItems = _ref.read(blockedItemsProvider);
-    state = state.copyWith(works: _filterWorks(state.rawWorks, blockedItems));
+    final works = _filterWorks(state.rawWorks, blockedItems);
+    _loaded
+      ..clear()
+      ..[state.currentPage] = works.map((work) => work.id).toSet();
+    state = state.copyWith(
+      works: works,
+      loadedCount: works.length,
+      error: state.error,
+      loadMoreError: state.loadMoreError,
+    );
   }
 
   List<Work> _filterWorks(List<Work> works, BlockedItemsState blockedItems) {
+    final filter = _ref.read(catalogFilterProvider);
     final localSubtitleIds = _ref.read(subtitleLibraryProvider);
     final subtitleFilteredWorks = filterWorksBySubtitleMode(
       works,
@@ -404,6 +455,7 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
     );
 
     return subtitleFilteredWorks.where((work) {
+      if (!filter.accepts(work)) return false;
       if (work.tags != null) {
         for (final tag in work.tags!) {
           if (blockedItems.tags.contains(tag.name)) return false;
@@ -421,10 +473,14 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
     }).toList();
   }
 
-  Future<void> goToPage(int page) async => loadResults(targetPage: page);
+  Future<void> goToPage(int page) async {
+    if (page < 1 || (page - state.currentPage).abs() != 1) return;
+    if (page > state.currentPage && !state.hasMore) return;
+    await loadResults(targetPage: page);
+  }
 
   Future<void> refresh() async =>
-      loadResults(targetPage: state.currentPage, supersede: true);
+      loadResults(targetPage: _failedPage ?? state.currentPage, supersede: true);
 
   Future<void> loadMore() async {
     if (state.isLoading || !state.hasMore) return;
@@ -440,7 +496,11 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
       SearchLayoutType.smallGrid => SearchLayoutType.list,
       SearchLayoutType.list => SearchLayoutType.bigGrid,
     };
-    state = state.copyWith(layoutType: nextLayout);
+    state = state.copyWith(
+      layoutType: nextLayout,
+      error: state.error,
+      loadMoreError: state.loadMoreError,
+    );
     unawaited(_layoutPreference.save(nextLayout));
   }
 
@@ -448,6 +508,7 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
       SubtitleFilterMode.fromValue(state.subtitleFilter).isActive;
 
   void toggleSubtitleFilter() {
+    _loaded.clear();
     final currentPage = state.currentPage;
     final oldFilterMode = SubtitleFilterMode.fromValue(state.subtitleFilter);
     final newFilterMode = oldFilterMode.next;
@@ -474,6 +535,7 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   }
 
   void updateSort(SortOrder option, SortDirection direction) {
+    _failedPage = null;
     state = state.copyWith(
       sortOption: option,
       sortDirection: direction,
@@ -485,11 +547,11 @@ class SearchResultNotifier extends StateNotifier<SearchResultState> {
   }
 }
 
-final searchResultProvider =
-    StateNotifierProvider<SearchResultNotifier, SearchResultState>((ref) {
+SearchResultNotifier createSearchResults(Ref ref) {
   final apiService = ref.watch(kikoeruApiServiceProvider);
   final pageSize = ref.read(pageSizeProvider);
   final notifier = SearchResultNotifier(apiService, ref, initialPageSize: pageSize);
+  ref.listen(catalogFilterProvider, (_, next) => notifier.changeContentFilter());
 
   ref.listen(pageSizeProvider, (previous, next) {
     if (previous != next) notifier.updatePageSize(next);
@@ -506,4 +568,7 @@ final searchResultProvider =
   });
 
   return notifier;
-});
+}
+
+final searchResultProvider =
+    StateNotifierProvider<SearchResultNotifier, SearchResultState>(createSearchResults);

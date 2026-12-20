@@ -127,7 +127,7 @@ class HentaiAsmrSourceAdapter
     final startIndex = (logicalPage - 1) * logicalPageSize;
 
     final cachedTotal = _totalCountCache[cacheKey];
-    if (cachedTotal != null && startIndex >= cachedTotal) {
+    if (logicalPage > 1 && cachedTotal != null && startIndex >= cachedTotal) {
       return SourceSearchPage(
         items: const [],
         totalCount: cachedTotal,
@@ -141,6 +141,9 @@ class HentaiAsmrSourceAdapter
       _catalogUrl(trimmedKeyword, firstSitePage),
     );
     final firstItems = _parseCatalogPage(firstHtml);
+    if (firstItems.isEmpty && SourceHtmlParser.unavailableCatalog(firstHtml)) {
+      throw const FormatException('Invalid HentaiASMR search response');
+    }
 
     final discoveredLastSitePage =
         _parseLastSitePage(firstHtml, fallback: firstSitePage);
@@ -202,7 +205,7 @@ class HentaiAsmrSourceAdapter
       // conservative upper bound over hiding that page completely. Once the
       // page is parseable again the exact count replaces this value.
       final lastPageCount =
-          lastItems.isEmpty ? _sitePageSize : lastItems.length;
+          lastItems.isEmpty && lastSitePage > 1 ? _sitePageSize : lastItems.length;
       totalCount =
           ((lastSitePage - 1) * _sitePageSize) + lastPageCount;
       _totalCountCache[cacheKey] = totalCount;
@@ -220,7 +223,7 @@ class HentaiAsmrSourceAdapter
         .take(logicalPageSize)
         .toList(growable: false);
     final hasMore = finalSitePage < lastSitePage ||
-        startIndex + items.length < totalCount;
+        combined.length > offsetInFirstSitePage + items.length;
 
     return SourceSearchPage(
       items: items,

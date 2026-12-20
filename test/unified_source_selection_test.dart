@@ -19,6 +19,7 @@ import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/recommendation_provider.dart';
+import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_file_url_resolver.dart';
@@ -1620,6 +1621,14 @@ void main() {
       expect(find.textContaining('Subtitle'), findsNothing);
       expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
       expect(find.byTooltip('Unduh file'), findsNothing);
+      final scope = ProviderScope.containerOf(t.element(find.byType(UnifiedWorkDetailScreen)), listen: false);
+      scope.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+      await t.pumpAndSettle();
+      expect(find.text(other.title), findsNothing);
+      expect(find.text('Koleksi'), findsOneWidget);
+      scope.read(catalogFilterProvider.notifier).state = CatalogFilter.all;
+      await t.pumpAndSettle();
+      expect(find.text(other.title), findsOneWidget);
     },
   );
 

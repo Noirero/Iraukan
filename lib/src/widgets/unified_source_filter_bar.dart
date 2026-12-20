@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/search_result_provider.dart';
+import '../sources/catalog_filter.dart';
+import '../sources/unified_source_provider.dart';
 import '../sources/unified_source_models.dart';
 
 class UnifiedSourceFilterBar extends ConsumerWidget {
@@ -12,6 +14,9 @@ class UnifiedSourceFilterBar extends ConsumerWidget {
     final state = ref.watch(searchResultProvider);
     final notifier = ref.read(searchResultProvider.notifier);
     final allSelected = state.enabledSources.length == UnifiedSourceKind.values.length;
+    final filter = ref.watch(catalogFilterProvider);
+    final sources = ref.watch(unifiedSourceServiceProvider).adapters.map((a) => a.kind);
+    final id = Localizations.localeOf(context).languageCode == 'id';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
@@ -23,12 +28,12 @@ class UnifiedSourceFilterBar extends ConsumerWidget {
             child: Row(
               children: [
                 FilterChip(
-                  label: const Text('All Sources'),
+                  label: Text(id ? 'Semua sumber' : 'All sources'),
                   selected: allSelected,
                   onSelected: (_) => notifier.enableAllSources(),
                 ),
                 const SizedBox(width: 6),
-                ...UnifiedSourceKind.values.map((source) {
+                ...sources.where(filter.allows).map((source) {
                   final enabled = state.enabledSources.contains(source);
                   final health = state.sourceHealth[source] ?? UnifiedSourceHealth.unknown;
                   return Padding(
@@ -50,7 +55,7 @@ class UnifiedSourceFilterBar extends ConsumerWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            'Same work is merged across sources. If one source cannot play it, Hiraukan automatically tries another available source.',
+            id ? 'Karya yang sama dari beberapa sumber digabung.' : 'Matching works are merged across sources.',
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),

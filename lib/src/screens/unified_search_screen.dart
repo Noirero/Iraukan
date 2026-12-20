@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/work.dart';
+import '../sources/catalog_filter.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/unified_source_provider.dart';
 import '../sources/unified_source_registry.dart';
+import '../widgets/catalog_controls.dart';
 import '../widgets/privacy_blur_cover.dart';
 import 'search_screen.dart';
 import 'unified_work_detail_screen.dart';
@@ -29,6 +31,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
   final Set<UnifiedSourceKind> _selectedSources = <UnifiedSourceKind>{};
 
   List<Work> _results = const [];
+  List<Work>? _beforePartialPage;
   Map<UnifiedSourceKind, UnifiedSourceHealth> _health = const {};
   bool _loading = false;
   bool _loadingMore = false;
@@ -48,19 +51,21 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
 
   Future<void> _startSearch(String keyword) async {
     final adapters = ref.read(unifiedSourceServiceProvider).adapters;
+    final filter = ref.read(catalogFilterProvider);
     setState(() {
       _generation++;
       _appliedKeyword = keyword;
       _appliedSources = Set.unmodifiable({
         for (final adapter in adapters)
-          if (_selectedSources.isEmpty ||
-              _selectedSources.contains(adapter.kind))
+          if (filter.allows(adapter.kind) && (_selectedSources.isEmpty ||
+              _selectedSources.contains(adapter.kind)))
             adapter.kind,
       });
       _page = 1;
       _hasMore = _loading = _loadingMore = false;
       _status = _paginationIssue = null;
       _results = const [];
+      _beforePartialPage = null;
       _health = const {};
     });
     if (keyword.isNotEmpty) await _loadPage(1);
@@ -82,6 +87,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
             page: nextPage,
             pageSize: _pageSize,
             enabledSources: _appliedSources,
+            filter: ref.read(catalogFilterProvider),
             shouldRegisterResults: isCurrent,
           );
       if (!isCurrent()) return;
@@ -89,21 +95,34 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
       final status = page.status;
       setState(() {
         _health = page.health;
+        final retryFirst = !append && _status == UnifiedSearchStatus.partialFailure;
+        final complete = status == UnifiedSearchStatus.complete;
+        final keep = append || (retryFirst && _page > 1) || !complete;
+        // Once the retry succeeds, use its site order rather than the order
+        // in which healthy and recovered sources happened to arrive.
+        if (append && !complete) _beforePartialPage ??= _results;
+        final previous = append && complete ? _beforePartialPage ?? _results : _results;
+        _results = keep
+            ? UnifiedSourceRegistry.instance.mergeCatalogRows(previous, page.works)
+            : page.works;
         if (append) {
-          final seen = _results.map((work) => work.id).toSet();
-          _results = [
-            ..._results,
-            ...page.works.where((work) => seen.add(work.id)),
-          ];
           if (status != UnifiedSearchStatus.complete) {
             // Keep the valid results, but don't advance past an incomplete page.
             _paginationIssue = status;
             return;
           }
           _paginationIssue = null;
+          _beforePartialPage = null;
         } else {
-          _results = page.works;
-          _status = status;
+          _status = _results.isNotEmpty && status == UnifiedSearchStatus.failed
+              ? UnifiedSearchStatus.partialFailure
+              : status;
+          if (retryFirst && _page > 1) return;
+          if (keep && status != UnifiedSearchStatus.complete) {
+            _hasMore |= page.hasMore;
+            return;
+          }
+          _paginationIssue = null;
         }
         _page = nextPage;
         _hasMore = page.hasMore;
@@ -114,7 +133,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
         if (append) {
           _paginationIssue = UnifiedSearchStatus.failed;
         } else {
-          _status = UnifiedSearchStatus.failed;
+          _status = _results.isEmpty ? UnifiedSearchStatus.failed : UnifiedSearchStatus.partialFailure;
         }
       });
     } finally {
@@ -139,16 +158,21 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
   @override
   Widget build(BuildContext context) {
     final copy = _SearchCopy.of(context);
+    final filter = ref.watch(catalogFilterProvider);
+    ref.listen(catalogFilterProvider, (_, next) => _startSearch(_appliedKeyword));
+    ref.listen(unifiedSourceServiceProvider, (_, next) => _startSearch(_appliedKeyword));
+    final hidden = _selectedSources.any((source) => !filter.allows(source));
     final availableSources = ref
         .watch(unifiedSourceServiceProvider)
         .adapters
         .map((adapter) => adapter.kind)
+        .where(filter.allows)
         .toSet();
     final scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(copy.title),
+        title: Text(copy.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         scrolledUnderElevation: 0,
         actions: [
           TextButton.icon(
@@ -163,83 +187,105 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
           const SizedBox(width: 4),
         ],
       ),
-      body: Column(
-        children: [
-          Material(
-            color: scheme.surface,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    controller: _controller,
-                    textInputAction: TextInputAction.search,
-                    autofocus: false,
-                    onSubmitted: (text) => _startSearch(text.trim()),
-                    decoration: InputDecoration(
-                      hintText: copy.hint,
-                      prefixIcon: const Icon(Icons.search_rounded),
-                      suffixIcon: IconButton(
-                        tooltip: copy.search,
-                        onPressed: () => _startSearch(_controller.text.trim()),
-                        icon: const Icon(Icons.arrow_forward_rounded),
-                      ),
-                      filled: true,
-                      fillColor: scheme.surfaceContainerHigh,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(18),
-                        borderSide: BorderSide.none,
-                      ),
+      body: LayoutBuilder(
+        builder: (context, constraints) => Column(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: constraints.maxHeight * 0.62,
+              ),
+              child: SingleChildScrollView(
+                child: Material(
+                  color: scheme.surface,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          controller: _controller,
+                          textInputAction: TextInputAction.search,
+                          autofocus: false,
+                          onSubmitted: (text) => _startSearch(text.trim()),
+                          decoration: InputDecoration(
+                            hintText: copy.hint,
+                            prefixIcon: const Icon(Icons.search_rounded),
+                            suffixIcon: IconButton(
+                              tooltip: copy.search,
+                              onPressed: () =>
+                                  _startSearch(_controller.text.trim()),
+                              icon: const Icon(Icons.arrow_forward_rounded),
+                            ),
+                            filled: true,
+                            fillColor: scheme.surfaceContainerHigh,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(18),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        CatalogControls(
+                          hidden: hidden,
+                          count: _appliedKeyword.isEmpty
+                              ? null
+                              : _results.length,
+                        ),
+                        Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              copy.sources,
+                              style: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                            if (_selectedSources.isNotEmpty)
+                              TextButton(
+                                onPressed: _clearSourceFilters,
+                                child: Text(copy.allSources),
+                              ),
+                          ],
+                        ),
+                        if (availableSources.isNotEmpty)
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (final source in UnifiedSourceKind.values)
+                                  if (availableSources.contains(source))
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: FilterChip(
+                                        selected: _selectedSources.contains(
+                                          source,
+                                        ),
+                                        label: Text(source.label),
+                                        avatar: _healthDot(source),
+                                        onSelected: (_) =>
+                                            _toggleSource(source),
+                                      ),
+                                    ),
+                              ],
+                            ),
+                          ),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          copy.sources,
-                          style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                      ),
-                      if (_selectedSources.isNotEmpty)
-                        TextButton(
-                          onPressed: _clearSourceFilters,
-                          child: Text(copy.allSources),
-                        ),
-                    ],
-                  ),
-                  if (availableSources.isNotEmpty)
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (final source in UnifiedSourceKind.values)
-                            if (availableSources.contains(source))
-                              Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: FilterChip(
-                                  selected: _selectedSources.contains(source),
-                                  label: Text(source.label),
-                                  avatar: _healthDot(source),
-                                  onSelected: (_) => _toggleSource(source),
-                                ),
-                              ),
-                        ],
-                      ),
-                    ),
-                ],
+                ),
               ),
             ),
-          ),
-          Divider(
-            height: 1,
-            color: scheme.outlineVariant.withValues(alpha: 0.4),
-          ),
-          Expanded(child: _buildBody(copy, availableSources.isEmpty)),
-        ],
+            Divider(
+              height: 1,
+              color: scheme.outlineVariant.withValues(alpha: 0.4),
+            ),
+            Expanded(
+              child: hidden && _appliedSources.isEmpty
+                  ? const SizedBox.shrink()
+                  : _buildBody(copy, availableSources.isEmpty),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -258,7 +304,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
   }
 
   Widget _buildBody(_SearchCopy copy, bool noActiveSources) {
-    if (_loading) {
+    if (_loading && _results.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
 
@@ -297,11 +343,27 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
       );
     }
 
+    final showEmpty = _results.isEmpty && _paginationIssue == null && !_loadingMore;
+    final showNotice = partial || showEmpty;
     final results = ListView.separated(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-      itemCount: _results.length + (_hasMore ? 1 : 0),
+      itemCount: _results.length + (_hasMore ? 1 : 0) + (showNotice ? 1 : 0),
       separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (context, index) {
+      itemBuilder: (context, row) {
+        if (showNotice && row == 0) {
+          return Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (partial) Text(copy.partialFailure),
+              if (_status == UnifiedSearchStatus.partialFailure)
+                TextButton(onPressed: () => _loadPage(1), child: Text(copy.retry)),
+              if (showEmpty) Text(partial ? copy.partialEmptyMessage : copy.noResults),
+            ],
+          );
+        }
+        final index = row - (showNotice ? 1 : 0);
         if (index >= _results.length) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
@@ -329,20 +391,9 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
         return _UnifiedSearchResultTile(work: _results[index]);
       },
     );
-    return Column(
-      children: [
-        if (partial)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: Text(copy.partialFailure),
-          ),
-        if (_results.isEmpty && _paginationIssue == null && !_loadingMore)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: Text(partial ? copy.partialEmptyMessage : copy.noResults),
-          ),
-        Expanded(child: results),
-      ],
+    return RefreshIndicator(
+      onRefresh: () => _loadPage(_paginationIssue != null ? _page + 1 : 1),
+      child: results,
     );
   }
 }
@@ -356,7 +407,7 @@ class _UnifiedSearchResultTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final bundle = UnifiedSourceRegistry.instance.bundleFor(work.id) ??
+    final bundle = UnifiedSourceRegistry.instance.catalogBundle(work) ??
         UnifiedSourceRegistry.instance.ensureFromWork(work);
     final sourceLabels = (bundle?.sources ?? const <UnifiedSourceRef>[])
         .map((source) => source.source.label)
@@ -499,12 +550,9 @@ class _SmallBadge extends StatelessWidget {
         children: [
           Icon(icon, size: 12, color: scheme.primary),
           const SizedBox(width: 4),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 180),
+          Flexible(
             child: Text(
               label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
                     color: scheme.primary,
                     fontWeight: FontWeight.w700,
@@ -536,7 +584,7 @@ class _MessageState extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Center(
-      child: ConstrainedBox(
+      child: SingleChildScrollView(child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 420),
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -571,7 +619,7 @@ class _MessageState extends StatelessWidget {
             ],
           ),
         ),
-      ),
+      )),
     );
   }
 }

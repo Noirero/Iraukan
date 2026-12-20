@@ -10,7 +10,9 @@ import '../services/kikoeru_api_service.dart' hide kikoeruApiServiceProvider;
 import '../services/log_service.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/asmr18_source_adapter.dart';
+import '../sources/catalog_filter.dart';
 import '../sources/unified_source_provider.dart';
+import '../sources/unified_source_registry.dart';
 import '../utils/paged_collection.dart';
 import '../utils/persistent_enum_preference.dart';
 import '../utils/subtitle_filter.dart';
@@ -99,6 +101,8 @@ class WorksModeSnapshot extends Equatable {
 
   final List<Work> works;
   final List<Work> rawWorks;
+  final Map<int, Set<int>> loadedPages;
+  final int? failedPage;
   final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
   final HentaiCatalogAccess hentaiAccess;
   final bool isLoading;
@@ -115,6 +119,8 @@ class WorksModeSnapshot extends Equatable {
   const WorksModeSnapshot({
     this.works = const [],
     this.rawWorks = const [],
+    this.loadedPages = const {},
+    this.failedPage,
     this.sourceHealth = const {},
     this.hentaiAccess = HentaiCatalogAccess.direct,
     this.isLoading = false,
@@ -132,6 +138,8 @@ class WorksModeSnapshot extends Equatable {
   WorksModeSnapshot copyWith({
     List<Work>? works,
     List<Work>? rawWorks,
+    Map<int, Set<int>>? loadedPages,
+    Object? failedPage = _noValue,
     Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
     HentaiCatalogAccess? hentaiAccess,
     bool? isLoading,
@@ -148,6 +156,8 @@ class WorksModeSnapshot extends Equatable {
     return WorksModeSnapshot(
       works: works ?? this.works,
       rawWorks: rawWorks ?? this.rawWorks,
+      loadedPages: loadedPages ?? this.loadedPages,
+      failedPage: failedPage == _noValue ? this.failedPage : failedPage as int?,
       sourceHealth: sourceHealth ?? this.sourceHealth,
       hentaiAccess: hentaiAccess ?? this.hentaiAccess,
       isLoading: isLoading ?? this.isLoading,
@@ -169,6 +179,8 @@ class WorksModeSnapshot extends Equatable {
   List<Object?> get props => [
     works,
     rawWorks,
+    loadedPages,
+    failedPage,
     sourceHealth,
     hentaiAccess,
     isLoading,
@@ -226,6 +238,8 @@ class WorksState extends Equatable {
 
   List<Work> get works => _currentModeState.works;
   List<Work> get rawWorks => _currentModeState.rawWorks;
+  int get loadedCount => _currentModeState.loadedPages.values.expand((ids) => ids).toSet().length;
+  int? get failedPage => _currentModeState.failedPage;
   bool get isLoading => _currentModeState.isLoading;
   bool get isRefreshing => _currentModeState.isRefreshing;
   bool get isLoadingMore => _currentModeState.isLoadingMore;
@@ -308,6 +322,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
   );
   final Map<String, PagedRequestGate> _requestGates = {};
   int _catalogGeneration = 0;
+  bool _sourceChanged = false;
 
   WorksNotifier(
     this._apiService,
@@ -332,8 +347,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
     if (!mounted) return;
 
     final layout = values[0] as LayoutType? ?? LayoutType.bigGrid;
-    final loadedSource =
-        values[1] as HomeSourceFilter? ?? HomeSourceFilter.all;
+    final loadedSource = values[1] as HomeSourceFilter? ?? HomeSourceFilter.all;
     final loadedAsmr18Category = values[2] as Asmr18CatalogCategory? ??
         Asmr18CatalogCategory.all;
     final enabledExtensionIds = _ref
@@ -348,9 +362,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
     final oldKey = state.activeFeedKey;
     state = state.copyWith(
       layoutType: layout,
-      sourceFilter: source,
+      sourceFilter: _sourceChanged ? state.sourceFilter : source,
       asmr18Category: loadedAsmr18Category,
-      displayMode: source.supportsCuratedModes
+      displayMode: _sourceChanged || source.supportsCuratedModes
           ? state.displayMode
           : DisplayMode.all,
     );
@@ -407,6 +421,8 @@ class WorksNotifier extends StateNotifier<WorksState> {
   }) async {
     final mode = state.displayMode;
     final source = state.sourceFilter;
+    final filter = _ref.read(catalogFilterProvider);
+    if (!filter.allows(source.unifiedSource)) return;
     final feedKey = state.activeFeedKey;
     final generation = _catalogGeneration;
     final modeState = _getFeedState(feedKey);
@@ -458,12 +474,20 @@ class WorksNotifier extends StateNotifier<WorksState> {
               page: page,
               pageSize: pageSize,
               enabledSources: _enabledUnifiedSources(source),
+              filter: filter,
               asmr18Category: state.asmr18Category,
               useHentaiReader: reader,
-              shouldRegisterResults: isCurrent,
+              shouldRegisterResults: () => isCurrent() && state.activeFeedKey == feedKey,
             );
         health = result.health;
-        if (result.status == UnifiedSearchStatus.failed) {
+        if (!isCurrent()) return;
+        if (state.activeFeedKey != feedKey) {
+          // This result was never registered. Returning to its feed must
+          // request it again rather than show rows with missing mirrors.
+          _updateFeedState(feedKey, (_) => modeState);
+          return;
+        }
+        if (result.status == UnifiedSearchStatus.failed || result.status == UnifiedSearchStatus.noSources) {
           if (!reader && source == HomeSourceFilter.hentaiAsmr && result.catalogDenied) {
             access = HentaiCatalogAccess.denied;
           }
@@ -517,18 +541,22 @@ class WorksNotifier extends StateNotifier<WorksState> {
       if (!isCurrent()) return;
 
       final latestModeState = _getFeedState(feedKey);
-      final newRawWorks = mergePagedItems<Work, int>(
-        existing: shouldAppend ? latestModeState.rawWorks : const [],
-        incoming: incomingWorks,
-        idOf: (work) => work.id,
-        replace: !shouldAppend,
-      );
+      final incomplete = health.values.any((h) =>
+          h == UnifiedSourceHealth.broken || h == UnifiedSourceHealth.degraded);
+      final newRawWorks = unifiedBrowse && incomplete && page == previousPage
+          ? UnifiedSourceRegistry.instance.mergeCatalogRows(latestModeState.rawWorks, incomingWorks)
+          : mergePagedItems<Work, int>(
+              existing: latestModeState.rawWorks,
+              incoming: incomingWorks,
+              idOf: (work) => work.id,
+              replace: !shouldAppend,
+            );
       final blockedItems = _ref.read(blockedItemsProvider);
       final filteredWorks = _filterWorks(newRawWorks, blockedItems);
 
       var isLastPage = false;
       if (mode == DisplayMode.popular || mode == DisplayMode.recommended) {
-        final currentTotal = filteredWorks.length;
+        final currentTotal = newRawWorks.length;
         hasMore = incomingWorks.length >= pageSize &&
             currentTotal < 100 &&
             currentTotal < totalCount;
@@ -542,6 +570,11 @@ class WorksNotifier extends StateNotifier<WorksState> {
         (snapshot) => snapshot.copyWith(
           works: filteredWorks,
           rawWorks: newRawWorks,
+          loadedPages: {
+            if (isAllMode && (page != 1 || !refresh || incomplete)) ...snapshot.loadedPages,
+            currentPage: filteredWorks.map((work) => work.id).toSet(),
+          },
+          failedPage: incomplete ? page : null,
           sourceHealth: health,
           hentaiAccess: access,
           isLoading: false,
@@ -561,19 +594,16 @@ class WorksNotifier extends StateNotifier<WorksState> {
       if (!_usesUnifiedBrowse(mode, source)) {
         health = const {UnifiedSourceKind.asmrOne: UnifiedSourceHealth.broken};
       }
-      _log.captureOutput('Failed to load works for $feedKey: $e');
+      _log.captureOutput('Failed to load works for $feedKey: ${e.runtimeType}');
       final message = switch (access) {
         HentaiCatalogAccess.denied =>
           'HentaiASMR menolak permintaan katalog (HTTP 403). Coba lagi atau buka katalog publik melalui Jina.',
         HentaiCatalogAccess.reader =>
           'Katalog HentaiASMR tidak tersedia melalui Jina. Coba lagi atau kembali ke sumber langsung.',
-        HentaiCatalogAccess.direct => '加载失败: ${e.toString()}',
+        HentaiCatalogAccess.direct => 'Catalog unavailable',
       };
-      final retainPage = isAllMode &&
-          page == previousPage + 1 &&
-          modeState.hasMore &&
-          modeState.rawWorks.isNotEmpty;
-      if (retainPage && source.unifiedSource != null) {
+      final retainPage = modeState.hasLoaded;
+      if (retainPage && page == previousPage + 1 && source.unifiedSource != null) {
         health = {...health, source.unifiedSource!: UnifiedSourceHealth.degraded};
       }
       final pageError = retainPage || (append && !isAllMode);
@@ -583,6 +613,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
             (isAllMode && !retainPage ? const WorksModeSnapshot(hasMore: false) : snapshot)
                 .copyWith(
                   sourceHealth: health,
+                  failedPage: page,
                   hentaiAccess: access,
                   isLoading: false,
                   isRefreshing: false,
@@ -598,8 +629,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
   Future<void> refresh({bool resetPage = false}) async {
     await loadWorks(
+      refresh: true,
       useHentaiReader: false,
-      targetPage: resetPage || state.displayMode == DisplayMode.all ? 1 : state.currentPage,
+      targetPage: resetPage ? 1 : state.failedPage ?? (state.displayMode == DisplayMode.all ? 1 : state.currentPage),
       supersede: true,
     );
   }
@@ -614,9 +646,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
   }
 
   Future<void> goToPage(int page) async {
-    if (state.displayMode != DisplayMode.all || page < 1) return;
+    if (!state.canSortBrowse || page < 1) return;
     final maxPage = (state.totalCount / state.pageSize).ceil();
-    if (page > maxPage && maxPage > 0) return;
+    if (page > maxPage) return;
     await loadWorks(targetPage: page);
   }
 
@@ -685,6 +717,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
   }
 
   void setSourceFilter(HomeSourceFilter source) {
+    _sourceChanged = true;
     if (state.sourceFilter == source) return;
     final displayMode = source.supportsCuratedModes
         ? state.displayMode
@@ -723,23 +756,29 @@ class WorksNotifier extends StateNotifier<WorksState> {
       newPage = (currentPage * 2) - 1;
     }
     newPage = newPage.clamp(1, 9999);
-    state = state.copyWith(subtitleFilter: newFilterMode.value);
-    reapplyFilters();
+    _catalogGeneration++;
+    _requestGates.clear();
+    state = state.copyWith(subtitleFilter: newFilterMode.value, modeStates: const {});
     unawaited(loadWorks(targetPage: newPage, supersede: true));
   }
 
   void reapplyFilters() {
     final blockedItems = _ref.read(blockedItemsProvider);
     final updatedStates = state.modeStates.map((key, snapshot) {
+      final works = _filterWorks(snapshot.rawWorks, blockedItems);
       return MapEntry(
         key,
-        snapshot.copyWith(works: _filterWorks(snapshot.rawWorks, blockedItems)),
+        snapshot.copyWith(
+          works: works,
+          loadedPages: {snapshot.currentPage: works.map((work) => work.id).toSet()},
+        ),
       );
     });
     state = state.copyWith(modeStates: updatedStates);
   }
 
   List<Work> _filterWorks(List<Work> works, BlockedItemsState blockedItems) {
+    final filter = _ref.read(catalogFilterProvider);
     final localSubtitleIds = _ref.read(subtitleLibraryProvider);
     final subtitleFilteredWorks = filterWorksBySubtitleMode(
       works,
@@ -748,6 +787,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
     );
 
     return subtitleFilteredWorks.where((work) {
+      if (!filter.accepts(work)) return false;
       if (work.tags != null) {
         for (final tag in work.tags!) {
           if (blockedItems.tags.contains(tag.name)) return false;
@@ -793,7 +833,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
     unawaited(loadWorks(targetPage: 1, supersede: true));
   }
 
-  void resetCatalogForUserChange() {
+  void resetCatalog() {
     _catalogGeneration++;
     _requestGates.clear();
     state = state.copyWith(modeStates: const {});
@@ -814,6 +854,8 @@ final worksProvider = StateNotifierProvider<WorksNotifier, WorksState>((ref) {
     initialSortDirection: defaultSort.direction,
   );
 
+  ref.listen(catalogFilterProvider, (_, next) => notifier.resetCatalog());
+
   ref.listen(pageSizeProvider, (previous, next) {
     if (previous != next) notifier.updatePageSize(next);
   });
@@ -830,7 +872,7 @@ final worksProvider = StateNotifierProvider<WorksNotifier, WorksState>((ref) {
     final nextUser = next;
     if (prevUser?.name != nextUser?.name || prevUser?.host != nextUser?.host) {
       _log.captureOutput('[WorksProvider] User changed, resetting works cache');
-      notifier.resetCatalogForUserChange();
+      notifier.resetCatalog();
     }
   });
 

@@ -5,6 +5,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../../models/work.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/recommendation_provider.dart';
+import '../../sources/catalog_filter.dart';
 import '../../providers/work_detail_display_provider.dart';
 import '../../screens/work_detail_screen.dart';
 import '../../utils/work_cover_prefetch.dart';
@@ -64,7 +65,8 @@ class _RecommendationSectionState extends ConsumerState<RecommendationSection> {
     }
 
     // 没有推荐 或 出错：不显示
-    if (state.recommendations.isEmpty) {
+    final visible = state.recommendations.where(ref.watch(catalogFilterProvider).accepts).toList();
+    if (visible.isEmpty) {
       return const SizedBox.shrink();
     }
 
@@ -75,11 +77,11 @@ class _RecommendationSectionState extends ConsumerState<RecommendationSection> {
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          itemCount: state.recommendations.length,
+          itemCount: visible.length,
           separatorBuilder: (_, __) => const SizedBox(width: 12),
           itemBuilder: (context, index) {
             return _RecommendationCard(
-              work: state.recommendations[index],
+              work: visible[index],
             );
           },
         ),

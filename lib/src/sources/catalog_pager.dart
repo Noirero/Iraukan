@@ -44,6 +44,7 @@ class CatalogPager {
     if (page <= 1 || _current == null) _current = _Traversal(load);
     final cursor = _current!;
     final end = page * pageSize;
+    var interrupted = false;
     for (var round = 0; cursor.more && cursor.rows.length < end; round++) {
       if (round >= maxRounds) {
         throw StateError('Catalog page exceeds the request budget');
@@ -59,21 +60,32 @@ class CatalogPager {
             cursor.rows.length <= end - pageSize) {
           rethrow;
         }
-        // A short page cannot advance by a full pageSize without skipping
-        // works. Expose only the verified prefix until the next refresh.
-        cursor.partial = true;
-        cursor.more = false;
+        // Keep the next site page reachable on retry, even beyond page one.
+        interrupted = true;
         break;
       }
       if (cursor != _current || cursor.next != next) {
         throw StateError('Catalog request superseded');
       }
       final before = cursor.rows.length;
+      // A failed category must not permanently advance the other categories
+      // or cache a short page as if it were complete.
+      final rows = batch.isPartial ? [...cursor.rows] : cursor.rows;
+      final seen = batch.isPartial ? {...cursor.seen} : cursor.seen;
       for (final candidate in batch.items) {
         final key =
-            SourceHtmlParser.canonicalMatchKey(candidate.ref.canonicalId ?? candidate.work.title) ??
+            SourceHtmlParser.canonicalMatchKey(candidate.ref.canonicalId ?? candidate.work.sourceId) ??
             candidate.ref.localId;
-        if (cursor.seen.add(key)) cursor.rows.add(candidate);
+        if (seen.add(key)) rows.add(candidate);
+      }
+      if (batch.isPartial) {
+        if (rows.length <= end - pageSize) throw StateError('Incomplete catalog page');
+        return SourceSearchPage(
+          items: rows.skip(end - pageSize).take(pageSize).toList(growable: false),
+          totalCount: rows.length,
+          hasMore: rows.length > end,
+          isPartial: true,
+        );
       }
       if (!allowFullOverlap && cursor.rows.length == before && batch.hasMore) {
         throw StateError('Catalog did not advance');
@@ -81,16 +93,15 @@ class CatalogPager {
       cursor.next++;
       cursor.more = batch.hasMore;
       cursor.snapshot |= batch.isSnapshot;
-      cursor.partial |= batch.isPartial;
     }
     final rows = cursor.rows;
     return SourceSearchPage(
       items: rows.skip(end - pageSize).take(pageSize).toList(growable: false),
       // Only advertise pages we can reach, not an extrapolated archive size.
       totalCount: rows.length + (cursor.more ? 1 : 0),
-      hasMore: cursor.more || rows.length > end,
+      hasMore: !interrupted && (cursor.more || rows.length > end),
       isSnapshot: cursor.snapshot,
-      isPartial: cursor.partial,
+      isPartial: interrupted,
     );
   }
 }
@@ -103,5 +114,4 @@ class _Traversal {
   int next = 1;
   bool more = true;
   bool snapshot = false;
-  bool partial = false;
 }

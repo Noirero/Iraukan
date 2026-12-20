@@ -5,19 +5,10 @@ import '../extensions/audio_extension_provider.dart';
 import '../providers/history_provider.dart';
 import '../providers/works_provider.dart';
 import '../sources/asmr18_source_adapter.dart';
+import '../sources/catalog_filter.dart';
 import '../sources/unified_source_models.dart';
+import 'catalog_controls.dart';
 import 'continue_listening_section.dart';
-
-// Temporary compile-compatibility shim for a stale empty-state reference in
-// works_screen.dart. The SFW/NSFW Home feature itself is removed: this value is
-// always null, so the generic empty-state path is used and no safety filtering
-// is performed. Remove together with the stale reference when works_screen is
-// next refactored.
-enum AsmrSafetyMode { sfw }
-
-extension RemovedHomeSafetyCompatibility on WorksState {
-  AsmrSafetyMode? get safetyMode => null;
-}
 
 /// Home discovery surface.
 ///
@@ -36,7 +27,10 @@ class HomeSourceFilterBar extends ConsumerWidget {
     final enabledExtensionIds = extensionRegistry.extensions
         .map((extension) => extension.manifest.id)
         .toSet();
-    final sources = availableHomeSourceFilters(enabledExtensionIds);
+    final filter = ref.watch(catalogFilterProvider);
+    final hidden = !filter.allows(state.sourceFilter.unifiedSource);
+    final sources = availableHomeSourceFilters(enabledExtensionIds)
+        .where((s) => filter.allows(s.unifiedSource));
     final copy = _HomeCopy.of(context);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
@@ -118,23 +112,8 @@ class HomeSourceFilterBar extends ConsumerWidget {
                 ],
               ),
               const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      copy.sources,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  _CountPill(
-                    label: state.totalCount > 0
-                        ? copy.items(state.totalCount)
-                        : copy.visibleItems(state.works.length),
-                  ),
-                ],
-              ),
+              CatalogControls(count: state.loadedCount, hidden: hidden),
+              Text(copy.sources, style: theme.textTheme.titleSmall),
               const SizedBox(height: 9),
               SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
@@ -191,7 +170,7 @@ class HomeSourceFilterBar extends ConsumerWidget {
                   const SizedBox(width: 7),
                   Expanded(
                     child: Text(
-                      _helperText(state, copy),
+                      hidden ? copy.allHelper : _helperText(state, copy),
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                         height: 1.4,
@@ -236,10 +215,11 @@ class _ResumeSpacer extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final filter = ref.watch(catalogFilterProvider);
     final hasResumeItems = ref
         .watch(historyProvider)
         .records
-        .any((record) => record.lastTrack != null);
+        .any((record) => record.lastTrack != null && filter.accepts(record.work));
     return SizedBox(height: hasResumeItems ? 16 : 0);
   }
 }
@@ -293,7 +273,9 @@ class _SourceChip extends StatelessWidget {
                 const SizedBox(width: 6),
               ],
               Text(
-                source.label,
+                source == HomeSourceFilter.all && Localizations.localeOf(context).languageCode != 'id'
+                    ? 'All sources'
+                    : source.label,
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(
                   color: selected ? scheme.primary : scheme.onSurface,
                   fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
@@ -301,31 +283,6 @@ class _SourceChip extends StatelessWidget {
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _CountPill extends StatelessWidget {
-  const _CountPill({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-      decoration: BoxDecoration(
-        color: scheme.primary.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: scheme.primary,
-          fontWeight: FontWeight.w800,
         ),
       ),
     );
@@ -344,8 +301,6 @@ class _HomeCopy {
     required this.curatedHelper,
     required this.allHelper,
     required this.asmrOneHelper,
-    required this.items,
-    required this.visibleItems,
     required this.asmr18Helper,
     required this.sourceHelper,
   });
@@ -360,8 +315,6 @@ class _HomeCopy {
   final String curatedHelper;
   final String allHelper;
   final String asmrOneHelper;
-  final String Function(int count) items;
-  final String Function(int count) visibleItems;
   final String Function(String category) asmr18Helper;
   final String Function(String source) sourceHelper;
 
@@ -383,8 +336,6 @@ class _HomeCopy {
             'Karya dari sumber aktif digabung dan identitas kanonis yang sama dideduplikasi otomatis.',
         asmrOneHelper:
             'ASMR.one menyediakan pengurutan dan metadata katalog paling lengkap.',
-        items: (count) => '$count karya',
-        visibleItems: (count) => '$count tampil',
         asmr18Helper: (category) => 'Menampilkan kategori $category dari ASMR+18.',
         sourceHelper: (source) => 'Menampilkan karya dari $source.',
       );
@@ -405,8 +356,6 @@ class _HomeCopy {
       allHelper:
           'Works from enabled sources are merged and matching canonical identities are deduplicated.',
       asmrOneHelper: 'ASMR.one provides the richest sorting and catalog metadata.',
-      items: (count) => '$count works',
-      visibleItems: (count) => '$count visible',
       asmr18Helper: (category) => 'Showing the $category category from ASMR+18.',
       sourceHelper: (source) => 'Showing works from $source.',
     );

@@ -7,6 +7,8 @@ import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'fixtures/catalog_search.dart' show catalogSearchTests;
+
 class _FakeAdapter implements UnifiedSourceAdapter {
   @override
   final UnifiedSourceKind kind;
@@ -86,6 +88,7 @@ SourceWorkCandidate _candidate({
 }
 
 void main() {
+  catalogSearchTests();
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     UnifiedSourceRegistry.instance.clear();

@@ -1,6 +1,22 @@
 import 'dart:convert';
 
 class SourceHtmlParser {
+  static bool unavailableCatalog(String html) =>
+      html.trim().isEmpty || html.contains('/cdn-cgi/challenge-platform/') ||
+      RegExp(r'^(Just a moment|Attention Required|Verify you are human)', caseSensitive: false)
+          .hasMatch(extractTitle(html) ?? '');
+
+  // Only a whole query can be shorthand. Never normalize numbers in titles,
+  // URLs, provider-local IDs or the advanced query language.
+  static String? rjQuery(String input) {
+    final match = RegExp(r'^(?:rj[\s-]*)?(\d(?:[\s-]?\d){4,11})$', caseSensitive: false)
+        .firstMatch(input.trim());
+    if (match == null) return null;
+    final digits = match[1]!.replaceAll(RegExp(r'[\s-]'), '').replaceFirst(RegExp('^0+'), '');
+    if (digits.isEmpty || digits.length > 10) return null;
+    return 'RJ${digits.padLeft(digits.length > 6 ? 8 : 6, '0')}';
+  }
+
   static final RegExp _rjPattern = RegExp(
     r'\b(?:RJ|BJ|VJ)0*\d{5,10}\b',
     caseSensitive: false,

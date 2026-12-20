@@ -297,6 +297,10 @@ class AsmrHentaiNetSourceAdapter
       discover ? '/Core/Discover' : '/Core/Search',
       payload,
     );
+    if (response[discover ? 'b' : 'a'] is! List ||
+        int.tryParse('${response[discover ? 'c' : 'b']}') == null) {
+      throw const FormatException('Invalid ASMR Hentai catalog');
+    }
     return _AsmrHentaiApiPage(
       entries: AsmrHentaiApiParser.catalogEntries(
         response,

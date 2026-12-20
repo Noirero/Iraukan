@@ -272,7 +272,8 @@ class UnifiedSearchPage {
 
   UnifiedSearchStatus get status {
     final statuses = health.values;
-    final failed = statuses.contains(UnifiedSourceHealth.broken);
+    final failed = statuses.contains(UnifiedSourceHealth.broken) ||
+        statuses.contains(UnifiedSourceHealth.degraded);
     final succeeded = statuses.contains(UnifiedSourceHealth.healthy) ||
         statuses.contains(UnifiedSourceHealth.degraded);
     if (failed) {

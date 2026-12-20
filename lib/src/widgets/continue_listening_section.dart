@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/history_provider.dart';
+import '../sources/catalog_filter.dart';
 import 'history_work_card.dart';
 
 /// A compact home shelf backed by the existing persisted playback history.
@@ -15,8 +16,9 @@ class ContinueListeningSection extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(historyProvider);
+    final filter = ref.watch(catalogFilterProvider);
     final records = state.records
-        .where((record) => record.lastTrack != null)
+        .where((record) => record.lastTrack != null && filter.accepts(record.work))
         .take(6)
         .toList(growable: false);
 

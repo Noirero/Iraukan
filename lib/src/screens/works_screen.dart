@@ -5,12 +5,14 @@ import '../../l10n/app_localizations.dart';
 import '../models/sort_options.dart';
 import '../providers/auth_provider.dart' show kikoeruApiServiceProvider;
 import '../providers/works_provider.dart';
+import '../sources/catalog_filter.dart';
 import '../utils/l10n_extensions.dart';
 import '../utils/scroll_optimization.dart';
 import '../utils/subtitle_filter.dart';
 import '../utils/system_ui_style.dart';
 import '../utils/ui_tokens.dart';
 import '../widgets/async_state_view.dart';
+import '../widgets/catalog_controls.dart';
 import '../widgets/download_fab.dart';
 import '../widgets/floating_feed_toolbar.dart';
 import '../widgets/home_feed_toolbar.dart';
@@ -178,7 +180,8 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     final horizontalPadding = FloatingToolbarLayout.horizontalPadding(context);
     final topPadding = MediaQuery.paddingOf(context).top;
     final headerTop = topPadding + 10;
-    const headerHeight = 66.0;
+    final scaler = MediaQuery.textScalerOf(context);
+    final headerHeight = 66.0 + (scaler.scale(24) - 24).clamp(0.0, double.infinity) * 2;
     final toolbarTop = headerTop + headerHeight + 8;
     final contentTopPadding = toolbarTop + 60;
     final systemOverlayStyle =
@@ -365,13 +368,22 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     required double contentTopPadding,
   }) {
     final notifier = ref.read(worksProvider.notifier);
+    final filter = ref.watch(catalogFilterProvider);
+    final hidden = !filter.allows(worksState.sourceFilter.unifiedSource);
     final failedNextPage = worksState.displayMode == DisplayMode.all &&
-        worksState.loadMoreError != null;
+        worksState.loadMoreError != null &&
+        worksState.failedPage == worksState.currentPage + 1;
     final denied = worksState.hentaiAccess == HentaiCatalogAccess.denied;
     final reader = worksState.hentaiAccess == HentaiCatalogAccess.reader;
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    final failure = denied
+        ? (id ? worksState.loadMoreError ?? worksState.error : 'HentaiASMR denied access (HTTP 403). Retry or try the public reader.')
+        : reader
+            ? (id ? worksState.loadMoreError ?? worksState.error : 'The public reader is unavailable. Retry or load directly.')
+            : S.of(context).checkNetworkOrRetry;
     Widget readerButton() => TextButton(
           onPressed: () => notifier.loadWorks(targetPage: 1, useHentaiReader: true),
-          child: const Text('Coba pembaca publik (Jina)'),
+          child: Text(id ? 'Coba pembaca publik (Jina)' : 'Try public reader (Jina)'),
         );
     return WorksGridView(
       works: worksState.works,
@@ -397,8 +409,22 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
           ),
         ),
         if (reader && worksState.works.isNotEmpty)
-          const SliverToBoxAdapter(
-            child: Text('Katalog melalui Jina · Tarik untuk memuat langsung', textAlign: TextAlign.center),
+          SliverToBoxAdapter(
+            child: Text(
+              id ? 'Katalog melalui Jina · Tarik untuk memuat langsung' : 'Catalog via Jina · Pull to load directly',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        if (!failedNextPage && worksState.failedPage != null &&
+            worksState.hasLoaded && !worksState.isLoading)
+          SliverToBoxAdapter(
+            child: Column(children: [
+              CatalogRetry(
+                partial: worksState.error == null && worksState.loadMoreError == null,
+                onRetry: () => notifier.loadWorks(targetPage: worksState.failedPage),
+              ),
+              if (denied) readerButton(),
+            ]),
           ),
         // Both the pager and overscroll return to the top after navigation.
         if (failedNextPage)
@@ -407,7 +433,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
               alignment: WrapAlignment.center,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Text(denied ? worksState.loadMoreError! : '${S.of(context).loadFailed}: ${S.of(context).nextPage}'),
+                Text(denied ? failure! : '${S.of(context).loadFailed}: ${S.of(context).nextPage}'),
                 TextButton.icon(
                   onPressed: notifier.nextPage,
                   icon: const Icon(Icons.refresh),
@@ -419,7 +445,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
           ),
       ],
       unifiedSourcesEnabled: worksState.usesUnifiedBrowse,
-      showUnifiedSourceFilterBar: false,
+      useHomeArtworkCards: true,
       physics: ScrollOptimization.physics,
       isLoading: worksState.isLoading,
       isRefreshing: worksState.isLoading && worksState.works.isNotEmpty,
@@ -440,7 +466,12 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
               isLoading: worksState.isLoading || worksState.isRefreshing,
               onPreviousPage: notifier.previousPage,
               onNextPage: notifier.nextPage,
-              onGoToPage: notifier.goToPage,
+              onGoToPage: worksState.canSortBrowse && worksState.totalCount > 0 &&
+                      filter == CatalogFilter.all
+                  ? notifier.goToPage
+                  : null,
+              showWhenEmpty: !hidden && worksState.hasLoaded &&
+                  (worksState.hasMore || worksState.currentPage > 1),
               nextPageOnOverscroll: true,
               scrollDuration: const Duration(milliseconds: 500),
               scrollCurve: Curves.easeInOut,
@@ -476,7 +507,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
           style: Theme.of(context).textTheme.titleLarge,
         ),
         message: Text(
-          error.toString(),
+          failure ?? S.of(context).checkNetworkOrRetry,
           style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -491,13 +522,13 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
               label: Text(S.of(context).retry),
             ),
             if (denied) readerButton(),
-            if (reader) TextButton(onPressed: notifier.refresh, child: const Text('Muat langsung')),
+            if (reader) TextButton(onPressed: notifier.refresh, child: Text(id ? 'Muat langsung' : 'Load directly')),
           ],
         ),
       ),
-      emptyBuilder: (context) => AsyncStateView(
+      emptyBuilder: (context) => hidden || worksState.failedPage != null ? const SizedBox.shrink() : AsyncStateView(
         icon: Icon(
-          worksState.safetyMode == AsmrSafetyMode.sfw
+          filter == CatalogFilter.sfw
               ? Icons.eco_outlined
               : Icons.audiotrack,
           size: 64,
@@ -508,8 +539,10 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
           style: Theme.of(context).textTheme.titleLarge,
         ),
         message: Text(
-          worksState.safetyMode == AsmrSafetyMode.sfw
-              ? 'Tidak ada karya dengan metadata SFW yang terverifikasi pada halaman ini.'
+          filter != CatalogFilter.all
+              ? id
+                  ? 'Tidak ada karya dengan rating ${filter.name.toUpperCase()} yang jelas di halaman ini.'
+                  : 'No works with a confirmed ${filter.name.toUpperCase()} rating on this page.'
               : S.of(context).checkNetworkOrRetry,
           style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,

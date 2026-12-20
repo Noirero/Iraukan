@@ -348,10 +348,12 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
         if (available.isEmpty) {
           throw StateError('ASMR+18 catalog categories are unavailable');
         }
-        active = [
-          for (var i = 0; i < pages.length; i++)
-            if (pages[i]?.hasMore == true) active[i],
-        ];
+        if (available.length == pages.length) {
+          active = [
+            for (var i = 0; i < pages.length; i++)
+              if (pages[i]?.hasMore == true) active[i],
+          ];
+        }
         final items = available.expand((page) => page.items).toList();
         return SourceSearchPage(
           items: items,

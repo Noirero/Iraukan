@@ -479,7 +479,6 @@ class JapaneseAsmrGatewayParser {
         id: SourceHtmlParser.stableNegativeId('japaneseasmr:$localId'),
         title: title.isEmpty ? (canonical ?? numericId) : title,
         name: circle,
-        age: 'R18',
         release: release,
         vas: voices.isEmpty ? null : voices,
         images: cover == null ? null : <String>[cover],
@@ -531,7 +530,6 @@ class JapaneseAsmrLastKnownGood {
         id: SourceHtmlParser.stableNegativeId('japaneseasmr:${entry.rj}'),
         title: entry.title,
         name: circle,
-        age: 'R18',
         release: _releaseFromCode(entry.releaseCode),
         vas: voices.isEmpty ? null : voices,
         images: <String>[entry.coverUrl],
@@ -650,7 +648,13 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
     }
 
     try {
-      final live = await _liveCatalog(trimmedKeyword, logicalPage);
+      var live = await _liveCatalog(trimmedKeyword, logicalPage);
+      final alternate = SourceHtmlParser.canonicalMatchKey(trimmedKeyword);
+      if (logicalPage == 1 && live.items.isEmpty && !live.hasMore &&
+          alternate != null && alternate != trimmedKeyword &&
+          SourceHtmlParser.rjQuery(trimmedKeyword) != null) {
+        live = await _liveCatalog(alternate, logicalPage);
+      }
       final items = live.items.take(pageSize).toList();
       return SourceSearchPage(
         items: items,
@@ -658,7 +662,9 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
         hasMore: live.hasMore,
       );
     } catch (_) {
-      return _searchLastKnownGood(keyword: trimmedKeyword, page: logicalPage, pageSize: pageSize);
+      final cached = _searchLastKnownGood(keyword: trimmedKeyword, page: logicalPage, pageSize: pageSize);
+      if (cached.items.isEmpty) rethrow;
+      return cached;
     }
   }
 
@@ -692,7 +698,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
     final url = _catalogUrl(keyword, page);
     try {
       final direct = _directCatalog(await _getHtml(url), Uri.parse(url), page);
-      if (direct.items.isNotEmpty) return direct;
+      if (direct.items.isNotEmpty || keyword.isNotEmpty) return direct;
     } catch (error) {
       if (keyword.isEmpty) reportCatalogFailure(kind, page, error);
     }
@@ -709,8 +715,28 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
     }, catalogPage: keyword.isEmpty ? page : null);
   }
 
+  String? _rating(dom.Element card, Uri base) {
+    final ratings = <String>{};
+    for (final link in card.querySelectorAll('a[rel~="category"][href]')) {
+      final uri = base.resolve(link.attributes['href']!);
+      if (playerSourceFor(uri) != kind) continue;
+      switch (uri.path) {
+        case '/category/rating/sfw/':
+          ratings.add('general');
+        case '/category/rating/r-15/':
+          ratings.add('R15');
+        case '/category/rating/maniax/' || '/category/rating/extreme/':
+          ratings.add('R18');
+      }
+    }
+    return ratings.length == 1 ? ratings.single : null;
+  }
+
   SourceSearchPage _directCatalog(String html, Uri base, int page) {
     final document = parser.parse(html);
+    if (base.hasQuery && document.body?.classes.contains('search-no-results') == true) {
+      return const SourceSearchPage(items: [], totalCount: 0, hasMore: false);
+    }
     final items = <SourceWorkCandidate>[];
     final archive = document.querySelectorAll('.site-archive-post');
     for (final card in archive.isEmpty ? document.querySelectorAll('article') : archive) {
@@ -744,7 +770,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
             id: SourceHtmlParser.stableNegativeId('japaneseasmr:$localId'),
             title: title.isEmpty ? localId : title,
             name: circle,
-            age: 'R18',
+            age: _rating(card, base),
             release: metadata._release,
             vas: metadata._metadata('').vas,
             images: cover == null ? null : [cover],
@@ -754,6 +780,7 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
         ),
       );
     }
+    if (items.isEmpty) throw const FormatException('Unrecognized JapaneseASMR page');
     return SourceSearchPage(
       items: items,
       totalCount: items.length,
@@ -768,8 +795,13 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
   }) {
     final normalizedKeyword = keyword.trim().toLowerCase();
     var items = JapaneseAsmrLastKnownGood.candidates();
+    final code = SourceHtmlParser.rjQuery(keyword);
     if (normalizedKeyword.isNotEmpty) {
       items = items.where((candidate) {
+        if (code != null) {
+          return SourceHtmlParser.canonicalMatchKey(candidate.ref.canonicalId) ==
+              SourceHtmlParser.canonicalMatchKey(code);
+        }
         final haystack = <String>[
           candidate.work.title,
           candidate.work.name ?? '',

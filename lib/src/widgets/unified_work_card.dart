@@ -23,7 +23,7 @@ class UnifiedWorkCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final bundle = UnifiedSourceRegistry.instance.bundleForWork(work);
+    final bundle = UnifiedSourceRegistry.instance.catalogBundle(work);
     if (bundle == null) return const SizedBox.shrink();
     final auth = ref.watch(
       authProvider.select(
@@ -135,19 +135,15 @@ class _GridWorkCard extends StatelessWidget {
                     Positioned(
                       left: compact ? 7 : 10,
                       top: compact ? 7 : 10,
-                      child: _ArtworkIdBadge(
-                        label: work.sourceId?.isNotEmpty == true
-                            ? work.sourceId!
-                            : work.displayId,
-                        compact: compact,
-                      ),
-                    ),
-                    Positioned(
-                      top: compact ? 7 : 10,
                       right: compact ? 7 : 10,
-                      child: _CapabilityBadge(
-                        bundle: bundle,
-                        compact: compact,
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        spacing: 4,
+                        runSpacing: 4,
+                        children: [
+                          _ArtworkIdBadge(label: work.displayId, compact: compact),
+                          _CapabilityBadge(bundle: bundle, compact: compact),
+                        ],
                       ),
                     ),
                     if (work.duration != null && work.duration! > 0)
@@ -381,6 +377,7 @@ class _Info extends StatelessWidget {
     final scheme = theme.colorScheme;
     final textTheme = theme.textTheme;
     final hasCircle = work.name?.trim().isNotEmpty == true;
+    final id = Localizations.localeOf(context).languageCode == 'id';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -422,8 +419,9 @@ class _Info extends StatelessWidget {
             Expanded(
               child: Text(
                 bundle.canPlay
-                    ? '${bundle.sources.length} sumber tersedia untuk karya ini'
-                    : 'Tersedia sebagai sumber unduhan',
+                    ? (id ? '${bundle.sources.length} sumber tersedia untuk karya ini'
+                        : '${bundle.sources.length} available ${bundle.sources.length == 1 ? 'source' : 'sources'}')
+                    : (id ? 'Tersedia sebagai sumber unduhan' : 'Download only'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: textTheme.labelSmall?.copyWith(
@@ -491,7 +489,7 @@ class _SourceChip extends StatelessWidget {
                 : scheme.onSecondaryContainer,
           ),
           const SizedBox(width: 3),
-          Text(
+          Flexible(child: Text(
             source.label,
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
                   fontSize: compact ? 9 : null,
@@ -500,7 +498,7 @@ class _SourceChip extends StatelessWidget {
                       ? scheme.onPrimaryContainer
                       : scheme.onSecondaryContainer,
                 ),
-          ),
+          )),
         ],
       ),
     );
@@ -518,6 +516,7 @@ class _CapabilityBadge extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final canPlay = bundle.canPlay;
+    final id = Localizations.localeOf(context).languageCode == 'id';
     return DecoratedBox(
       decoration: BoxDecoration(
         color: scheme.surface.withValues(alpha: 0.88),
@@ -548,18 +547,20 @@ class _CapabilityBadge extends StatelessWidget {
               color: canPlay ? scheme.primary : scheme.secondary,
             ),
             const SizedBox(width: 3),
-            Text(
+            Flexible(child: Text(
               canPlay
                   ? (bundle.sources.length > 1
-                      ? '${bundle.sources.length} sumber'
-                      : 'Putar')
-                  : 'Unduh',
+                      ? '${bundle.sources.length} ${id ? 'sumber' : 'sources'}'
+                      : id ? 'Putar' : 'Play')
+                  : id ? 'Unduh' : 'Download',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: theme.textTheme.labelSmall?.copyWith(
                 fontSize: compact ? 9 : null,
                 fontWeight: FontWeight.w800,
                 color: scheme.onSurface,
               ),
-            ),
+            )),
           ],
         ),
       ),
