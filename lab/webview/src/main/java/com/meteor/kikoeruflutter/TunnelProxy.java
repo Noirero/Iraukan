@@ -48,6 +48,8 @@ final class TunnelProxy {
         generation++;
         bound = null;
         for (Socket socket : sockets) {
+            // Abort live transfers rather than queuing a FIN behind unacknowledged data.
+            try { socket.setSoLinger(true, 0); } catch (IOException ignored) {}
             close(socket);
             if (!socket.isClosed()) throw new IllegalStateException("socket_close");
         }

@@ -295,6 +295,7 @@ public final class Lab extends Activity {
         require(verified(true) == null, "off");
         connect(ids[0]);
         require(verified(false) == null, "proxy_mode");
+        log("PASS off_and_non_direct_gate");
         phase = "isolation";
         open("other", false);
         stopPage();
@@ -346,7 +347,7 @@ public final class Lab extends Activity {
                     // The observer has taken the peer down while the page was active.
                     worker(() -> { vpn.check(); return null; });
                     require(verified(true) == null, "failed_probe");
-                    stopPage();
+                    await(() -> closed, "loss_callback");
                     break;
                 case "revoke":
                     require(VpnService.prepare(this) != null, "permission");
@@ -355,6 +356,7 @@ public final class Lab extends Activity {
                     break;
                 default:
                     stopPage();
+                    if ("switch".equals(step)) barrier("before_switch");
                     if ("off".equals(step)) {
                         worker(() -> { vpn.off(); return null; });
                         require(verified(true) == null, "off");
