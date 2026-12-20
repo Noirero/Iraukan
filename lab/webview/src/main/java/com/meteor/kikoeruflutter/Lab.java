@@ -144,7 +144,7 @@ public final class Lab extends Activity {
         settings.setSupportMultipleWindows(true);
         // Exercise the refusal callback even for a script-generated popup.
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
-        settings.setJavaScriptEnabled(true);
+        settings.setJavaScriptEnabled(!"nojs".equals(path));
         settings.setDomStorageEnabled(true);
         view.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onCreateWindow(WebView source, boolean dialog, boolean gesture, Message result) {
@@ -328,7 +328,7 @@ public final class Lab extends Activity {
         stopPage();
         log("PASS domain_back_popup_scheme_attachment_external_block");
 
-        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "off", "revoke"}) {
+        for (String step : new String[]{"nojs", "close", "rotation", "background", "switch", "reconnect", "loss", "off", "revoke"}) {
             phase = step;
             open(step, true);
             barrier(step);
@@ -367,7 +367,7 @@ public final class Lab extends Activity {
             require(proxy.blocked() && closed, "active_after_transition");
             barrier("end_" + step);
             if ("off".equals(step) || "loss".equals(step)) connect(ids[1]);
-            log("PASS " + step);
+            log("PASS local_shutdown_" + step);
         }
     }
 }

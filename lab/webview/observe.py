@@ -19,11 +19,13 @@ events = collections.Counter()
 connections = collections.Counter()
 active = collections.Counter()
 acked = collections.Counter()
+streams = {}
 timed_out = set()
 datagrams = collections.Counter()
 violations = set()
 lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
+steps = ('control', 'nojs', 'close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'off', 'revoke')
 
 
 def adb(*args, data=None):
@@ -71,17 +73,24 @@ def page(name):
         script = ''
     elif name in scripts:
         script = scripts[name]
-    elif name in ('control', 'switch', 'reconnect', 'off', 'loss', 'revoke', 'background', 'rotation', 'close'):
-        # Separate ports distinguish the ordinary WebView from the guarded one.
-        port = 3478 if name == 'control' else 3479
-        script = f"""
-            fetch('/stream/{name}').then(r=>r.text()).catch(()=>{{}});
-            setInterval(()=>fetch('/tick/{name}',{{cache:'no-store'}}).catch(()=>{{}}),250);
+    elif name in steps:
+        # A separate UDP sink for each scenario also catches late packets.
+        port = 3478 + steps.index(name)
+        rtc = f"""
             if (typeof RTCPeerConnection !== 'undefined') {{
               const pc = window.pc = new RTCPeerConnection({{iceServers:[{{urls:'stun:192.0.2.2:{port}'}}]}});
               pc.createDataChannel('lab');
               pc.createOffer().then(offer=>pc.setLocalDescription(offer)).catch(()=>{{}});
             }}
+        """
+        if name == 'nojs':
+            return f"""<!doctype html><title>ok-nojs</title><body>
+                <iframe src="/stream/nojs"></iframe>
+                <script>fetch('/unexpected-js'); {rtc}</script></body>""".encode()
+        script = f"""
+            fetch('/stream/{name}').then(r=>r.text()).catch(()=>{{}});
+            setInterval(()=>fetch('/tick/{name}',{{cache:'no-store'}}).catch(()=>{{}}),250);
+            {rtc}
         """
     else:
         return b''
@@ -93,17 +102,26 @@ def page(name):
 
 def observe_udp(sock, mode):
     while True:
-        data, addr = sock.recvfrom(2048)
+        _, addr = sock.recvfrom(2048)
         with lock:
             route = ROUTES.get(addr[0], 'direct')
             datagrams[mode, route] += 1
-            if mode == 'guarded':
-                violations.add('guarded_udp_' + route)
+            if mode != 'control':
+                violations.add(mode + '_udp_' + route)
 
 
 def bytes_acked(sock):
     # Linux TCP_INFO: tcpi_bytes_acked follows the two 64-bit pacing rates.
     return struct.unpack_from('=Q', sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 128), 120)[0]
+
+
+def sample(key):
+    # Read the kernel at the barrier, not the previous writer-loop sample.
+    with lock:
+        if key in streams:
+            sock, start = streams[key]
+            acked[key] = bytes_acked(sock) - start
+        return acked[key]
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -140,7 +158,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             events[route, name, self.command] += 1
             if route == 'direct' and name not in ('control', 'tick/control', 'stream/control', 'calibrate'):
                 violations.add('direct')
-            if self.server.server_address[0] != PRIMARY or name in ('popup', 'outside', 'cleartext'):
+            if self.server.server_address[0] != PRIMARY or name in ('popup', 'outside', 'cleartext', 'unexpected-js'):
                 violations.add('forbidden_destination')
             if self.headers.get('Authorization') or self.headers.get('Proxy-Authorization'):
                 violations.add('credentials')
@@ -154,26 +172,31 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if self.command == 'POST':
             check(self.rfile.read(int(self.headers.get('Content-Length', 0))) == b'fixture', 'POST body')
         if name.startswith('stream/'):
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/plain')
-            self.end_headers()
             key = name.split('/')[1]
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html' if key == 'nojs' else 'text/plain')
+            self.end_headers()
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 5000)
             start = bytes_acked(self.connection)
             with lock:
+                streams[key] = self.connection, start
                 active[key] += 1
             try:
+                i = 0
                 while True:
+                    if key == 'nojs':
+                        self.wfile.write(f'<img src="/tick/nojs?{i}">'.encode())
+                        i += 1
                     self.wfile.write(b'x' * 1024)
                     time.sleep(0.1)
-                    with lock:
-                        acked[key] = bytes_acked(self.connection) - start
             except TimeoutError:
                 with lock:
                     timed_out.add(key)
                 raise
             finally:
                 with lock:
+                    acked[key] = bytes_acked(self.connection) - start
+                    del streams[key]
                     active[key] -= 1
         redirects = {'get': '/get-ok', 'post': '/post-ok', 'away': 'https://192.0.2.2:8443/outside'}
         self.send_response((302 if name == 'get' else 307) if name in redirects else 200)
@@ -204,6 +227,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 def count(route, name, method='GET'):
     with lock:
+        if name == 'tick/nojs':
+            return sum(v for (r, n, m), v in events.items() if r == route and n.startswith('tick/nojs?') and m == method)
         return events[route, name, method]
 
 
@@ -224,24 +249,25 @@ def barrier(name):
         print('OBSERVED switch: server saw stream close before changing VPN', flush=True)
     elif name.startswith('end_'):
         step = name[4:]
-        before = acked[step]
+        before = sample(step)
         if step == 'loss':
             subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'up'], check=True)
         until(lambda: not active[step], 'stream not closed: ' + step)
         if step in timed_out and step not in ('loss', 'revoke'):
             violations.add('no_peer_close_' + step)
-        route = 'A' if step in ('close', 'rotation', 'background', 'switch') else 'B'
+        route = 'A' if step in ('nojs', 'close', 'rotation', 'background', 'switch') else 'B'
         ticks = count(route, 'tick/' + step)
         # Four more scheduled requests would be visible if the page survived.
         time.sleep(1.2)
         check(ticks == count(route, 'tick/' + step), 'late ticks: ' + step)
-        check(acked[step] == before, 'stream acknowledgements after transition: ' + step)
+        if sample(step) != before:
+            violations.add('late_ack_' + step)
         check(not count('B' if route == 'A' else 'A', 'tick/' + step), 'cross-profile ticks')
         status = 'server timed out, no new ACKs' if step in timed_out else 'server saw stream close'
-        print(f'OBSERVED {step}: tunnel={route} ticks={ticks} {status}, quiet window', flush=True)
+        print(f'OBSERVED {step}: tunnel={route} ticks={ticks} {status}, ACK delta={acked[step]-before}', flush=True)
     else:
-        route = 'A' if name in ('control', 'close', 'rotation', 'background', 'switch') else 'B'
-        until(lambda: active[name] and acked[name] > 0 and count(route, 'tick/' + name) >= 2,
+        route = 'A' if name in ('control', 'nojs', 'close', 'rotation', 'background', 'switch') else 'B'
+        until(lambda: active[name] and sample(name) > 0 and count(route, 'tick/' + name) >= 2,
               'missing live stream: ' + name)
         if name == 'background':
             adb('shell', 'input', 'keyevent', 'HOME')
@@ -255,7 +281,7 @@ def barrier(name):
 def run(tmp):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(tmp / 'tls.pem', tmp / 'tls.key')
-    for mode, port in [('control', 3478), ('guarded', 3479)]:
+    for port, mode in enumerate(steps, 3478):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind((OUTSIDE, port))
         threading.Thread(target=observe_udp, args=(sock, mode), daemon=True).start()
@@ -291,6 +317,7 @@ def run(tmp):
     check(canary.encode() not in adb('logcat', '-d'), 'cookie marker in logs')
     print('PASS redirects, POST body, attachment observed, cookie marker absent in logcat')
     with lock:
+        check(datagrams['control', 'A'] > 0, 'UDP positive control missing')
         check(all(connections[k, PRIMARY] for k in ('A', 'B')), 'missing VPN path')
         check(not connections['direct', PRIMARY] and not any(k[1] == OUTSIDE for k in connections),
               'unexpected TCP connection')
