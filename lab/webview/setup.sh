@@ -58,15 +58,19 @@ image='system-images;android-36;google_apis;x86_64'
 sdkmanager 'platforms;android-35' 'build-tools;35.0.0' emulator "$image" > "$tmp/sdk.log" ||
     { tail -c 900 "$tmp/sdk.log"; exit 1; }
 command -v emulator
+export ANDROID_AVD_HOME="$tmp/avd"
+mkdir "$ANDROID_AVD_HOME"
 echo no | avdmanager create avd -n lab -k "$image" --device pixel_6
+emulator -list-avds | grep -Fx lab
 emulator -avd lab -no-window -no-boot-anim -no-snapshot -no-audio \
     -gpu swiftshader -accel on -cores 2 > "$tmp/emulator.log" 2>&1 &
 emu=$!
+trap 'tail -20 "$tmp/emulator.log"' ERR
 curl --fail --silent --show-error -L https://services.gradle.org/distributions/gradle-8.14.3-bin.zip -o "$tmp/g.zip"
 echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  $tmp/g.zip" | sha256sum -c -
 unzip -q "$tmp/g.zip" -d "$tmp"
 "$tmp/gradle-8.14.3/bin/gradle" --no-daemon --console=plain assembleDebug
-kill -0 "$emu" || { tail -20 "$tmp/emulator.log"; exit 1; }
+kill -0 "$emu"
 timeout 180 adb wait-for-device
 timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
 adb shell input keyevent 82
