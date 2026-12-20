@@ -19,9 +19,10 @@ jobs:
       - name: Set up a throwaway Android device and WireGuard peer
         run: bash setup.sh
       - name: Run the synthetic traffic experiment
+        id: traffic
         run: timeout 420 python3 observe.py
       - name: Check emulator underlay independently
-        if: always()
+        if: always() && steps.traffic.outcome != 'skipped'
         run: |
           adb emu kill
           timeout 30 adb wait-for-disconnect
