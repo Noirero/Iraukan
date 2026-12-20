@@ -233,8 +233,11 @@ jobs:
           grep -F "package: name='com.noirero.hiraukan.beta' versionCode='$((code + 2000))'" "$RUNNER_TEMP/badging"
           grep -Fx "application-label:'Hiraukan Beta'" "$RUNNER_TEMP/badging"
           grep -Ex "native-code: 'arm64-v8a' *" "$RUNNER_TEMP/badging"
-          "$tools/apksigner" verify --print-certs "$apk" |
-            grep -Fx 'Signer #1 certificate SHA-256 digest: c078bbb5af0d981625e1f05b52e0618c1111002c4ff2b2f11dc08a7bab702505'
+          # Build tools use both "Signer #1" and "V2 Signer:" prefixes.
+          certs="$("$tools/apksigner" verify --print-certs "$apk" |
+            sed -n 's/^.*certificate SHA-256 digest: //p' | sort -u)"
+          echo "Signing certificate SHA-256: $certs"
+          test "$certs" = c078bbb5af0d981625e1f05b52e0618c1111002c4ff2b2f11dc08a7bab702505
           stat -c '%s bytes' "$apk"
           (( $(stat -c %s "$apk") <= 95 * 1024 * 1024 ))
           sha256sum "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
