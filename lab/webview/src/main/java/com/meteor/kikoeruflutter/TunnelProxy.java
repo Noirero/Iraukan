@@ -14,15 +14,14 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Lab only: opaque TLS, one literal destination, no DNS or alternate route. */
+/** Lab only: opaque TLS, exact fixture origins, VPN-scoped DNS and pinned answers. */
 final class TunnelProxy {
-    static final String HOST = "192.0.2.1";
-    static final String ORIGIN = "https://" + HOST + ":8443";
+    static final String HOST = "v4.lab.test";
+    static final String ORIGIN = "https://" + HOST + ":8446";
     private final ServerSocket server;
     private final Set<Socket> sockets = new HashSet<>();
     final AtomicInteger denied = new AtomicInteger();
     private Network bound;
-    private int port;
     private int generation;
 
     TunnelProxy() throws IOException {
@@ -40,9 +39,8 @@ final class TunnelProxy {
 
     synchronized boolean blocked() { return bound == null && sockets.isEmpty(); }
 
-    synchronized void allow(Network network, boolean scriptless) {
+    synchronized void allow(Network network) {
         if (network == null || bound != null) throw new IllegalStateException();
-        port = scriptless ? 8446 : 8443;
         bound = network;
     }
 
@@ -68,12 +66,11 @@ final class TunnelProxy {
             return;
         }
         int lease = generation;
-        int target = port;
         sockets.add(client);
-        new Thread(() -> connect(client, lease, target), "lab-tunnel").start();
+        new Thread(() -> connect(client, lease), "lab-tunnel").start();
     }
 
-    private void connect(Socket client, int lease, int target) {
+    private void connect(Socket client, int lease) {
         Socket remote = null;
         try {
             client.setSoTimeout(10000);
@@ -86,17 +83,29 @@ final class TunnelProxy {
                 header.write(b);
                 last = (last << 8) | b;
             }
-            if (!header.toString("US-ASCII").startsWith("CONNECT " + HOST + ":" + target + " HTTP/1.1\r\n")) {
-                denied.incrementAndGet();
+            String first = header.toString("US-ASCII").split("\r\n", 2)[0];
+            if (!first.matches("CONNECT (v[46]|t[46]-[a-z]+-[0-9]{1,5})\\.lab\\.test:8446 HTTP/1\\.1")) {
+                if (first.startsWith("CONNECT blocked4.lab.test:8446 ")) denied.getAndUpdate(x -> x | 1);
+                if (first.startsWith("CONNECT blocked6.lab.test:8446 ")) denied.getAndUpdate(x -> x | 2);
                 client.getOutputStream().write("HTTP/1.1 403 Denied\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                 return;
             }
+            String host = first.substring(8, first.indexOf(':'));
+            Network network;
             synchronized (this) {
                 if (bound == null || lease != generation) return;
-                remote = bound.getSocketFactory().createSocket();
+                network = bound;
+            }
+            // Do not hold the shutdown lock across DNS. A stale response cannot open a socket.
+            InetAddress address = network.getByName(host);
+            String pin = host.charAt(1) == '6' ? "2001:db8:99::1" : "192.0.2.1";
+            if (!address.equals(InetAddress.getByName(pin))) throw new IOException();
+            synchronized (this) {
+                if (bound != network || lease != generation) return;
+                remote = network.getSocketFactory().createSocket();
                 sockets.add(remote);
             }
-            remote.connect(new InetSocketAddress(InetAddress.getByName(HOST), target), 5000);
+            remote.connect(new InetSocketAddress(address, 8446), 5000);
             client.setSoTimeout(0);
             client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             Socket upstream = remote;

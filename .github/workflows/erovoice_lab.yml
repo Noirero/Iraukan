@@ -20,12 +20,30 @@ jobs:
         run: bash setup.sh
       - name: Run the synthetic traffic experiment
         run: timeout 420 python3 observe.py
+      - name: Check emulator underlay independently
+        if: always()
+        run: |
+          adb emu kill
+          timeout 30 adb wait-for-disconnect
+          python3 -c 'from observe import check_capture; check_capture()'
       - name: Remove local lab state
         if: always()
         run: |
           adb emu kill || true
+          pidfile="$RUNNER_TEMP/webview-lab/dns.pid"
+          if [[ -f "$pidfile" ]]; then
+            pid=$(cat "$pidfile")
+            if [[ "$pid" =~ ^[0-9]+$ ]] && grep -aq 'dns.py' "/proc/$pid/cmdline"; then
+              kill "$pid"
+            fi
+          fi
           sudo ip link del wg-lab || true
-          sudo ip addr del 192.0.2.1/32 dev lo || true
-          sudo ip addr del 192.0.2.2/32 dev lo || true
-          du -sh build "$RUNNER_TEMP/webview-lab" "$HOME/.android/avd" || true
+          for ip in 192.0.2.1 192.0.2.2 192.0.2.53 192.0.2.54; do
+            sudo ip addr del "$ip/32" dev lo || true
+          done
+          for ip in 2001:db8:99::1 2001:db8:99::2; do
+            sudo ip -6 addr del "$ip/128" dev lo || true
+          done
+          du -sh build "$RUNNER_TEMP/webview-lab" || true
           rm -rf -- "$RUNNER_TEMP/webview-lab" build src/main/res/raw
+          test ! -e "$RUNNER_TEMP/webview-lab" && test ! -e build && test ! -e src/main/res/raw

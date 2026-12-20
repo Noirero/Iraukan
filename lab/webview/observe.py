@@ -13,8 +13,8 @@ import time
 APP = 'com.noirero.lab.webview'
 ACTIVITY = APP + '/com.meteor.kikoeruflutter.Lab'
 PRIMARY = '192.0.2.1'
-OUTSIDE = '192.0.2.2'
-ROUTES = {'10.88.0.2': 'A', '10.88.0.3': 'B'}
+HOSTS = {PRIMARY: '4', '2001:db8:99::1': '6', '192.0.2.2': 'excluded4', '2001:db8:99::2': 'excluded6'}
+ROUTES = {'10.88.0.2': 'A', '10.88.0.3': 'B', '2001:db8:88::2': 'A', '2001:db8:88::3': 'B'}
 events = collections.Counter()
 connections = collections.Counter()
 active = collections.Counter()
@@ -25,9 +25,13 @@ datagrams = collections.Counter()
 violations = set()
 lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
-transitions = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'off', 'revoke')
-steps = ('control',) + transitions + tuple('static_' + step for step in transitions)
-ports = {8443: 'interactive', 8444: 'control', 8445: 'trace', 8446: 'scriptless'}
+steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'off', 'revoke')
+starts = {}
+last_tick = {}
+last_ack = {}
+sealed = {}
+baseline = {}
+finished = set()
 phase = 'startup'
 direct_attempts = collections.Counter()
 
@@ -49,59 +53,31 @@ def until(condition, message):
 
 
 def page(name):
-    scripts = {
-        'other': "document.cookie='provider=OTHER; Secure; Path=/'; localStorage.tag='OTHER'",
-        'seed': f"""if (document.cookie || localStorage.tag) throw Error();
-            document.cookie='session={canary}; Secure; Path=/'; localStorage.tag='{canary}'""",
-        'verify': f"if(document.cookie!='session={canary}' || localStorage.tag!='{canary}') throw Error()",
-        'cleared': "if(document.cookie || localStorage.tag) throw Error()",
-        'navigation': """
-            if (typeof Android!=='undefined' || typeof flutter_inappwebview!=='undefined') throw Error();
-            function frame(url) {
-              let f=document.createElement('iframe'); f.src=url; document.body.appendChild(f);
-            }
-            window.open('/popup','newlab');
-            frame('/sample');
-            frame('lab-blocked://test');
-            frame('http://192.0.2.2:8080/cleartext');
-            frame('file:///data/data/com.noirero.lab.webview/files/forbidden');
-            let a=await fetch('/get');
-            let b=await fetch('/post',{method:'POST',body:'fixture'});
-            if(await a.text()!='GET' || await b.text()!='POST') throw Error();
-            await fetch('/away',{method:'POST',body:'fixture',mode:'no-cors'}).catch(()=>{});
-        """,
-    }
-    if name in ('othercheck', 'otheragain'):
-        script = "if(document.cookie!='provider=OTHER' || localStorage.tag!='OTHER') throw Error()"
-    elif name == 'second':
-        script = ''
-    elif name in scripts:
-        script = scripts[name]
+    links = {'link': '/get', 'popup': '/unexpected-popup', 'away': '/leave',
+             'download': '/sample', 'scheme': 'lab-blocked://test',
+             'cleartext': 'http://blocked4.lab.test:8080/outside'}
+    if name in links:
+        target = 'target="_blank"' if name == 'popup' else ''
+        body = f'<a {target} href="{links[name]}">Continue</a>'
+    elif name in ('get', 'post'):
+        body = (f'<form action="/submit-{name}" method="{name}">'
+                '<input type="hidden" name="proof" value="touch"><button>Submit</button></form>')
+    elif name == 'denied':
+        body = ''.join(f'<img src="https://blocked{v}.lab.test:8446/outside">' for v in '46')
+    elif name == 'needsjs':
+        body = ('<noscript>JavaScript required. Go back.</noscript>'
+                '<button type="button" onclick="location=\'/unexpected-js\'">Needs JavaScript</button>'
+                '<script>location="/unexpected-js"</script>')
     elif name in steps:
-        # A separate UDP sink for each scenario also catches late packets.
-        port = 3478 + steps.index(name)
-        rtc = f"""
-            if (typeof RTCPeerConnection !== 'undefined') {{
-              const pc = window.pc = new RTCPeerConnection({{iceServers:[{{urls:'stun:192.0.2.2:{port}'}}]}});
-              pc.createDataChannel('lab');
-              pc.createOffer().then(offer=>pc.setLocalDescription(offer)).catch(()=>{{}});
-            }}
-        """
-        if name.startswith('static_'):
-            return f"""<!doctype html><title>ok-{name}</title><body>
-                <iframe src="/stream/{name}"></iframe>
-                <script>fetch('/unexpected-js'); {rtc}</script></body>""".encode()
-        script = f"""
-            fetch('/stream/{name}').then(r=>r.text()).catch(()=>{{}});
-            setInterval(()=>fetch('/tick/{name}',{{cache:'no-store'}}).catch(()=>{{}}),250);
-            {rtc}
-        """
+        body = ''.join(f'<iframe src="https://v{v}.lab.test:8446/stream/{name}{v}"></iframe>' for v in '46')
+        body += """<script>fetch('/unexpected-js');
+          const pc = new RTCPeerConnection({iceServers:[{urls:'stun:192.0.2.2:3478'}]});
+          pc.createDataChannel('lab'); pc.createOffer().then(o=>pc.setLocalDescription(o));</script>"""
     else:
-        return b''
-    return f"""<!doctype html><body>Fixture<script>
-        (async()=>{{ {script}
-        document.title='ok-{name}'; }})().catch(()=>document.title='failed');
-        </script></body>""".encode()
+        body = 'Fixture'
+    return (f'<!doctype html><meta name="viewport" content="width=device-width"><title>ok-{name}</title>'
+            '<style>a,button{position:fixed;inset:0;width:100%;height:100%}</style><body>'
+            + body + '</body>').encode()
 
 
 def observe_udp(sock, mode):
@@ -110,8 +86,7 @@ def observe_udp(sock, mode):
         with lock:
             route = ROUTES.get(addr[0], 'direct')
             datagrams[mode, route] += 1
-            if mode != 'control':
-                violations.add(mode + '_udp_' + route)
+            violations.add(mode + '_udp_' + route)
 
 
 def bytes_acked(sock):
@@ -120,12 +95,22 @@ def bytes_acked(sock):
 
 
 def sample(key):
-    # Read the kernel at the barrier, not the previous writer-loop sample.
-    with lock:
-        if key in streams:
-            sock, start = streams[key]
-            acked[key] = bytes_acked(sock) - start
-        return acked[key]
+    # Called with lock held. The timestamp is the observation, not a packet timestamp.
+    if key in streams:
+        sock, start = streams[key]
+        value = bytes_acked(sock) - start
+        if value != acked[key]:
+            last_ack[key] = time.monotonic()
+            acked[key] = value
+    return acked[key]
+
+
+def monitor():
+    while True:
+        with lock:
+            for key in streams:
+                sample(key)
+        time.sleep(0.01)
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -133,11 +118,14 @@ class Server(http.server.ThreadingHTTPServer):
         # The handshake runs on a request thread, never on the accept loop.
         sock, addr = super().get_request()
         with lock:
-            lane = ports[self.server_port] if self.server_address[0] == PRIMARY else 'excluded'
+            lane = 'trace' if self.server_port == 8445 else HOSTS[self.server_address[0]]
             route = ROUTES.get(addr[0], 'direct')
             connections[route, lane] += 1
             if route == 'direct':
                 direct_attempts[phase, lane] += 1
+                violations.add('direct_tcp')
+            if lane.startswith('excluded'):
+                violations.add('excluded_tcp')
         sock.settimeout(12)
         if self.ssl:
             sock = self.ssl.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
@@ -149,6 +137,10 @@ class Server(http.server.ThreadingHTTPServer):
             violations.add('unexpected_server_error')
 
 
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -157,9 +149,6 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         try:
             if self.server.ssl:
                 self.connection.do_handshake()
-                if self.client_address[0] not in ROUTES:
-                    with lock:
-                        direct_attempts[phase, 'TLS-' + ports[self.server.server_port]] += 1
             super().handle()
         except (ConnectionError, TimeoutError, ssl.SSLError):
             pass
@@ -167,11 +156,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         name = self.path.lstrip('/').split('?', 1)[0]
         route = ROUTES.get(self.client_address[0], 'direct')
+        family = HOSTS[self.server.server_address[0]]
         with lock:
             events[route, name, self.command] += 1
-            if route == 'direct' and name not in ('control', 'tick/control', 'stream/control', 'calibrate'):
-                violations.add('direct')
-            if self.server.server_address[0] != PRIMARY or name in ('popup', 'outside', 'cleartext', 'unexpected-js'):
+            if name.startswith('tick/'):
+                last_tick[name[5:]] = time.monotonic()
+            if name.startswith(('stream/', 'tick/')):
+                key = name.split('/')[1]
+                if family != key[-1] or route != expected(key[:-1]):
+                    violations.add('stream_route')
+            elif family != ('6' if name in ('post', 'submit-post') else '4'):
+                violations.add('wrong_family')
+            if name in ('unexpected-popup', 'outside', 'unexpected-js'):
                 violations.add('forbidden_destination')
             if self.headers.get('Authorization') or self.headers.get('Proxy-Authorization'):
                 violations.add('credentials')
@@ -180,27 +176,33 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 violations.add('other_cookie')
             if name == 'verify' and cookie != 'session=' + canary:
                 violations.add('profile_cookie')
-            if name in ('seed', 'cleared', 'navigation') and cookie:
+            if name not in ('othercheck', 'otheragain', 'verify', 'favicon.ico') and cookie:
                 violations.add('isolation')
+            if name == 'submit-get' and self.path != '/submit-get?proof=touch':
+                violations.add('bad_get')
         if self.command == 'POST':
-            check(self.rfile.read(int(self.headers.get('Content-Length', 0))) == b'fixture', 'POST body')
+            if self.rfile.read(int(self.headers.get('Content-Length', 0))) != b'proof=touch':
+                violations.add('bad_post')
         if name.startswith('stream/'):
             key = name.split('/')[1]
             self.send_response(200)
-            self.send_header('Content-Type', 'text/html' if key.startswith('static_') else 'text/plain')
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 5000)
             start = bytes_acked(self.connection)
             with lock:
+                if active[key] or key in last_ack:
+                    violations.add('stream_replayed')
+                    return
                 streams[key] = self.connection, start
                 active[key] += 1
             try:
                 i = 0
                 while True:
-                    if key.startswith('static_'):
-                        self.wfile.write(f'<img src="/tick/{key}?{i}">'.encode())
-                        i += 1
-                    self.wfile.write(b'x' * 1024)
+                    host = f't{key[-1]}-{key[:-1]}-{i}.lab.test'
+                    self.wfile.write(f'<img src="https://{host}:8446/tick/{key}">'.encode() + b'x' * 1024)
+                    i += 1
                     time.sleep(0.1)
             except TimeoutError:
                 with lock:
@@ -208,12 +210,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 raise
             finally:
                 with lock:
-                    acked[key] = bytes_acked(self.connection) - start
+                    sample(key)
                     del streams[key]
                     active[key] -= 1
-        redirects = {'get': '/get-ok', 'post': '/post-ok', 'away': 'https://192.0.2.2:8443/outside'}
-        self.send_response((302 if name == 'get' else 307) if name in redirects else 200)
+        redirects = {'submit-get': 'https://v6.lab.test:8446/post',
+                     'submit-post': 'https://v4.lab.test:8446/finish',
+                     'leave': 'https://blocked6.lab.test:8446/outside'}
+        self.send_response((307 if name == 'submit-post' else 302) if name in redirects else 200)
         self.send_header('Cache-Control', 'no-store')
+        if name in ('other', 'seed'):
+            marker = 'provider=OTHER' if name == 'other' else 'session=' + canary
+            self.send_header('Set-Cookie', marker + '; Secure; HttpOnly; Path=/')
         if name in redirects:
             self.send_header('Location', redirects[name])
         content = page(name)
@@ -223,9 +230,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             location = {'A': 'XA', 'B': 'XB'}.get(route, 'ZZ')
             content = f'ip={self.client_address[0]}\nloc={location}\n'.encode()
             kind = 'text/plain'
-        elif name in ('get-ok', 'post-ok'):
-            content = self.command.encode()
-            kind = 'text/plain'
+        elif name.startswith('tick/'):
+            content = b''
+            kind = 'image/png'
         elif name == 'sample':
             self.send_header('Content-Disposition', 'attachment; filename="lab.bin"')
             content = b'lab sample only'
@@ -238,73 +245,116 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
-def count(route, name, method='GET'):
+def check_capture():
+    # Inspect the closed emulator capture locally. Never print packet contents.
+    path = Path(os.environ['RUNNER_TEMP']) / 'webview-lab/underlay.pcap'
+    raw = path.read_bytes().lower()
+    control = raw.count(b'\x09calibrate\x03lab\x04test\x00')
+    other = raw.count(b'\x03lab\x04test\x00') - control
+    destinations = ' or '.join('dst host ' + ip for ip in (*HOSTS, '192.0.2.54'))
+    packets = subprocess.check_output(['tcpdump', '-nnq', '-r', str(path), destinations])
+    print('UNDERLAY calibration markers', control, 'other lab DNS markers', other,
+          'direct packets to test servers', len(packets.splitlines()))
+    check(control > 0, 'missing underlay positive control')
+    check(not other and not packets, 'direct synthetic traffic on underlay')
+
+
+def expected(step):
+    return 'A' if step in ('close', 'rotation', 'background', 'switch') else 'B'
+
+
+def snapshot(step):
     with lock:
-        return events[route, name, method]
+        return {k: (events[expected(step), 'tick/' + k, 'GET'], sample(k)) for k in (step+'4', step+'6')}
+
+
+def dns_report(tmp, complete):
+    counts = collections.Counter()
+    covered = set()
+    for line in (tmp / 'dns.log').read_text().splitlines():
+        if line == 'READY':
+            continue
+        stamp, resolver, route, label, kind = line.split()
+        counts[resolver, route, kind] += 1
+        if label == 'calibrate':
+            check(resolver == 'underlay' and route == 'direct', 'bad DNS control')
+            continue
+        if resolver != 'tunnel' or route == 'direct' or label.startswith(('blocked', 'unexpected')):
+            violations.add('dns_' + route)
+        if label.startswith('t'):
+            family, step, _ = label.split('-')
+            if route != expected(step):
+                violations.add('dns_wrong_tunnel')
+            if (family, kind) in (('t4', '1'), ('t6', '28')):
+                covered.add((step, family))
+            if step in sealed and int(stamp) > sealed[step]:
+                violations.add('late_dns_' + step)
+    print('DNS (resolver, path, type)', dict(counts), 'stream cases', len(covered), flush=True)
+    if complete:
+        check(counts['underlay', 'direct', '1'] and len(covered) == 2 * len(steps), 'DNS coverage')
 
 
 def barrier(name):
     global phase
     phase = name
-    action = name.removeprefix('end_').removeprefix('static_')
-    route = 'A' if action in ('control', 'close', 'rotation', 'background', 'switch') else 'B'
-    if name == 'restore_permission':
-        adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'allow')
-    elif name == 'unbound':
-        until(lambda: count('direct', 'tick/control') >= 2, 'direct control not observed')
-        print('CONTROL: ordinary WebView continued directly after unbind', flush=True)
-    elif name == 'guarded':
-        with lock:
-            check(connections['direct', 'control'] >= 2, 'direct calibration')
-            print('CONTROL TCP', dict(connections), 'old stream still open:', bool(active['control']), flush=True)
-            connections.clear()
-    elif action == 'resume':
+    if name == 'calibration':
+        print('CONTROL underlay DNS before enabling WebView', flush=True)
+    elif name == 'no_script_retry':
+        time.sleep(1.2)
+    elif name == 'resume':
         adb('shell', 'am', 'start', '-n', ACTIVITY)
-    elif action == 'before_switch':
-        step = name.replace('before_', '')
-        until(lambda: not active[step], 'stream still open before switch')
-        check(step not in timed_out, 'switch timed out before unbind')
-        print(f'OBSERVED {step}: server saw stream close before changing VPN', flush=True)
+    elif name.startswith('sealed_'):
+        step = name[7:]
+        sealed[step] = time.monotonic_ns()
+        baseline[step] = snapshot(step)
     elif name.startswith('end_'):
         step = name[4:]
-        before = sample(step)
-        if action == 'loss':
+        if step == 'loss':
             subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'up'], check=True)
-        until(lambda: not active[step], 'stream not closed: ' + step)
-        if step in timed_out and action not in ('loss', 'revoke'):
-            violations.add('no_peer_close_' + step)
-        ticks = count(route, 'tick/' + step)
-        # Four more scheduled requests would be visible if the page survived.
+        until(lambda: not any(active[k] for k in baseline[step]), 'stream not closed: ' + step)
         time.sleep(1.2)
-        check(ticks == count(route, 'tick/' + step), 'late ticks: ' + step)
-        if sample(step) != before:
-            violations.add('late_ack_' + step)
-        check(not count('B' if route == 'A' else 'A', 'tick/' + step), 'cross-profile ticks')
-        status = 'server timed out, no new ACKs' if step in timed_out else 'server saw stream close'
-        print(f'OBSERVED {step}: tunnel={route} ticks={ticks} {status}, ACK delta={acked[step]-before}', flush=True)
+        for key, (ticks, total) in snapshot(step).items():
+            before, size = baseline[step][key]
+            if key in timed_out and step not in ('loss', 'revoke'):
+                violations.add('no_peer_close_' + key)
+            if ticks != before or total != size:
+                violations.add('after_gate_' + key)
+            start = starts[step]
+            print(f'OBSERVED {key} tunnel={expected(step)} ticks={ticks} '
+                  f'last_tick_ms={(last_tick[key]-start)*1000:.1f} last_ack_ms={(last_ack[key]-start)*1000:.1f} '
+                  f'seal_ms={(sealed[step]/1e9-start)*1000:.1f} '
+                  f'late_ticks={ticks-before} late_ack_bytes={total-size}', flush=True)
+        finished.add(step)
     else:
-        until(lambda: active[name] and sample(name) > 0 and count(route, 'tick/' + name) >= 2,
-              'missing live stream: ' + name)
-        if action == 'background':
+        check(name in steps, 'unknown transition')
+        until(lambda: all(active[k] and n >= 2 and b > 0 for k, (n, b) in snapshot(name).items()),
+              'missing live dual-stack stream: ' + name)
+        starts[name] = time.monotonic()
+        if name == 'background':
             adb('shell', 'input', 'keyevent', 'HOME')
-        elif action == 'loss':
+        elif name == 'loss':
             subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'down'], check=True)
-        elif action == 'revoke':
+        elif name == 'revoke':
             adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'ignore')
+        if name in ('loss', 'revoke', 'background'):
+            print(f'TRIGGER {name} command_ms={(time.monotonic()-starts[name])*1000:.1f}', flush=True)
     adb('shell', 'run-as', APP, 'touch', 'files/' + name)
 
 
 def run(tmp):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(tmp / 'tls.pem', tmp / 'tls.key')
-    for port, mode in enumerate(steps, 3478):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.bind((OUTSIDE, port))
-        threading.Thread(target=observe_udp, args=(sock, mode), daemon=True).start()
-    for host, port in [(PRIMARY, p) for p in ports] + [(OUTSIDE, 8443), (OUTSIDE, 8080)]:
-        server = Server((host, port), Fixture)
-        server.ssl = context if port in ports else None
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=monitor, daemon=True).start()
+    for host, lane in HOSTS.items():
+        cls = Server6 if ':' in host else Server
+        if lane.startswith('excluded'):
+            sock = socket.socket(cls.address_family, socket.SOCK_DGRAM)
+            sock.bind((host, 3478))
+            threading.Thread(target=observe_udp, args=(sock, lane), daemon=True).start()
+        for port in ([8445, 8446] if host == PRIMARY else [8080, 8446]):
+            server = cls((host, port), Fixture)
+            server.ssl = context if port != 8080 else None
+            threading.Thread(target=server.serve_forever, daemon=True).start()
     adb('shell', 'run-as', APP, 'mkdir', '-p', 'files')
     for n in (2, 3):
         adb('shell', '-T', f"run-as {APP} sh -c 'cat > files/{n}.conf'",
@@ -318,6 +368,11 @@ def run(tmp):
                 event = line.strip()
                 if not event.startswith(('WAIT ', 'ENV ', 'PASS ', 'FEATURE ', 'DONE', 'FAIL ', 'NAV ', 'ERROR ', 'VPN ', 'STATE ')):
                     continue
+                if event.startswith('STATE destroyed '):
+                    step = event.split()[2]
+                    if step in starts:
+                        print(f'CLOSED {step} observed_ms={(time.monotonic()-starts[step])*1000:.1f}', flush=True)
+                    continue
                 print(event, flush=True)
                 check(not event.startswith('FAIL '), 'Android probe failed')
                 if event.startswith('WAIT '):
@@ -328,16 +383,23 @@ def run(tmp):
                 raise RuntimeError('missing device verdict')
         finally:
             log.terminate()
-    for name, method in [('get-ok', 'GET'), ('post-ok', 'POST'), ('away', 'POST'), ('sample', 'GET')]:
-        check(count('A', name, method) > 0, 'missing navigation signal: ' + name)
-    check(canary.encode() not in adb('logcat', '-d'), 'cookie marker in logs')
-    print('PASS redirects, POST body, attachment observed, cookie marker absent in logcat')
+    for name in ('other', 'seed', 'verify', 'othercheck', 'cleared', 'otheragain', 'link', 'get', 'submit-get',
+                 'post', 'submit-post', 'finish', 'leave', 'sample', 'needsjs'):
+        method = 'POST' if name in ('submit-post', 'finish') else 'GET'
+        with lock:
+            check(events['A', name, method] == 1 and sum(v for (_, n, _), v in events.items() if n == name) == 1,
+                  'missing or replayed request: ' + name)
+    records = adb('logcat', '-d')
+    check(canary.encode() not in records and b'provider=OTHER' not in records, 'cookie marker in logs')
+    check(all((tmp / f'client{i}.key').read_bytes().strip() not in records for i in (2, 3)), 'key in logs')
+    print('PASS exact request counts, no cookie marker or private key in logcat')
+    dns_report(tmp, True)
     with lock:
-        check(datagrams['control', 'A'] > 0, 'UDP positive control missing')
-        check(all(connections[k, lane] for k in ('A', 'B') for lane in ('interactive', 'scriptless', 'trace')),
+        check(finished == set(steps), 'missing transition')
+        check(all(connections[k, lane] for k in ('A', 'B') for lane in ('4', '6', 'trace')),
               'missing VPN path')
-        check(not any(k[0] == 'direct' or k[1] == 'excluded' for k in connections),
-              'unexpected TCP connection')
+        check(all(snapshot_value == (events[expected(s), 'tick/' + key, 'GET'], acked[key])
+                  for s, pairs in baseline.items() for key, snapshot_value in pairs.items()), 'late stream traffic')
     check(not violations, 'violations: ' + ','.join(sorted(violations)))
     print('PASS no guarded direct requests, forbidden requests or auth')
 
@@ -353,12 +415,14 @@ if __name__ == '__main__':
               ('FATAL EXCEPTION', 'chromium', 'Activity pause timeout', 'ANR in ' + APP,
                'STATE pause', 'STATE config', 'ERROR main=', 'net::ERR_')})
         print('Cookie marker in logs:', canary.encode() in records)
+        dns_report(Path(os.environ['RUNNER_TEMP']) / 'webview-lab', False)
         raise
     finally:
         with lock:
             print('Trace counts', {k: events[k, 'trace', 'GET'] for k in ('direct', 'A', 'B')})
-            print('TCP counts since last reset', dict(connections))
-            print('Direct TCP accepts and completed TLS by most recent barrier', dict(direct_attempts))
+            print('TCP accepts', dict(connections))
+            print('Direct TCP accepts by phase', dict(direct_attempts))
+            print('Navigation counts', {k: v for k, v in events.items() if '/' not in k[1]})
             print('UDP to excluded destination', dict(datagrams))
             print('Streams with server timeout', sorted(timed_out))
             print('Violations', sorted(violations))

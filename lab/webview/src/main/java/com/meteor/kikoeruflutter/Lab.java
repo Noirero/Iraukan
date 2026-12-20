@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.Message;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -52,7 +53,9 @@ public final class Lab extends Activity {
     private TunnelProxy proxy;
     private volatile boolean foreground, focused, rotated, closed = true;
     private volatile String title = "", phase = "startup";
-    private volatile boolean popup, download, scheme;
+    private volatile boolean popup, download, scheme, cleartext, outside;
+    private volatile long blockedAt, closedAt;
+    private volatile String visibleHost;
     private WebView view;
     private Profile profile;
 
@@ -128,25 +131,28 @@ public final class Lab extends Activity {
     private void shutdown() {
         if (proxy != null) proxy.block();
         if (view != null) {
+            blockedAt = SystemClock.elapsedRealtime();
             WebView old = view;
             view = null;
             old.stopLoading();
             root.removeView(old);
             old.destroy();
+            closedAt = SystemClock.elapsedRealtime();
+            log("STATE destroyed " + phase);
         }
         domain.setText("");
         closed = true;
     }
 
-    private static boolean allowed(Uri uri, String authority) {
-        return "https".equals(uri.getScheme()) && authority.equals(uri.getEncodedAuthority());
+    private static boolean allowed(Uri uri) {
+        return "https".equals(uri.getScheme()) && ("v4.lab.test:8446".equals(uri.getEncodedAuthority())
+                || "v6.lab.test:8446".equals(uri.getEncodedAuthority()));
     }
 
     private void show(String path, boolean separate) {
         require(foreground && closed, "not_visible");
-        boolean scriptless = path.startsWith("static_");
-        String authority = TunnelProxy.HOST + ("control".equals(path) ? ":8444" : scriptless ? ":8446" : ":8443");
         title = "";
+        visibleHost = "";
         closed = false;
         view = new WebView(this);
         if (separate) {
@@ -158,10 +164,9 @@ public final class Lab extends Activity {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(true);
-        // Exercise the refusal callback even for a script-generated popup.
-        settings.setJavaScriptCanOpenWindowsAutomatically(true);
-        settings.setJavaScriptEnabled(!scriptless);
-        settings.setDomStorageEnabled(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setJavaScriptEnabled(false);
+        settings.setDomStorageEnabled(false);
         view.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onCreateWindow(WebView source, boolean dialog, boolean gesture, Message result) {
                 popup = true;
@@ -179,19 +184,29 @@ public final class Lab extends Activity {
             }
 
             @Override public boolean shouldOverrideUrlLoading(WebView source, WebResourceRequest req) {
-                if (!"https".equals(req.getUrl().getScheme())) scheme = true;
-                return source != view || !allowed(req.getUrl(), authority);
+                if (source != view) return true;
+                Uri uri = req.getUrl();
+                if ("lab-blocked".equals(uri.getScheme())) scheme = true;
+                if ("http".equals(uri.getScheme())) cleartext = true;
+                if (req.isRedirect() && !allowed(uri)) outside = true;
+                return !allowed(uri);
+            }
+            private void display(WebView source, String url) {
+                if (source != view) return;
+                Uri uri = Uri.parse(url);
+                if (!allowed(uri)) { shutdown(); return; }
+                visibleHost = uri.getHost();
+                domain.setText(visibleHost + " · JavaScript off — scripted pages cannot continue");
             }
             @Override public void onPageStarted(WebView source, String url, android.graphics.Bitmap icon) {
-                if (source != view) return;
-                if ("control".equals(phase)) log("STATE control_started");
-                Uri uri = Uri.parse(url);
-                if (!allowed(uri, authority)) { shutdown(); return; }
-                domain.setText(uri.getHost());
+                display(source, url);
+            }
+            @Override public void doUpdateVisitedHistory(WebView source, String url, boolean reload) {
+                display(source, url);
             }
         });
         root.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
-        view.loadUrl("https://" + authority + "/" + path);
+        view.loadUrl(ORIGIN + "/" + path);
     }
 
     private <T> T ui(Callable<T> task) throws Exception {
@@ -223,6 +238,7 @@ public final class Lab extends Activity {
         worker(() -> {
             vpn.store.require(true);
             vpn.arm(id);
+            require(!"connected".equals(vpn.snapshot().get("state")) && proxy.blocked(), "unverified");
             vpn.connect();
             Map<String, Object> state = vpn.snapshot();
             require("connected".equals(state.get("state")), "vpn_" + state.get("reason"));
@@ -248,17 +264,84 @@ public final class Lab extends Activity {
         require(network != null, "no_verified_network");
         ui(() -> {
             require(network.equals(getSystemService(ConnectivityManager.class).getBoundNetworkForProcess()), "stale");
-            proxy.allow(network, path.startsWith("static_"));
+            proxy.allow(network);
             show(path, separate);
             return null;
         });
         await(() -> title.equals("ok-" + path), "page");
-        require(ui(() -> TunnelProxy.HOST.contentEquals(domain.getText())), "domain");
+        require(TunnelProxy.HOST.equals(visibleHost), "domain");
     }
 
     private void stopPage() throws Exception {
         ui(() -> close.performClick());
         require(closed, "close");
+    }
+
+    // The fixture places a single link or submit button across the viewport.
+    // Send an actual touch sequence; no script injection, postUrl or direct redirect loads.
+    private void tap() throws Exception {
+        CountDownLatch drawn = new CountDownLatch(1);
+        ui(() -> {
+            view.postVisualStateCallback(1, new WebView.VisualStateCallback() {
+                @Override public void onComplete(long id) { drawn.countDown(); }
+            });
+            return null;
+        });
+        require(drawn.await(10, TimeUnit.SECONDS), "not_drawn");
+        ui(() -> {
+            require(!view.getSettings().getJavaScriptEnabled() && !view.getSettings().getDomStorageEnabled(),
+                    "script_or_storage");
+            long down = SystemClock.uptimeMillis();
+            for (int action : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+                MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                        view.getWidth() / 2f, view.getHeight() / 2f, 0);
+                event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                try { require(view.dispatchTouchEvent(event), "touch"); } finally { event.recycle(); }
+            }
+            return null;
+        });
+    }
+
+    private void navigation() throws Exception {
+        open("link", true);
+        tap();
+        await(() -> "ok-get".equals(title), "link");
+        log("PASS touch_link");
+        tap();
+        await(() -> "ok-post".equals(title) && "v6.lab.test".equals(visibleHost), "get_redirect");
+        log("PASS touch_get_v6");
+        tap();
+        await(() -> "ok-finish".equals(title) && TunnelProxy.HOST.equals(visibleHost), "post_redirect");
+        stopPage();
+        log("PASS touch_link_get_302_v6_post_307_v4");
+
+        for (String page : new String[]{"popup", "scheme", "cleartext", "away", "download", "needsjs"}) {
+            open(page, true);
+            if ("needsjs".equals(page)) {
+                tap();
+                barrier("no_script_retry");
+                require(ui(() -> !view.getSettings().getJavaScriptEnabled()
+                        && "ok-needsjs".equals(title) && foreground && focused
+                        && domain.getText().toString().contains("JavaScript off")), "script_fallback");
+                ui(() -> back.performClick());
+                require(closed, "back");
+            } else {
+                tap();
+                switch (page) {
+                    case "popup": await(() -> popup, "popup"); break;
+                    case "scheme": await(() -> scheme, "scheme"); break;
+                    case "cleartext": await(() -> cleartext, "cleartext"); break;
+                    case "away": await(() -> outside, "outside"); break;
+                    case "download": await(() -> download, "attachment"); break;
+                }
+                stopPage();
+            }
+            log("PASS refused_" + page);
+        }
+        open("denied", true);
+        await(() -> proxy.denied.get() == 3, "excluded_subresources");
+        stopPage();
+        log("PASS excluded_subresources");
     }
 
     private void experiment() throws Exception {
@@ -281,18 +364,11 @@ public final class Lab extends Activity {
             return result;
         });
 
-        phase = "control";
-        connect(ids[0]);
-        // Deliberately leave a synthetic page open through unbinding, once.
-        await(() -> foreground && focused, "control_focus");
-        ui(() -> { show("control", false); return null; });
-        await(() -> title.equals("ok-control") || closed, "control_load");
-        require(!closed, "early_close");
-        barrier("control");
-        worker(() -> { vpn.off(); return null; });
-        barrier("unbound");
-        stopPage();
-        barrier("guarded");
+        phase = "calibration";
+        Network plain = getSystemService(ConnectivityManager.class).getActiveNetwork();
+        require(plain != null && "192.0.2.1".equals(plain.getByName("calibrate.lab.test").getHostAddress()),
+                "direct_dns");
+        barrier("calibration");
         phase = "features";
         for (String feature : new String[]{WebViewFeature.PROXY_OVERRIDE, WebViewFeature.MULTI_PROFILE,
                 WebViewFeature.DELETE_BROWSING_DATA}) {
@@ -318,8 +394,10 @@ public final class Lab extends Activity {
         log("PASS off_and_non_direct_gate");
         phase = "isolation";
         open("other", false);
+        android.webkit.WebStorage other = ui(() -> WebViewCompat.getProfile(view).getWebStorage());
         stopPage();
         open("seed", true);
+        require(ui(() -> other != profile.getWebStorage()), "shared_storage");
         stopPage();
         open("verify", true);
         stopPage();
@@ -335,44 +413,28 @@ public final class Lab extends Activity {
         stopPage();
         open("otheragain", false);
         stopPage();
-        log("PASS isolated_cookie_storage_clear");
-
-        phase = "navigation";
-        open("navigation", true);
-        log("NAV popup=" + popup + " attachment=" + download + " scheme=" + scheme + " denied=" + proxy.denied.get());
-        await(() -> popup && download && scheme && proxy.denied.get() > 0, "callbacks");
-        ui(() -> { view.loadUrl(ORIGIN + "/second"); return null; });
-        await(() -> title.equals("ok-second"), "second");
-        ui(() -> back.performClick());
-        await(() -> title.equals("ok-navigation"), "back");
-        stopPage();
-        log("PASS domain_back_popup_scheme_attachment_external_block");
-
-        transitions(ids, "");
-        barrier("restore_permission");
-        connect(ids[0]);
-        transitions(ids, "static_");
+        log("PASS distinct_storage_handles_clear_callback");
+        navigation();
+        transitions(ids);
     }
 
-    private void transitions(String[] ids, String prefix) throws Exception {
+    private void transitions(String[] ids) throws Exception {
         for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "off", "revoke"}) {
-            String test = prefix + step;
-            open(test, true);
-            barrier(test);
+            open(step, true);
+            barrier(step);
+            long start = SystemClock.elapsedRealtime();
+            long change = -1;
             switch (step) {
                 case "rotation":
                     rotated = false;
                     ui(() -> {
-                        setRequestedOrientation(prefix.isEmpty() ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
                         return null;
                     });
                     await(() -> rotated && closed && foreground, "rotation");
                     break;
                 case "background":
                     await(() -> closed && !foreground, "background");
-                    barrier(prefix + "resume");
-                    await(() -> foreground && focused, "resume");
                     break;
                 case "loss":
                     // The observer has taken the peer down while the page was active.
@@ -387,7 +449,11 @@ public final class Lab extends Activity {
                     break;
                 default:
                     stopPage();
-                    if ("switch".equals(step)) barrier(prefix + "before_switch");
+                    if (!"close".equals(step)) {
+                        require(proxy.blocked(), "gate_before_change");
+                        barrier("sealed_" + step);
+                        change = SystemClock.elapsedRealtime();
+                    }
                     if ("off".equals(step)) {
                         worker(() -> { vpn.off(); return null; });
                         require(verified(true) == null, "off");
@@ -396,9 +462,17 @@ public final class Lab extends Activity {
                     }
             }
             require(proxy.blocked() && closed, "active_after_transition");
-            barrier("end_" + test);
+            require(change < 0 || closedAt <= change, "late_shutdown");
+            if (change < 0) barrier("sealed_" + step);
+            if ("background".equals(step)) {
+                barrier("resume");
+                await(() -> foreground && focused && closed, "resume");
+            }
+            log("STATE " + step + " gate_ms=" + (blockedAt - start) + " closed_ms=" + (closedAt - start)
+                    + " change_ms=" + (change < 0 ? -1 : change - start));
+            barrier("end_" + step);
             if ("off".equals(step) || "loss".equals(step)) connect(ids[1]);
-            log("PASS local_shutdown_" + test);
+            log("PASS local_shutdown_" + step);
         }
     }
 }
