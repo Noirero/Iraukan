@@ -22,6 +22,7 @@ final class TunnelProxy {
     private final Set<Socket> sockets = new HashSet<>();
     final AtomicInteger denied = new AtomicInteger();
     private Network bound;
+    private boolean forceReset;
     private int generation;
 
     TunnelProxy() throws IOException {
@@ -39,8 +40,9 @@ final class TunnelProxy {
 
     synchronized boolean blocked() { return bound == null && sockets.isEmpty(); }
 
-    synchronized void allow(Network network) {
+    synchronized void allow(Network network, boolean reset) {
         if (network == null || bound != null) throw new IllegalStateException();
+        forceReset = reset;
         bound = network;
     }
 
@@ -49,7 +51,9 @@ final class TunnelProxy {
         bound = null;
         for (Socket socket : sockets) {
             // Abort live transfers rather than queuing a FIN behind unacknowledged data.
-            try { socket.setSoLinger(true, 0); } catch (IOException ignored) {}
+            if (forceReset) {
+                try { socket.setSoLinger(true, 0); } catch (IOException ignored) {}
+            }
             close(socket);
             if (!socket.isClosed()) throw new IllegalStateException("socket_close");
         }

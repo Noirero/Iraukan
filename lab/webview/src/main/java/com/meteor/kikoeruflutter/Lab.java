@@ -267,7 +267,7 @@ public final class Lab extends Activity {
         require(network != null, "no_verified_network");
         ui(() -> {
             require(network.equals(getSystemService(ConnectivityManager.class).getBoundNetworkForProcess()), "stale");
-            proxy.allow(network);
+            proxy.allow(network, !"grace".equals(path));
             show(path, separate);
             return null;
         });
@@ -447,7 +447,12 @@ public final class Lab extends Activity {
     }
 
     private void transitions(String[] ids) throws Exception {
-        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "watch", "off", "revoke"}) {
+        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "watch", "off", "revoke", "grace"}) {
+            if ("grace".equals(step)) {
+                barrier("restore_permission");
+                connect(ids[1]);
+                log("STATE repeat_revoke_without_forced_reset");
+            }
             open(step, true);
             Thread watcher = null;
             if ("watch".equals(step)) {
@@ -481,6 +486,7 @@ public final class Lab extends Activity {
                     await(() -> closed, "watchdog");
                     break;
                 case "revoke":
+                case "grace":
                     require(VpnService.prepare(this) != null, "permission");
                     await(() -> closed, "revocation");
                     require(verified(true) == null, "revoked");

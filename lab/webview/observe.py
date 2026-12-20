@@ -26,7 +26,8 @@ datagrams = collections.Counter()
 violations = set()
 lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
-steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'watch', 'off', 'revoke')
+steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'watch', 'off', 'revoke', 'grace')
+flows = collections.defaultdict(set)
 starts = {}
 last_tick = {}
 last_ack = {}
@@ -164,6 +165,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 last_tick[name[5:]] = time.monotonic()
             if name.startswith(('stream/', 'tick/')):
                 key = name.split('/')[1]
+                flows[family, route, self.client_address[1]].add(name)
                 if family != key[-1] or route != expected(key[:-1]):
                     violations.add('stream_route')
             elif name == 'favicon.ico':
@@ -268,18 +270,24 @@ def packets(raw, rule):
                                    stderr=subprocess.PIPE, text=False).decode().splitlines()
 
 
-def summarize(raw, window, calibration, marks):
+def summarize(raw, window, calibration, marks, known):
     hits = collections.Counter()
     for ip, lane in {**HOSTS, '192.0.2.54': 'tunnel_dns'}.items():
         for line in packets(raw, 'dst host ' + ip):
             # Only fixed labels, ports and relative times may leave this runner.
             delta = float(line.split()[0]) - calibration
             phase = next((tag for offset, tag in reversed(marks) if offset <= delta), 'pre_control')
-            port = re.search(r' > ' + re.escape(ip) + r'\.(\d+):', line)
+            endpoints = re.search(r'([\da-f:.]+)\.(\d+) > ' + re.escape(ip) + r'\.(\d+):', line)
+            source, target, match = 'unknown', '-', 'unmatched'
+            if endpoints:
+                source = ROUTES.get(endpoints[1], 'other')
+                target = endpoints[3]
+                match = known.get((lane, source, endpoints[2]), 'unmatched')
+            length = re.search(r'length (\d+)', line)
             kind = next((k for k in ('Flags [S]', 'Flags [R', 'Flags [', 'UDP', 'ICMP6', 'ICMP', 'ARP')
                          if k in line), 'other')
-            hits[lane, kind, port.group(1) if port else '-', phase, round(delta, 2)] += 1
-    print('UNDERLAY', window, 'count', sum(hits.values()), 'lane/type/port/phase/seconds from control',
+            hits[lane, kind, target, length[1] if length else '?', source, match, phase, round(delta, 2)] += 1
+    print('UNDERLAY', window, 'count', sum(hits.values()), 'IP/type/port/length/src-profile/flow/phase/sec',
           dict(hits.most_common(20)))
     return hits
 
@@ -297,8 +305,13 @@ def check_capture():
     check(control > 0 and times, 'missing underlay positive control')
     marks = [(float(t), tag) for t, tag in (line.split() for line in (tmp / 'marks').read_text().splitlines())]
     marks = [(t - marks[0][0], tag) for t, tag in marks]
-    summarize(boot, 'before-install', times[0], [])
-    hits = summarize(raw, 'installed', times[0], marks)
+    known = {}
+    if (tmp / 'flows').exists():
+        for line in (tmp / 'flows').read_text().splitlines():
+            family, route, port, alias = line.split()
+            known[family, route, port] = alias
+    summarize(boot, 'before-install', times[0], [], {})
+    hits = summarize(raw, 'installed', times[0], marks, known)
     check(not other and not hits, 'direct synthetic traffic on underlay')
 
 
@@ -356,6 +369,8 @@ def barrier(name):
         print('CONTROL underlay DNS before enabling WebView', flush=True)
     elif name == 'no_script_retry':
         time.sleep(1.2)
+    elif name == 'restore_permission':
+        adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'allow')
     elif name == 'resume':
         adb('shell', 'am', 'start', '-n', ACTIVITY)
     elif name.startswith('sealed_'):
@@ -370,7 +385,7 @@ def barrier(name):
         time.sleep(1.2)
         for key, (ticks, total) in snapshot(step).items():
             before, size = baseline[step][key]
-            if key in timed_out and step not in ('loss', 'watch', 'revoke'):
+            if key in timed_out and step not in ('loss', 'watch', 'revoke', 'grace'):
                 violations.add('no_peer_close_' + key)
             if ticks != before or total != size:
                 violations.add('after_gate_' + key)
@@ -389,9 +404,9 @@ def barrier(name):
             adb('shell', 'input', 'keyevent', 'HOME')
         elif name in ('loss', 'watch'):
             subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'down'], check=True)
-        elif name == 'revoke':
+        elif name in ('revoke', 'grace'):
             adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'ignore')
-        if name in ('loss', 'watch', 'revoke', 'background'):
+        if name in ('loss', 'watch', 'revoke', 'grace', 'background'):
             print(f'TRIGGER {name} command_ms={(time.monotonic()-starts[name])*1000:.1f}', flush=True)
     adb('shell', 'run-as', APP, 'touch', 'files/' + name)
 
@@ -476,6 +491,10 @@ if __name__ == '__main__':
         raise
     finally:
         with lock:
+            # Join the capture to HTTPS observations locally; do not publish source ports.
+            with (Path(os.environ['RUNNER_TEMP']) / 'webview-lab/flows').open('w') as f:
+                for (family, route, port), names in flows.items():
+                    print(family, route, port, next(iter(names)) if len(names) == 1 else 'ambiguous', file=f)
             print('Trace counts', {k: events[k, 'trace', 'GET'] for k in ('direct', 'A', 'B')})
             print('TCP accepts', dict(connections))
             print('Direct TCP accepts by phase', dict(direct_attempts))
