@@ -1596,6 +1596,46 @@ void main() {
       }
     });
 
+    test('article diagnostics distinguish missing, malformed and conflicting identity markers', () async {
+      final prefix = readerDetail.split('<article').first;
+      for (final (data, articles, posts, valid, bodyIds, entries) in [
+        (prefix, 0, 0, false, 1, 0),
+        (readerDetail.replaceFirst('id="post-123456"', 'data-post-id="123456"'), 2, 0, false, 1, 8),
+        (readerDetail.replaceFirst('post-123456', 'post-0123456'), 2, 1, false, 1, 8),
+        ('$readerDetail<article id="post-123456"></article>', 3, 2, false, 1, 8),
+        (readerDetail.replaceFirst('postid-', 'post-id-'), 2, 1, true, 0, 8),
+        (readerDetail.replaceFirst('postid-', 'postid-9 postid-'), 2, 1, true, 2, 8),
+        (readerDetail.replaceFirst('postid-123456', 'postid-9'), 2, 1, true, 1, 8),
+      ]) {
+        reply = page(data);
+        final denied = await offer();
+        await expectLater(denied.read(), throwsFormatException);
+        expect((denied.stage, denied.validTracks, denied.validUrls), (HentaiReaderStage.article, 0, 0));
+        final s = denied.structure!;
+        expect((s.articles, s.postArticles, s.validId, s.bodyIds, s.entries),
+            (articles, posts, valid, bodyIds, entries));
+        expect(s.bodyMatches, isFalse);
+        expect(s.missingEnd, data == prefix);
+      }
+    });
+
+    test('page hints stay bounded and local to the rejected attempt', () async {
+      final prefix = readerDetail.split('<article').first;
+      reply = page('$prefix<form><input type="password"></form><div class="age-gate cf-turnstile"></div>'
+          '<a id="show-downloads-button" href="#">Download</a>'
+          '<script>location.replace("/other");${'playlist.push();' * 101}</script>');
+      final denied = await offer();
+      await expectLater(denied.read(), throwsFormatException);
+      final s = denied.structure!;
+      expect((s.password, s.challenge, s.ageGate, s.redirect), (true, true, true, true));
+      expect((s.entries, s.downloadButton, s.downloads), (100, true, 0));
+      reply = page(readerDetail);
+      final next = await offer();
+      expect((await next.read()).children, hasLength(8));
+      expect(next.structure, isNull);
+      expect(http.requests, hasLength(4));
+    });
+
     test('rejects challenges, mixed identities and partial or unsafe player data', () async {
       for (final body in [
         '', '<title>Just a moment...</title>', '<h1>Login</h1>$readerDetail',

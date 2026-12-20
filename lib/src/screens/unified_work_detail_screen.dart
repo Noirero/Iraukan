@@ -522,9 +522,42 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     };
     final http = status == null ? '' : 'HTTP $status · ';
     final stage = reader.stage.name;
+    final structure = reader.structure;
     return '$reason\nJina · $http${_text('Tahap', 'Stage')}: $stage · '
         '${_text('Track valid', 'Valid tracks')}: ${reader.validTracks} · '
-        '${_text('URL valid', 'Valid URLs')}: ${reader.validUrls}.';
+        '${_text('URL valid', 'Valid URLs')}: ${reader.validUrls}.'
+        '${structure == null ? '' : _readerStructure(structure)}';
+  }
+
+  String _readerStructure(HentaiReaderStructure s) {
+    String count(int n) => n >= 100 ? '100+' : '$n';
+    final id = switch (s.postArticles) {
+      0 => '0',
+      1 => s.validId ? _text('format sesuai', 'valid format') : _text('format salah', 'malformed'),
+      _ => '2+',
+    };
+    final body = switch (s.bodyIds) {
+      0 => '0',
+      1 when !s.validId => '1',
+      1 => s.bodyMatches ? _text('cocok', 'match') : _text('berbeda', 'mismatch'),
+      _ => '2+',
+    };
+    final hints = [
+      if (s.ogUrl) 'OG',
+      if (s.classMatches) _text('kelas cocok', 'class match'),
+      if (s.bodyIds == 0 && s.rawPostId) _text('teks postid', 'postid text'),
+      if (s.password) _text('kolom sandi', 'password field'),
+      if (s.challenge) _text('verifikasi', 'challenge'),
+      if (s.ageGate) _text('batas usia', 'age gate'),
+      if (s.redirect) _text('skrip pengalihan', 'redirect script'),
+      if (s.downloadButton) _text('tombol unduh', 'download button'),
+      if (s.missingEnd) _text('penutup HTML kurang', 'missing HTML end tag'),
+    ];
+    return '\n${_text('Struktur', 'Structure')}: ${s.size} · '
+        '${_text('Artikel', 'Articles')}: ${count(s.articles)} · ${_text('ID post', 'Post ID')}: $id · postid: $body · '
+        '${_text('Penanda playlist', 'Playlist markers')}: ${count(s.entries)} · '
+        '${_text('Tautan unduhan', 'Download links')}: ${count(s.downloads)}'
+        '${hints.isEmpty ? '' : ' · ${hints.join(', ')}'}.';
   }
 
   String _directMessage(Object? error, {required HentaiDetailDenied? reader}) {

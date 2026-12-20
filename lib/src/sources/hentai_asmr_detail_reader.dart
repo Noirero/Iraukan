@@ -6,6 +6,14 @@ enum HentaiReaderStage {
   entry, track, cdn, setup, playback,
 }
 
+/// Hints from rejected pages only. These markers never authorize playback.
+typedef HentaiReaderStructure = ({
+  String size, bool ogUrl, int articles, int postArticles, bool validId,
+  bool classMatches, int bodyIds, bool bodyMatches, bool rawPostId,
+  bool password, bool challenge, bool ageGate, bool redirect,
+  int entries, int downloads, bool downloadButton, bool missingEnd,
+});
+
 /// A single-use offer for exactly the public detail GET that returned 403.
 /// Never retain the denial body, provider headers or an account session.
 class HentaiDetailDenied implements Exception {
@@ -22,6 +30,9 @@ class HentaiDetailDenied implements Exception {
   int? _status;
   int _validTracks = 0;
   int _validUrls = 0;
+  int _bytes = 0;
+  HentaiReaderStructure? _structure;
+  HentaiReaderStructure? get structure => _structure;
   HentaiReaderStage get stage => _stage;
   int? get status => _status;
   int get validTracks => _validTracks;
@@ -117,6 +128,7 @@ class HentaiDetailDenied implements Exception {
       bytes.add(chunk);
     }
     _stage = HentaiReaderStage.encoding;
+    _bytes = bytes.length;
     return utf8.decode(bytes.takeBytes());
   }
 
@@ -156,25 +168,62 @@ class HentaiDetailDenied implements Exception {
     if (canonical.length != 1 || Uri.tryParse(canonical.single.attributes['href'] ?? '') != url) {
       reject(HentaiReaderStage.canonical);
     }
-    if (doc.querySelectorAll('meta[property="og:url"]').any(
-        (e) => Uri.tryParse(e.attributes['content'] ?? '') != url)) {
+    final ogUrls = doc.querySelectorAll('meta[property="og:url"]');
+    if (ogUrls.any((e) => Uri.tryParse(e.attributes['content'] ?? '') != url)) {
       reject(HentaiReaderStage.metadata);
     }
     if (titles.isEmpty || titles.first.length > 512 || !_code.hasMatch(titles.first) ||
         headings.expand(_code.allMatches).any((m) => SourceHtmlParser.canonicalMatchKey(m[0]) != key)) {
       reject(HentaiReaderStage.identity);
     }
-    final article = doc.querySelectorAll('article[id^="post-"]').singleOrNull;
+    final posts = doc.querySelectorAll('article[id^="post-"]');
+    final article = posts.singleOrNull;
     final post = RegExp(r'^post-([1-9]\d{0,11})$').firstMatch(article?.id ?? '')?[1];
-    if (article == null || post == null ||
-        classes.where((c) => c.startsWith('postid-')).singleOrNull != 'postid-$post') {
-      reject(HentaiReaderStage.article);
+    final bodyIds = classes.where((c) => c.startsWith('postid-')).take(2).toList();
+    final bodyMatches = post != null && bodyIds.singleOrNull == 'postid-$post';
+
+    Never rejectStructure(HentaiReaderStage stage) {
+      final download = RegExp(r'\bdownload\b|\.(?:zip|rar|7z)(?:[?#]|$)', caseSensitive: false);
+      final links = doc.querySelectorAll('a[href]').where((a) {
+        final href = a.attributes['href']!.trim();
+        return href.isNotEmpty && !href.startsWith('#') &&
+            !href.toLowerCase().startsWith('javascript:') &&
+            (a.attributes.containsKey('download') || download.hasMatch(href) || download.hasMatch(a.text));
+      });
+      _structure = (
+        size: _bytes <= 64 * 1024 ? '≤64 KiB' : _bytes <= 256 * 1024 ? '64–256 KiB' : '>256 KiB',
+        ogUrl: ogUrls.isNotEmpty,
+        articles: doc.querySelectorAll('article').length,
+        postArticles: posts.length,
+        validId: post != null,
+        classMatches: post != null && article!.classes.contains('post-$post'),
+        bodyIds: bodyIds.length,
+        bodyMatches: bodyMatches,
+        rawPostId: data.contains('postid-'),
+        password: doc.querySelector('input[type="password"]') != null,
+        challenge: doc.querySelector('.cf-turnstile, .g-recaptcha, .h-captcha, #challenge-form') != null,
+        ageGate: RegExp(r'\bage[-_ ]?(gate|verif(?:y|ication)|check)|verify your age', caseSensitive: false)
+            .hasMatch(data),
+        redirect: RegExp(r'\blocation\s*\.\s*(replace|assign)\s*\(|\blocation(?:\.href)?\s*=')
+            .hasMatch(data),
+        entries: 'playlist.push'.allMatches(data).take(100).length,
+        downloads: links.take(100).length,
+        downloadButton: doc.querySelector('#show-downloads-button, #download-button-container') != null,
+        // A nested player document may close even when the outer page is cut.
+        missingEnd: RegExp(r'</html\s*>', caseSensitive: false).allMatches(data).length <
+            RegExp(r'<html\b', caseSensitive: false).allMatches(data).length,
+      );
+      reject(stage);
+    }
+
+    if (article == null || post == null || !bodyMatches) {
+      rejectStructure(HentaiReaderStage.article);
     }
     final scripts = doc.querySelectorAll('script').where((s) => s.text.contains('playlist.push'));
     final script = scripts.singleOrNull;
     if (script == null || script.attributes.containsKey('src') ||
         !article.querySelectorAll('script').contains(script)) {
-      reject(HentaiReaderStage.playlist);
+      rejectStructure(HentaiReaderStage.playlist);
     }
 
     // Match only contiguous literal entries in the player's own playlist.

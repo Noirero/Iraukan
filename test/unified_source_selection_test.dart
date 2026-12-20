@@ -499,6 +499,54 @@ void main() {
     expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
   });
 
+  for (final english in [false, true]) {
+    testWidgets('Jina article failure distinguishes unchecked entries from valid tracks ($english)', (t) async {
+      final http = await deniedDetail(t, english: english);
+      final logs = LogService.instance..clear();
+      const marker = 'private-marker';
+      final response = readerDetail.replaceFirst('postid-123456', 'postid-654321 $marker')
+          .replaceFirst('Rain', marker).replaceFirst(readerMedia(2), '${readerMedia(2)}?token=$marker');
+      http.reader = () async => ResponseBody.fromString(response, 200, headers: {
+        'content-type': ['text/plain'],
+      });
+      await t.tap(find.text(english ? 'Try public reader (Jina)' : tryReader));
+      await t.pumpAndSettle();
+      final message = t.widget<Text>(find.textContaining('Jina')).data!;
+      expect(message, contains(english ? 'Stage: article' : 'Tahap: article'));
+      expect(message, contains(english ? 'Valid tracks: 0' : 'Track valid: 0'));
+      expect(message, contains(english ? 'Valid URLs: 0' : 'URL valid: 0'));
+      expect(message, contains(english ? 'Structure:' : 'Struktur:'));
+      expect(message, contains(english ? 'postid: mismatch' : 'postid: berbeda'));
+      expect(message, contains(english ? 'Playlist markers: 8' : 'Penanda playlist: 8'));
+      final visible = '$message ${logs.logs.map((e) => e.message).join()}';
+      for (final fragment in [marker, '123456', '654321', 'https://', 'cdn.hentaiasmr', 'playlist.push']) {
+        expect(visible.contains(fragment), isFalse);
+      }
+      expect(find.byType(UnifiedResourceFiles), findsNothing);
+      expect(find.text('track JapaneseASMR'), findsNothing);
+      expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
+    });
+  }
+
+  testWidgets('Jina reports download hints without offering an unverified file', (t) async {
+    final http = await deniedDetail(t);
+    final response = readerDetail.replaceFirst(RegExp('<script>.*?</script>', dotAll: true),
+        '<a download href="/private-marker">Download</a>');
+    http.reader = () async => ResponseBody.fromString(response, 200, headers: {
+      'content-type': ['text/plain'],
+    });
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    final message = t.widget<Text>(find.textContaining('Jina')).data!;
+    expect(message, contains('Tahap: playlist'));
+    expect(message, contains('Penanda playlist: 0'));
+    expect(message, contains('Tautan unduhan: 1'));
+    expect(message, isNot(contains('private-marker')));
+    expect(find.byType(UnifiedResourceFiles), findsNothing);
+    expect(find.textContaining('Putar semua'), findsNothing);
+    expect(http.requests, hasLength(2));
+  });
+
   testWidgets('Jina distinguishes a changed target before sending the request', (t) async {
     final http = await deniedDetail(t);
     registry.register(UnifiedWorkBundle(
