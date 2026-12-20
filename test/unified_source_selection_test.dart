@@ -465,11 +465,52 @@ void main() {
     await t.pumpAndSettle();
     expect(find.textContaining('Jina'), findsOneWidget);
     expect(find.textContaining('HTTP 401'), findsOneWidget);
+    expect(find.textContaining('denied access'), findsOneWidget);
+    expect(find.textContaining('Stage: request'), findsOneWidget);
     expect(find.textContaining('private response'), findsNothing);
     expect(find.text('track JapaneseASMR'), findsNothing);
     await t.tap(find.text('Retry'));
     await t.pumpAndSettle();
     expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai', 'hentaiasmr.moe']);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), readerRef.source);
+  });
+
+  testWidgets('Jina reports the first invalid CDN link without exposing the response', (t) async {
+    final http = await deniedDetail(t);
+    const secret = 'private-marker';
+    final logs = LogService.instance..clear();
+    http.reader = () async => ResponseBody.fromString(
+      readerDetail.replaceFirst(readerMedia(3), '${readerMedia(3)}?token=$secret'),
+      200, headers: {'content-type': ['text/plain']},
+    );
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    final message = t.widget<Text>(find.textContaining('Jina')).data!;
+    expect(message, contains('HTTP 200'));
+    expect(message, contains('Tahap: cdn'));
+    expect(message, contains('Track valid: 3'));
+    expect(message, contains('URL valid: 2'));
+    final visible = '$message ${logs.logs.map((e) => e.message).join()}';
+    for (final fragment in [secret, 'https://', 'cdn.hentaiasmr', '<script>', 'playlist.push']) {
+      expect(visible.contains(fragment), isFalse);
+    }
+    expect(find.textContaining('Putar semua'), findsNothing);
+    expect(find.text('track JapaneseASMR'), findsNothing);
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
+  });
+
+  testWidgets('Jina distinguishes a changed target before sending the request', (t) async {
+    final http = await deniedDetail(t);
+    registry.register(UnifiedWorkBundle(
+      work: const Work(id: 1790699, title: 'Fixture', sourceId: 'RJ01790699'),
+      canonicalKey: 'id:RJ1790699',
+      sources: [readerRef.copyWith(detailUrl: 'https://hentaiasmr.moe/rj01790699-new.html')],
+    ));
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Tahap: target'), findsOneWidget);
+    expect(find.textContaining('HTTP'), findsNothing);
+    expect(http.requests.single.uri.origin, HentaiAsmrSourceAdapter.baseUrl);
     expect(await UnifiedSourcePreferences.loadPreferredSource(), readerRef.source);
   });
 
@@ -500,6 +541,7 @@ void main() {
     await t.pump(const Duration(seconds: 31));
     await t.pumpAndSettle();
     expect(find.textContaining('Koneksi ke Jina gagal'), findsOneWidget);
+    expect(find.textContaining('waktu habis'), findsOneWidget);
     expect(find.text('Coba lagi'), findsOneWidget);
     expect(http.requests.last.cancelToken?.isCancelled, isTrue);
     expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);

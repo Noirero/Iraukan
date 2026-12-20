@@ -1,5 +1,11 @@
 part of 'hentai_asmr_source_adapter.dart';
 
+enum HentaiReaderStage {
+  target, request, redirect, mime, body, size, encoding, empty, origin, markup,
+  document, canonical, metadata, identity, article, playlist, declaration,
+  entry, track, cdn, setup, playback,
+}
+
 /// A single-use offer for exactly the public detail GET that returned 403.
 /// Never retain the denial body, provider headers or an account session.
 class HentaiDetailDenied implements Exception {
@@ -9,6 +15,17 @@ class HentaiDetailDenied implements Exception {
   final HentaiAsmrSourceAdapter _adapter;
   final _cancel = CancelToken();
   bool _used = false;
+
+  // Progress belongs to this one attempt. Expose only fixed stages and counts,
+  // never response text, exceptions, headers or media addresses.
+  HentaiReaderStage _stage = HentaiReaderStage.target;
+  int? _status;
+  int _validTracks = 0;
+  int _validUrls = 0;
+  HentaiReaderStage get stage => _stage;
+  int? get status => _status;
+  int get validTracks => _validTracks;
+  int get validUrls => _validUrls;
 
   static final _code = RegExp(r'(?:RJ|VJ|BJ)\d{5,10}', caseSensitive: false);
   static final _permalink = RegExp(
@@ -45,11 +62,17 @@ class HentaiDetailDenied implements Exception {
   Future<Work> read() async {
     if (_used || _cancel.isCancelled) throw const FormatException('Expired reader offer');
     _used = true;
+    _stage = HentaiReaderStage.request;
     VpnRoute.requireOpen();
     try {
       final data = await _fetch().timeout(const Duration(seconds: 30));
       VpnRoute.requireOpen();
-      return _parse(data);
+      final detail = _parse(data);
+      _stage = HentaiReaderStage.playback;
+      return detail;
+    } on DioException catch (error) {
+      _status ??= error.response?.statusCode;
+      rethrow;
     } finally {
       cancel();
     }
@@ -74,28 +97,43 @@ class HentaiDetailDenied implements Exception {
       receiveTimeout: const Duration(seconds: 20),
       cancelToken: _cancel,
     ));
+    _status = response.statusCode;
+    if (response.isRedirect || response.redirects.isNotEmpty || response.headers['location'] != null) {
+      _stage = HentaiReaderStage.redirect;
+      throw const FormatException('Reader redirect');
+    }
     final type = response.headers['content-type']?.singleOrNull?.split(';').first.trim().toLowerCase();
-    if (response.isRedirect || response.redirects.isNotEmpty || response.headers['location'] != null ||
-        (type != 'text/plain' && type != 'text/html')) {
+    if (type != 'text/plain' && type != 'text/html') {
+      _stage = HentaiReaderStage.mime;
       throw const FormatException('Unexpected reader response');
     }
+    _stage = HentaiReaderStage.body;
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response.data!.stream) {
       if (bytes.length + chunk.length > 1024 * 1024) {
+        _stage = HentaiReaderStage.size;
         throw const FormatException('Reader response too large');
       }
       bytes.add(chunk);
     }
+    _stage = HentaiReaderStage.encoding;
     return utf8.decode(bytes.takeBytes());
   }
 
   Work _parse(String data) {
-    const invalid = FormatException('Invalid public detail');
+    Never reject(HentaiReaderStage stage) {
+      _stage = stage;
+      throw const FormatException('Invalid public detail');
+    }
+
+    if (data.trim().isEmpty) reject(HentaiReaderStage.empty);
     final url = Uri.parse(source.detailUrl);
     final origins = RegExp(r'^URL Source:[ \t]*(\S+)', multiLine: true).allMatches(data);
-    if (origins.any((m) => Uri.tryParse(m[1]!) != url) || '<'.allMatches(data).length > 8192) {
-      throw invalid;
+    if (origins.any((m) => Uri.tryParse(m[1]!) != url)) {
+      reject(HentaiReaderStage.origin);
     }
+    if ('<'.allMatches(data).length > 8192) reject(HentaiReaderStage.markup);
+    _stage = HentaiReaderStage.document;
     final doc = html.parse(data);
     final classes = doc.body?.classes ?? const <String>{};
     final titles = doc.querySelectorAll('title').map((e) => e.text.trim()).toList();
@@ -115,21 +153,28 @@ class HentaiDetailDenied implements Exception {
     final id = source.canonicalId ?? source.localId;
     final key = SourceHtmlParser.canonicalMatchKey(id);
     final canonical = doc.querySelectorAll('link[rel~="canonical"]');
-    if (canonical.length != 1 || Uri.tryParse(canonical.single.attributes['href'] ?? '') != url ||
-        doc.querySelectorAll('meta[property="og:url"]').any(
-            (e) => Uri.tryParse(e.attributes['content'] ?? '') != url) ||
-        titles.isEmpty || titles.first.length > 512 || !_code.hasMatch(titles.first) ||
+    if (canonical.length != 1 || Uri.tryParse(canonical.single.attributes['href'] ?? '') != url) {
+      reject(HentaiReaderStage.canonical);
+    }
+    if (doc.querySelectorAll('meta[property="og:url"]').any(
+        (e) => Uri.tryParse(e.attributes['content'] ?? '') != url)) {
+      reject(HentaiReaderStage.metadata);
+    }
+    if (titles.isEmpty || titles.first.length > 512 || !_code.hasMatch(titles.first) ||
         headings.expand(_code.allMatches).any((m) => SourceHtmlParser.canonicalMatchKey(m[0]) != key)) {
-      throw invalid;
+      reject(HentaiReaderStage.identity);
     }
     final article = doc.querySelectorAll('article[id^="post-"]').singleOrNull;
     final post = RegExp(r'^post-([1-9]\d{0,11})$').firstMatch(article?.id ?? '')?[1];
+    if (article == null || post == null ||
+        classes.where((c) => c.startsWith('postid-')).singleOrNull != 'postid-$post') {
+      reject(HentaiReaderStage.article);
+    }
     final scripts = doc.querySelectorAll('script').where((s) => s.text.contains('playlist.push'));
     final script = scripts.singleOrNull;
-    if (article == null || post == null || script == null || script.attributes.containsKey('src') ||
-        !article.querySelectorAll('script').contains(script) ||
-        classes.where((c) => c.startsWith('postid-')).singleOrNull != 'postid-$post') {
-      throw invalid;
+    if (script == null || script.attributes.containsKey('src') ||
+        !article.querySelectorAll('script').contains(script)) {
+      reject(HentaiReaderStage.playlist);
     }
 
     // Match only contiguous literal entries in the player's own playlist.
@@ -139,22 +184,28 @@ class HentaiDetailDenied implements Exception {
       r'const playlist = \[\];\s*const trackListContainer = document\.getElementById\("[\w-]+"\);\s*',
     ).firstMatch(text);
     if (declaration == null || declaration.end != text.indexOf('playlist.push')) {
-      throw invalid;
+      reject(HentaiReaderStage.declaration);
     }
     final entry = RegExp(
-      r'playlist\.push\(\s*\{\s*file:\s*"(https://cdn\.hentaiasmr\.moe/mf/([1-9]\d*)/([1-9]\d*)\.mp3)"'
-      r'\s*,\s*image:\s*"[^"\\]*"\s*,\s*title:\s*"(Track \d+)"\s*\}\s*\);\s*',
+      r'playlist\.push\(\s*\{\s*file:\s*"([^"\\]*)"'
+      r'\s*,\s*image:\s*"[^"\\]*"\s*,\s*title:\s*"([^"\\]*)"\s*\}\s*\);\s*',
     );
+    final media = RegExp(r'^https://cdn\.hentaiasmr\.moe/mf/([1-9]\d*)/([1-9]\d*)\.mp3$');
     final files = <AudioFile>[];
     var offset = declaration.end;
     while (text.startsWith('playlist.push', offset)) {
       final match = entry.matchAsPrefix(text, offset);
+      if (match == null) reject(HentaiReaderStage.entry);
       final n = files.length + 1;
-      if (match == null || match[2] != post || match[3] != '$n' || match[4] != 'Track $n') {
-        throw invalid;
-      }
+      // Count each field checked through the first bad pair, not later entries.
+      final link = media.firstMatch(match[1]!);
+      final validUrl = link != null && link[1] == post && link[2] == '$n';
+      if (validUrl) _validUrls++;
+      if (match[2] != 'Track $n') reject(HentaiReaderStage.track);
+      _validTracks++;
+      if (!validUrl) reject(HentaiReaderStage.cdn);
       files.add(AudioFile(
-        title: match[4]!,
+        title: match[2]!,
         type: 'audio',
         hash: '${source.source.id}:${source.localId}:${files.length}',
         mediaDownloadUrl: match[1]!,
@@ -163,7 +214,7 @@ class HentaiDetailDenied implements Exception {
     }
     final setup = RegExp(r'jwplayer\("[\w-]+"\)\.setup\(\{\s*playlist:\s*playlist\s*[,}]');
     if (setup.matchAsPrefix(text, offset) == null || text.indexOf('playlist.push', offset) != -1) {
-      throw invalid;
+      reject(HentaiReaderStage.setup);
     }
     return Work(
       id: SourceHtmlParser.stableNegativeId('hentai:$id'),

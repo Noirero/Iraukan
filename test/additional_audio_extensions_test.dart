@@ -1572,6 +1572,30 @@ void main() {
       expect(http.requests.every((r) => !r.followRedirects), isTrue);
     });
 
+    test('Jina distinguishes an invalid response from a partial or unsafe playlist', () async {
+      const plain = {'content-type': ['text/plain']};
+      for (final (response, stage, tracks, urls) in [
+        (ResponseBody.fromString('', 200, headers: {...plain, 'location': ['https://other.invalid']}),
+            HentaiReaderStage.redirect, 0, 0),
+        (ResponseBody.fromBytes([255], 200, headers: plain), HentaiReaderStage.encoding, 0, 0),
+        (page(' '), HentaiReaderStage.empty, 0, 0),
+        (page(readerDetail.replaceFirst('Rain', 'RJ999999')), HentaiReaderStage.identity, 0, 0),
+        (page(readerDetail.replaceAll('playlist.push', 'missing')), HentaiReaderStage.playlist, 0, 0),
+        (page(readerDetail.split('playlist.push').take(4).join('playlist.push')),
+            HentaiReaderStage.setup, 3, 3),
+        (page(readerDetail.replaceFirst('Track 4', 'Track 5')), HentaiReaderStage.track, 3, 4),
+        for (final suffix in ['\n', '#fragment', '?token=private'])
+          (page(readerDetail.replaceFirst(readerMedia(2), '${readerMedia(2)}$suffix')),
+              HentaiReaderStage.cdn, 2, 1),
+      ]) {
+        reply = response;
+        final denied = await offer();
+        await expectLater(denied.read(), throwsFormatException);
+        expect((denied.status, denied.stage, denied.validTracks, denied.validUrls),
+            (200, stage, tracks, urls));
+      }
+    });
+
     test('rejects challenges, mixed identities and partial or unsafe player data', () async {
       for (final body in [
         '', '<title>Just a moment...</title>', '<h1>Login</h1>$readerDetail',

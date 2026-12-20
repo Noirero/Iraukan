@@ -3,7 +3,7 @@ import 'dart:io' show Platform, SocketException;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:dio/dio.dart' show CancelToken, DioException;
+import 'package:dio/dio.dart' show CancelToken, DioException, DioExceptionType;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart' show PlayerInterruptedException;
@@ -469,7 +469,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           if (reader == null && failure is HentaiDetailDenied && failure.source == target) {
             _reader = failure;
           }
-          _directFailure = _directMessage(failure, reader: reader != null);
+          _directFailure = _directMessage(failure, reader: reader);
         }
       }
     });
@@ -479,26 +479,57 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     ]);
   }
 
-  String _directMessage(Object? error, {required bool reader}) {
-    final status = error is DioException ? error.response?.statusCode : null;
-    final reason = reader ? switch (error) {
-      DioException() when status != null => _text(
-        'Jina gagal memuat detail HentaiASMR (HTTP $status).',
-        'Jina could not load HentaiASMR details (HTTP $status).',
+  String _readerMessage(HentaiDetailDenied reader, Object? error) {
+    final status = reader.status;
+    final reason = switch (reader.stage) {
+      HentaiReaderStage.target => _text(
+        'Sumber atau tautan karya tidak dapat dikonfirmasi.',
+        'Could not confirm the source or work link.',
       ),
-      HentaiAsmrChallenge() => _text(
+      _ when reader.stage == HentaiReaderStage.redirect || (status != null && status >= 300 && status < 400) =>
+        _text('Pengalihan Jina diblokir.', 'Jina redirect blocked.'),
+      _ when status == 401 || status == 403 => _text('Jina menolak akses.', 'Jina denied access.'),
+      _ when status == 429 => _text('Batas permintaan Jina tercapai.', 'Jina rate limit reached.'),
+      _ when status != null && status != 200 =>
+        _text('Respons HTTP Jina ditolak.', 'Unexpected HTTP response from Jina.'),
+      HentaiReaderStage.request || HentaiReaderStage.body => switch (error) {
+        TimeoutException() || DioException(type: DioExceptionType.connectionTimeout ||
+            DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout) =>
+          _text('Koneksi ke Jina gagal: waktu habis.', 'The connection to Jina timed out.'),
+        DioException(type: DioExceptionType.cancel) =>
+          _text('Permintaan Jina dibatalkan.', 'Jina request cancelled.'),
+        _ => _text(
+          'Koneksi ke Jina gagal. Periksa jaringan dan VPN.',
+          'Could not connect to Jina. Check the network and VPN.',
+        ),
+      },
+      HentaiReaderStage.size || HentaiReaderStage.markup =>
+        _text('Respons Jina melebihi batas.', 'The Jina response exceeds the limit.'),
+      HentaiReaderStage.document when error is HentaiAsmrChallenge => _text(
         'Jina menampilkan halaman verifikasi atau login.',
         'Jina returned a verification or login page.',
       ),
-      FormatException() => _text(
-        'Detail atau daftar audio dari Jina tidak dapat diverifikasi.',
-        'The details or audio list from Jina could not be verified.',
-      ),
-      _ => _text(
-        'Koneksi ke Jina gagal. Periksa jaringan dan VPN.',
-        'Could not connect to Jina. Check the network and VPN.',
-      ),
-    } : switch (error) {
+      HentaiReaderStage.mime || HentaiReaderStage.empty || HentaiReaderStage.encoding ||
+          HentaiReaderStage.document =>
+        _text('Respons Jina kosong atau tidak terbaca.', 'Empty or unreadable Jina response.'),
+      HentaiReaderStage.origin || HentaiReaderStage.canonical || HentaiReaderStage.metadata ||
+          HentaiReaderStage.identity || HentaiReaderStage.article =>
+        _text('Identitas karya tidak dapat diverifikasi.', 'Could not verify the work identity.'),
+      HentaiReaderStage.cdn => _text('Tautan audio tidak valid.', 'Invalid audio link.'),
+      HentaiReaderStage.playback =>
+        _text('Audio tidak dapat disiapkan.', 'Could not prepare audio.'),
+      _ => _text('Daftar audio tidak lengkap atau tidak valid.', 'Incomplete or invalid audio list.'),
+    };
+    final http = status == null ? '' : 'HTTP $status · ';
+    final stage = reader.stage.name;
+    return '$reason\nJina · $http${_text('Tahap', 'Stage')}: $stage · '
+        '${_text('Track valid', 'Valid tracks')}: ${reader.validTracks} · '
+        '${_text('URL valid', 'Valid URLs')}: ${reader.validUrls}.';
+  }
+
+  String _directMessage(Object? error, {required HentaiDetailDenied? reader}) {
+    final status = error is DioException ? error.response?.statusCode : null;
+    final reason = reader != null ? _readerMessage(reader, error) : switch (error) {
       _ when error is HentaiDetailDenied || status == 403 => _text(
         'HentaiASMR menolak akses langsung (HTTP 403).',
         'HentaiASMR denied direct access (HTTP 403).',
