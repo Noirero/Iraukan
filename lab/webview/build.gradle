@@ -1,0 +1,25 @@
+plugins {
+    id 'com.android.application' version '8.9.1'
+}
+
+android {
+    namespace 'com.meteor.kikoeruflutter'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.noirero.lab.webview'
+        minSdk 33
+        targetSdk 35
+        ndk { abiFilters 'x86_64' }
+    }
+    sourceSets.main.java.srcDir 'build/lab-src'
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    packaging.jniLibs.excludes += ['**/libwg.so', '**/libwg-quick.so']
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'com.wireguard.android:tunnel:1.0.20260102'
+}

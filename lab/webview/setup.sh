@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "$RUNNER_OS" == Linux && "$GITHUB_REF" == refs/heads/lab/erovoice-webview-vpn ]]
+umask 077
+tmp="$RUNNER_TEMP/webview-lab"
+mkdir "$tmp"
+export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+test -c /dev/kvm
+sudo chown "$(id -u)" /dev/kvm
+if ! command -v wg >/dev/null; then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends wireguard-tools
+fi
+if ! sudo ip link add dev wg-lab type wireguard; then
+    sudo apt-get install -y --no-install-recommends wireguard-go
+    sudo wireguard-go wg-lab
+fi
+sudo ip address add 10.88.0.1/24 dev wg-lab
+for ip in 192.0.2.1 192.0.2.2; do
+    sudo ip address add "$ip/32" dev lo
+done
+wg genkey > "$tmp/server.key"
+sudo wg set wg-lab private-key "$tmp/server.key" listen-port 51820
+for n in 2 3; do
+    wg genkey > "$tmp/client$n.key"
+    sudo wg set wg-lab peer "$(wg pubkey < "$tmp/client$n.key")" allowed-ips "10.88.0.$n/32"
+    cat > "$tmp/$n.conf" <<EOF
+[Interface]
+PrivateKey = $(cat "$tmp/client$n.key")
+Address = 10.88.0.$n/32
+DNS = 10.88.0.1
+[Peer]
+PublicKey = $(wg pubkey < "$tmp/server.key")
+Endpoint = 10.0.2.2:51820
+AllowedIPs = 0.0.0.0/0
+EOF
+done
+sudo ip link set wg-lab up
+mkdir -p src/main/res/raw build/lab-src
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=LabCA \
+    -keyout "$tmp/ca.key" -out src/main/res/raw/lab_ca.pem 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=lab.test \
+    -keyout "$tmp/tls.key" -out "$tmp/tls.csr" 2>/dev/null
+openssl x509 -req -in "$tmp/tls.csr" -CA src/main/res/raw/lab_ca.pem \
+    -CAkey "$tmp/ca.key" -set_serial 10 -days 1 -out "$tmp/tls.pem" \
+    -extfile <(echo 'subjectAltName=IP:192.0.2.1,IP:192.0.2.2')
+
+# Only replace the trace endpoint in the build copy. Keep all VPN checks.
+native=../../android/app/src/main/java/com/meteor/kikoeruflutter
+cp "$native"/{VpnStore,VpnProfile,IraukanVpnService}.java build/lab-src/
+grep -q 'https://www.cloudflare.com/cdn-cgi/trace' "$native/VpnRuntime.java"
+sed 's#https://www.cloudflare.com/cdn-cgi/trace#https://192.0.2.1:8443/trace#' \
+    "$native/VpnRuntime.java" > build/lab-src/VpnRuntime.java
+
+image='system-images;android-36;google_apis;x86_64'
+sdkmanager 'platforms;android-35' 'build-tools;35.0.0' "$image" > "$tmp/sdk.log"
+echo no | avdmanager create avd -n lab -k "$image" --device pixel_6
+emulator -avd lab -no-window -no-boot-anim -no-snapshot -no-audio \
+    -gpu swiftshader_indirect -accel on -cores 2 > "$tmp/emulator.log" 2>&1 &
+emu=$!
+curl --fail --silent --show-error -L https://services.gradle.org/distributions/gradle-8.14.3-bin.zip -o "$tmp/g.zip"
+echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  $tmp/g.zip" | sha256sum -c -
+unzip -q "$tmp/g.zip" -d "$tmp"
+"$tmp/gradle-8.14.3/bin/gradle" --no-daemon --console=plain assembleDebug
+kill -0 "$emu" || { tail -20 "$tmp/emulator.log"; exit 1; }
+timeout 180 adb wait-for-device
+timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
+adb shell input keyevent 82
+adb install -t build/outputs/apk/debug/*-debug.apk
+adb shell appops set com.noirero.lab.webview ACTIVATE_VPN allow

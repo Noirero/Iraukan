@@ -1,0 +1,31 @@
+name: "LAB ONLY: WebView VPN isolation"
+on:
+  push:
+    branches: [lab/erovoice-webview-vpn]
+    paths: ['lab/webview/**', '.github/workflows/erovoice_lab.yml']
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: lab/webview
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up a throwaway Android device and WireGuard peer
+        run: bash setup.sh
+      - name: Run the synthetic traffic experiment
+        run: timeout 420 python3 observe.py
+      - name: Remove local lab state
+        if: always()
+        run: |
+          adb emu kill || true
+          sudo ip link del wg-lab || true
+          sudo ip addr del 192.0.2.1/32 dev lo || true
+          sudo ip addr del 192.0.2.2/32 dev lo || true
+          du -sh build "$RUNNER_TEMP/webview-lab" "$HOME/.android/avd" || true
+          rm -rf -- "$RUNNER_TEMP/webview-lab" build src/main/res/raw
