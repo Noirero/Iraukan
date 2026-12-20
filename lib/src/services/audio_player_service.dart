@@ -1290,31 +1290,45 @@ class AudioPlayerService {
       existingIndex[_queue[i].id] = i;
     }
 
-    bool appended = false;
+    bool changed = false;
     for (final track in tracks) {
-      final existing = existingIndex[track.id];
+      var entry = track;
+      var existing = existingIndex[entry.id];
+      if (existing != null && LocalFileUrl.isLocalFileUrl(track.url) &&
+          track.workId != null && track.hash?.isNotEmpty == true) {
+        // A restored online entry must not win over the file just verified
+        // by Downloads or Favorites. Legacy native tracks lack a source key.
+        final source = track.sourceKey ?? UnifiedSourceKind.asmrOne.id;
+        final queued = _queue[existing];
+        if (queued.workId != track.workId || queued.hash != track.hash ||
+            (queued.sourceKey ?? UnifiedSourceKind.asmrOne.id) != source) {
+          // Disambiguate the queue slot only; retain the logical track ID.
+          entry = track.copyWith(
+            id: 'offline:$source:${track.workId}:${track.id}',
+            sourceTrackId: track.sourceTrackId ?? track.id,
+          );
+          existing = existingIndex[entry.id];
+        }
+        if (existing != null && _queue[existing].url != entry.url) {
+          _queue[existing] = entry;
+          changed = true;
+        }
+      }
       if (existing != null) {
         indexMap[track.id] = existing;
         continue;
       }
 
-      _queue.add(track);
+      _queue.add(entry);
       final newIndex = _queue.length - 1;
-      existingIndex[track.id] = newIndex;
+      existingIndex[entry.id] = newIndex;
       indexMap[track.id] = newIndex;
-      appended = true;
+      changed = true;
     }
 
-    if (appended) {
+    if (changed) {
       _queueController.add(List.from(_queue));
       await persistPlaybackSession();
-    }
-
-    // Ensure we still report indexes for tracks that already existed
-    for (final track in tracks) {
-      indexMap[track.id] ??=
-          existingIndex[track.id] ??
-          _queue.indexWhere((element) => element.id == track.id);
     }
 
     return indexMap;

@@ -842,6 +842,35 @@ void main() {
     });
   }
 
+  for (final source in [null, 'asmr_one', 'hentai_asmr']) {
+    test('offline append selects the verified file over an existing $source URL', () async {
+      const local = AudioTrack(
+        id: 'same', hash: 'same', title: 'Track01.wav', workId: 1683351,
+        sourceKey: 'asmr_one', sourceTrackId: 'same',
+        url: 'file:///downloads/1683351/Track01.wav',
+      );
+      final remote = AudioTrack(
+        id: local.id, hash: local.hash, title: local.title, workId: local.workId,
+        sourceKey: source, url: 'https://media.invalid/old.wav',
+      );
+      final service = AudioPlayerService.forTesting(_Player(), queue: [remote]);
+      addTearDown(service.dispose);
+      VpnRoute.blocked = true;
+      addTearDown(() => VpnRoute.blocked = false);
+      final target = (await service.appendTracks([local]))[local.id]!;
+      expect(service.queue[target].url, local.url);
+      expect(service.queue[target].playbackHeaders, isEmpty);
+      expect(service.queue[target].sourceTrackId, 'same');
+      expect((await service.appendTracks([local]))[local.id], target);
+      if (source == 'hentai_asmr') {
+        expect(service.queue.first, remote);
+        expect(service.queue, hasLength(2));
+      } else {
+        expect(service.queue, hasLength(1));
+      }
+    });
+  }
+
   test('a lost VPN blocks HLS start and replay', () async {
     final player = _Player();
     final service = AudioPlayerService.forTesting(player);

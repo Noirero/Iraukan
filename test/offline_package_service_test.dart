@@ -470,17 +470,19 @@ void main() {
     expect(await scan(), isEmpty);
   });
 
-  test('two sources claiming one local path cannot prove which track was saved', () async {
-    final native = _task('a', _done);
-    final other = _task('hentai_asmr:42:a', _done).copyWith(fileName: native.fileName);
-    final file = await File('${downloads.path}/42/${native.fileName}').create(recursive: true);
-    await file.writeAsBytes(_mp3);
-    await restore([native, other], ready: false);
-    expect(await service.getDownloadedFilePath(42, native.hash), isNull);
-    expect(await service.getDownloadedFilePath(42, other.hash), isNull);
-    expect(await service.offlineFileCheck(42, file.parent.path)(file.path), isFalse);
-    expect(await file.readAsBytes(), _mp3);
-  });
+  for (final path in ['a.mp3', './a.mp3']) {
+    test('two sources claiming one local path ($path) cannot prove which track was saved', () async {
+      final native = _task('a', _done);
+      final other = _task('hentai_asmr:42:a', _done).copyWith(fileName: path);
+      final file = await File('${downloads.path}/42/${native.fileName}').create(recursive: true);
+      await file.writeAsBytes(_mp3);
+      await restore([native, other], ready: false);
+      expect(await service.getDownloadedFilePath(42, native.hash), isNull);
+      expect(await service.getDownloadedFilePath(42, other.hash), isNull);
+      expect(await service.offlineFileCheck(42, file.parent.path)(file.path), isFalse);
+      expect(await file.readAsBytes(), _mp3);
+    });
+  }
 
   test('EroVoice rechecks completed byte length before local playback', () async {
     final task = _task(

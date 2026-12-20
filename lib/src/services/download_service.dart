@@ -1430,14 +1430,13 @@ class DownloadService {
     final workDir = _workDirectoryForMetadata(
       await _getDownloadDirectory(), workId, task.workMetadata,
     );
-    final file = File(
-      DownloadFilePathService.localPathForRelativePath(
-        rootPath: workDir.path,
-        relativePath: task.fileName,
-      ),
+    // Restored task names may use different separators or ./ for one file.
+    String destination(DownloadTask item) => DownloadFilePathService.localPathForRelativePath(
+      rootPath: workDir.path, relativePath: item.fileName,
     );
+    final file = File(destination(task));
     if (!_tasks.contains(task) || _tasks.any((other) =>
-        other.workId == workId && other.id != task.id && other.fileName == task.fileName)) {
+        other.workId == workId && other.id != task.id && destination(other) == file.path)) {
       return null;
     }
     return await _completeFile(file, task) ? file.path : null;
