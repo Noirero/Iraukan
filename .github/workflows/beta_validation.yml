@@ -195,12 +195,22 @@ jobs:
           emulator -avd browser -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader -accel on -cores 2 > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emu=$!
           trap 'adb emu kill || true' EXIT
-          trap 'tail -40 "$RUNNER_TEMP/emulator.log"; df -h "$RUNNER_TEMP"' ERR
+          trap 'grep -E "ERROR|FATAL|WARNING" "$RUNNER_TEMP/emulator.log" | tail -20; df -h "$RUNNER_TEMP"' ERR
           timeout 240 bash -ec 'until [[ $(adb -e get-state 2>/dev/null) == device ]]; do kill -0 "$1"; sleep 2; done' _ "$emu"
           timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
           adb shell wm dismiss-keyguard
           adb shell dumpsys webviewupdate | grep 'Current WebView'
-          android/gradlew -p android --no-daemon --max-workers=2 -Ptarget-platform=android-x64 :app:connectedBetaDebugAndroidTest
+          trap - ERR
+          # WireGuard uses records. AGP 8.9 defaults global synthetics off
+          # for debuggable Java 11 apps, unlike the release variant.
+          android/gradlew -p android --no-daemon --max-workers=2 -Ptarget-platform=android-x64 \
+            -Pandroid.enableApiModelingAndGlobalSynthetics=true :app:connectedBetaDebugAndroidTest \
+            > "$RUNNER_TEMP/browser-test.log" 2>&1 || {
+              grep -E 'FAILED|error:|FAILURE|Exception|Could not|Caused by|AssertionError' "$RUNNER_TEMP/browser-test.log" | tail -30 || true
+              tail -40 "$RUNNER_TEMP/browser-test.log"
+              exit 1
+            }
+          tail -15 "$RUNNER_TEMP/browser-test.log"
           grep -r --include='*.xml' 'name="clearingTheTabRemovesOnlyItsProfileCookies"' build/app/outputs/androidTest-results
           adb emu kill
           wait "$emu" || true
