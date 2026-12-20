@@ -28,7 +28,7 @@ lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
 steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'slow', 'loss', 'watch', 'off', 'revoke', 'grace')
 policies = ('one', 'two', 'three', 'stage')
-delays = {'fast': 400, 'medium': 1600, 'long': 2500, 'over': 3600, 'busy': 0, 'loss': 0,
+delays = {'fast': 400, 'medium': 1600, 'long': 2500, 'drain': 3600, 'over': 3600, 'busy': 0, 'loss': 0,
           'revoke': 700, 'switch': 700, 'reconnect': 700, 'off': 700}
 trials = {p + event: event for p in policies for event in delays}
 steps += tuple(trials)
@@ -451,6 +451,8 @@ def barrier(name):
         starts[step] = time.monotonic()
         if trials[step] == 'revoke':
             adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'ignore')
+            check(b'ignore' in adb('shell', 'appops', 'get', APP, 'ACTIVATE_VPN'), 'revocation not applied')
+            print(f'TRIGGER {step} command_ms={(time.monotonic()-starts[step])*1000:.1f}', flush=True)
     elif name.startswith('live_'):
         step = name[5:]
         released = time.monotonic()

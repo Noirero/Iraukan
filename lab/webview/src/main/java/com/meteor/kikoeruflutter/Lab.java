@@ -302,7 +302,7 @@ public final class Lab extends Activity {
 
     private boolean tryOpen(String path, boolean separate, boolean direct) throws Exception {
         Network network = verified(direct);
-        if (network == null) return false;
+        if (network == null || VpnService.prepare(this) != null) return false;
         ui(() -> {
             require(network.equals(getSystemService(ConnectivityManager.class).getBoundNetworkForProcess()), "stale");
             proxy.allow(network, !"grace".equals(path));
@@ -483,7 +483,7 @@ public final class Lab extends Activity {
         barrier("restore_matrix");
         for (String policy : new String[]{"one", "two", "three", "stage"}) {
             connect(ids[1]);
-            for (String event : new String[]{"fast", "medium", "long", "over", "busy", "loss",
+            for (String event : new String[]{"fast", "medium", "long", "drain", "over", "busy", "loss",
                     "revoke", "switch", "reconnect", "off"}) {
                 trial(ids, policy, event);
             }
@@ -521,6 +521,7 @@ public final class Lab extends Activity {
             require(occupied.await(5, TimeUnit.SECONDS), "worker_not_busy");
         }
         long start = SystemClock.elapsedRealtime();
+        require(VpnService.prepare(this) == null, "permission_before_probe");
         long[] nativeTimes = {-1, -1};
         Future<Boolean> probe = vpn.worker.submit(() -> {
             nativeTimes[0] = SystemClock.elapsedRealtime() - start;
@@ -533,24 +534,27 @@ public final class Lab extends Activity {
         });
         // The runner waits for the HTTPS request before triggering the change.
         if (plan || revoke) barrier("fire_" + step);
-        boolean expired = false, soft = false, passed = false;
-        if (!plan) {
-            if (staged) {
-                try {
-                    probe.get(start + 1000 - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
-                } catch (TimeoutException timeout) {
+        boolean expired = false, soft = false, passed = false, permitted = true;
+        // A successful, in-flight HTTPS check is not proof of continuing VPN
+        // consent. Check on each elapsed second and again before releasing traffic.
+        for (int limit = 1000; !plan && limit <= budget; limit += 1000) {
+            try {
+                passed = probe.get(start + limit - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
+                permitted = VpnService.prepare(this) == null;
+                break;
+            } catch (TimeoutException timeout) {
+                expired = limit == budget;
+                if (expired) break;
+                permitted = VpnService.prepare(this) == null;
+                if (!permitted) break;
+                if (staged && !soft) {
                     proxy.pauseNew(true);
                     soft = true;
                 }
             }
-            try {
-                passed = probe.get(start + budget - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
-            } catch (TimeoutException timeout) {
-                expired = true;
-            }
         }
         long decision = SystemClock.elapsedRealtime() - start;
-        boolean survived = passed && !closed;
+        boolean survived = permitted && passed && !closed;
         if (survived) {
             require(!loss && !revoke && !plan, "unsafe_continuation");
             proxy.pauseNew(false);
@@ -567,11 +571,12 @@ public final class Lab extends Activity {
         // Only the over-budget healthy control attempts to interrupt active
         // native I/O. A cancelled Future is not evidence that check() stopped.
         boolean cancel = (busy || event.equals("over")) && expired && probe.cancel(!busy);
+        if (expired) permitted = VpnService.prepare(this) == null;
         barrier("sealed_" + step);
         boolean healthy = verified(true) != null; // FIFO fence behind check(), including after cancel
         long drained = SystemClock.elapsedRealtime() - start;
         require((busy && cancel) ? nativeTimes[0] < 0 : nativeTimes[1] >= 0, "native_fence");
-        if (revoke) require(VpnService.prepare(this) != null, "permission");
+        require(permitted != revoke, "permission");
         if (loss || revoke) require(!healthy && !survived, "unexpected_route");
         else if (!event.equals("over")) require(healthy, "unhealthy_control");
         long change = -1;
@@ -584,6 +589,7 @@ public final class Lab extends Activity {
             } else connect(ids[0]);
         }
         log("STATE trial " + step + " decision_ms=" + decision + " closed_ms=" + (closedAt - start)
+                + " https_ok=" + passed + " permitted=" + permitted
                 + " change_ms=" + change + " expired=" + expired + " held=" + held
                 + " survived=" + survived + " false_positive=" + (!plan && !loss && !revoke && !survived)
                 + " cancel=" + cancel + " native_start_ms=" + nativeTimes[0] + " native_end_ms=" + nativeTimes[1]
