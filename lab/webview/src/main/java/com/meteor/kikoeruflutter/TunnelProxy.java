@@ -1,17 +1,26 @@
 package com.meteor.kikoeruflutter;
 
+import android.net.DnsResolver;
 import android.net.Network;
+import android.os.CancellationSignal;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Lab only: opaque TLS, exact fixture origins, VPN-scoped DNS and pinned answers. */
@@ -20,6 +29,8 @@ final class TunnelProxy {
     static final String ORIGIN = "https://" + HOST + ":8446";
     private final ServerSocket server;
     private final Set<Socket> sockets = new HashSet<>();
+    private final Set<CancellationSignal> queries = new HashSet<>();
+    final Set<String> noIPv4 = ConcurrentHashMap.newKeySet();
     final AtomicInteger denied = new AtomicInteger();
     private Network bound;
     private boolean forceReset;
@@ -38,17 +49,20 @@ final class TunnelProxy {
 
     String address() { return "http://127.0.0.1:" + server.getLocalPort(); }
 
-    synchronized boolean blocked() { return bound == null && sockets.isEmpty(); }
+    synchronized boolean blocked() { return bound == null && sockets.isEmpty() && queries.isEmpty(); }
 
     synchronized void allow(Network network, boolean reset) {
         if (network == null || bound != null) throw new IllegalStateException();
         forceReset = reset;
+        noIPv4.clear();
         bound = network;
     }
 
     synchronized void block() {
         generation++;
         bound = null;
+        for (CancellationSignal query : queries) query.cancel();
+        queries.clear();
         for (Socket socket : sockets) {
             // Abort live transfers rather than queuing a FIN behind unacknowledged data.
             if (forceReset) {
@@ -74,6 +88,29 @@ final class TunnelProxy {
         new Thread(() -> connect(client, lease), "lab-tunnel").start();
     }
 
+    // Use a typed query on the verified network. AAAA is for lab controls only.
+    static List<InetAddress> resolve(Network network, String host, int type,
+                                     CancellationSignal cancel) throws IOException {
+        CompletableFuture<List<InetAddress>> result = new CompletableFuture<>();
+        DnsResolver.getInstance().query(network, host, type,
+                DnsResolver.FLAG_NO_CACHE_LOOKUP | DnsResolver.FLAG_NO_CACHE_STORE | DnsResolver.FLAG_NO_RETRY,
+                Runnable::run, cancel, new DnsResolver.Callback<List<InetAddress>>() {
+                    @Override public void onAnswer(List<InetAddress> addresses, int code) {
+                        if (code == 0) result.complete(addresses);
+                        else result.completeExceptionally(new IOException());
+                    }
+                    @Override public void onError(DnsResolver.DnsException e) {
+                        result.completeExceptionally(e);
+                    }
+                });
+        try {
+            return result.get(4, TimeUnit.SECONDS);
+        } catch (InterruptedException | ExecutionException | TimeoutException e) {
+            cancel.cancel();
+            throw new IOException(e);
+        }
+    }
+
     private void connect(Socket client, int lease) {
         Socket remote = null;
         try {
@@ -88,7 +125,7 @@ final class TunnelProxy {
                 last = (last << 8) | b;
             }
             String first = header.toString("US-ASCII").split("\r\n", 2)[0];
-            if (!first.matches("CONNECT (v[46]|t[46]-[a-z]+-[0-9]{1,5})\\.lab\\.test:8446 HTTP/1\\.1")) {
+            if (!first.matches("CONNECT (v[46]|mix|t[46]-[a-z]+-[0-9]{1,5})\\.lab\\.test:8446 HTTP/1\\.1")) {
                 if (first.startsWith("CONNECT blocked4.lab.test:8446 ")) denied.getAndUpdate(x -> x | 1);
                 if (first.startsWith("CONNECT blocked6.lab.test:8446 ")) denied.getAndUpdate(x -> x | 2);
                 client.getOutputStream().write("HTTP/1.1 403 Denied\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
@@ -96,14 +133,28 @@ final class TunnelProxy {
             }
             String host = first.substring(8, first.indexOf(':'));
             Network network;
+            CancellationSignal query = new CancellationSignal();
             synchronized (this) {
                 if (bound == null || lease != generation) return;
                 network = bound;
+                queries.add(query);
             }
             // Do not hold the shutdown lock across DNS. A stale response cannot open a socket.
-            InetAddress address = network.getByName(host);
-            String pin = host.charAt(1) == '6' ? "2001:db8:99::1" : "192.0.2.1";
-            if (!address.equals(InetAddress.getByName(pin))) throw new IOException();
+            List<InetAddress> answers;
+            try {
+                answers = resolve(network, host, DnsResolver.TYPE_A, query);
+            } finally {
+                synchronized (this) { queries.remove(query); }
+            }
+            if (answers.isEmpty()) {
+                synchronized (this) {
+                    if (lease == generation) noIPv4.add(host);
+                }
+                client.getOutputStream().write("HTTP/1.1 403 No IPv4\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                return;
+            }
+            InetAddress address = answers.get(0);
+            if (!(address instanceof Inet4Address) || !"192.0.2.1".equals(address.getHostAddress())) return;
             synchronized (this) {
                 if (bound != network || lease != generation) return;
                 remote = network.getSocketFactory().createSocket();

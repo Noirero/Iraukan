@@ -26,7 +26,9 @@ datagrams = collections.Counter()
 violations = set()
 lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
-steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'loss', 'watch', 'off', 'revoke', 'grace')
+steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'slow', 'loss', 'watch', 'off', 'revoke', 'grace')
+probe_cost = []
+probe_count = 0
 flows = collections.defaultdict(set)
 starts = {}
 last_tick = {}
@@ -55,7 +57,7 @@ def until(condition, message):
 
 
 def page(name):
-    links = {'link': '/get', 'popup': '/unexpected-popup', 'away': '/leave',
+    links = {'link': '/get', 'popup': '/unexpected-popup', 'away': '/leave', 'onlysix': '/to-six',
              'download': '/sample', 'scheme': 'lab-blocked://test',
              'cleartext': 'http://blocked4.lab.test:8080/outside'}
     if name in links:
@@ -71,7 +73,7 @@ def page(name):
                 '<button type="button" onclick="location=\'/unexpected-js\'">Needs JavaScript</button>'
                 '<script>location="/unexpected-js"</script>')
     elif name in steps:
-        body = ''.join(f'<iframe src="https://v{v}.lab.test:8446/stream/{name}{v}"></iframe>' for v in '46')
+        body = f'<iframe src="https://mix.lab.test:8446/stream/{name}4"></iframe>'
         body += """<script>fetch('/unexpected-js');
           const pc = new RTCPeerConnection({iceServers:[{urls:'stun:192.0.2.2:3478'}]});
           pc.createDataChannel('lab'); pc.createOffer().then(o=>pc.setLocalDescription(o));</script>"""
@@ -128,6 +130,8 @@ class Server(http.server.ThreadingHTTPServer):
                 violations.add('direct_tcp')
             if lane.startswith('excluded'):
                 violations.add('excluded_tcp')
+            if lane == '6':
+                violations.add('ipv6_tcp')
         sock.settimeout(12)
         if self.ssl:
             sock = self.ssl.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
@@ -156,11 +160,30 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
+        global probe_count
         name = self.path.lstrip('/').split('?', 1)[0]
         route = ROUTES.get(self.client_address[0], 'direct')
         family = HOSTS[self.server.server_address[0]]
+        probe = 0
         with lock:
             events[route, name, self.command] += 1
+            if name == 'trace' and phase == 'slow':
+                probe_count += 1
+                probe = probe_count
+            if family != '4':
+                violations.add('wrong_family')
+            host = self.headers.get('Host')
+            if name in ('post', 'submit-post') or name.startswith('stream/'):
+                if host != 'mix.lab.test:8446':
+                    violations.add('missing_mixed_origin')
+            elif name.startswith('tick/'):
+                if not re.fullmatch(r't4-[a-z]+-[0-9]+\.lab\.test:8446', host or ''):
+                    violations.add('wrong_tick_origin')
+            elif name == 'favicon.ico':
+                if host not in ('v4.lab.test:8446', 'mix.lab.test:8446'):
+                    violations.add('wrong_favicon_origin')
+            elif name != 'trace' and host != 'v4.lab.test:8446':
+                violations.add('unexpected_host')
             if name.startswith('tick/'):
                 last_tick[name[5:]] = time.monotonic()
             if name.startswith(('stream/', 'tick/')):
@@ -168,12 +191,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 flows[family, route, self.client_address[1]].add(name)
                 if family != key[-1] or route != expected(key[:-1]):
                     violations.add('stream_route')
-            elif name == 'favicon.ico':
-                if self.headers.get('Host') != f'v{family}.lab.test:8446':
-                    violations.add('favicon_wrong_family')
-            elif family != ('6' if name in ('post', 'submit-post') else '4'):
-                violations.add('wrong_family_' + name)
-            if name in ('unexpected-popup', 'outside', 'unexpected-js'):
+            if name in ('unexpected-popup', 'outside', 'unexpected-js', 'unexpected-six',
+                        'unverified', 'disabled', 'manual'):
                 violations.add('forbidden_destination')
             if self.headers.get('Authorization') or self.headers.get('Proxy-Authorization'):
                 violations.add('credentials')
@@ -206,8 +225,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             try:
                 i = 0
                 while True:
-                    host = f't{key[-1]}-{key[:-1]}-{i}.lab.test'
-                    self.wfile.write(f'<img src="https://{host}:8446/tick/{key}">'.encode() + b'x' * 1024)
+                    # Fresh mixed and AAAA-only hosts keep DNS and HTTPS active together.
+                    pair = (f'<img src="https://t4-{key[:-1]}-{i}.lab.test:8446/tick/{key}">'
+                            f'<img src="https://t6-{key[:-1]}-{i}.lab.test:8446/unexpected-six">')
+                    self.wfile.write(pair.encode() + b'x' * 1024)
                     i += 1
                     time.sleep(0.1)
             except TimeoutError:
@@ -219,9 +240,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     sample(key)
                     del streams[key]
                     active[key] -= 1
-        redirects = {'submit-get': 'https://v6.lab.test:8446/post',
-                     'submit-post': 'https://v4.lab.test:8446/finish',
-                     'leave': 'https://blocked6.lab.test:8446/outside'}
+        redirects = {'submit-get': 'https://mix.lab.test:8446/post',
+                      'submit-post': 'https://v4.lab.test:8446/finish',
+                      'to-six': 'https://v6.lab.test:8446/unexpected-six',
+                      'leave': 'https://blocked6.lab.test:8446/outside'}
+        if probe == 3:
+            # Only delay verification. The peer, DNS and browser stream stay live.
+            time.sleep(1.6)
         self.send_response((307 if name == 'submit-post' else 302) if name in redirects else 200)
         self.send_header('Cache-Control', 'no-store')
         if name in ('other', 'seed'):
@@ -247,6 +272,14 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(content)))
         self.end_headers()
         self.wfile.write(content)
+        if probe:
+            # Linux TCP_INFO, encrypted TCP bytes at response write, excluding IP/WG overhead.
+            info = self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 208)
+            rx = struct.unpack_from('=Q', info, 128)[0]
+            tx = struct.unpack_from('=Q', info, 200)[0]
+            with lock:
+                probe_cost.append((rx, tx))
+            print(f'PROBE {probe} delay_ms={1600 if probe == 3 else 0} received={rx} sent={tx}', flush=True)
 
     do_POST = do_GET
 
@@ -312,6 +345,9 @@ def check_capture():
             known[family, route, port] = alias
     summarize(boot, 'before-install', times[0], [], {})
     hits = summarize(raw, 'installed', times[0], marks, known)
+    print('UNDERLAY per transition', {step: sum(n for hit, n in hits.items()
+          if hit[-2].removeprefix('sealed_').removeprefix('end_') == step) for step in steps})
+    check(packets(raw, 'udp dst port 51820'), 'missing WireGuard transport control')
     check(not other and not hits, 'direct synthetic traffic on underlay')
 
 
@@ -321,7 +357,8 @@ def expected(step):
 
 def snapshot(step):
     with lock:
-        return {k: (events[expected(step), 'tick/' + k, 'GET'], sample(k)) for k in (step+'4', step+'6')}
+        k = step + '4'
+        return {k: (events[expected(step), 'tick/' + k, 'GET'], sample(k))}
 
 
 def restore_peer():
@@ -339,6 +376,7 @@ def restore_peer():
 def dns_report(tmp, complete):
     counts = collections.Counter()
     covered = set()
+    controls = set()
     for line in (tmp / 'dns.log').read_text().splitlines():
         if line == 'READY':
             continue
@@ -349,17 +387,27 @@ def dns_report(tmp, complete):
             continue
         if resolver != 'tunnel' or route == 'direct' or label.startswith(('blocked', 'unexpected')):
             violations.add('dns_' + route)
+        if label in ('mix', 'v6'):
+            controls.add((label, kind))
         if label.startswith('t'):
-            family, step, _ = label.split('-')
+            family, step, seq = label.split('-')
             if route != expected(step):
                 violations.add('dns_wrong_tunnel')
-            if (family, kind) in (('t4', '1'), ('t6', '28')):
-                covered.add((step, family))
+            if seq == '0':
+                covered.add((step, family, kind))
+            elif kind != '1':
+                violations.add('non_a_browser_query')
             if step in sealed and int(stamp) > sealed[step]:
                 violations.add('late_dns_' + step)
-    print('DNS (resolver, path, type)', dict(counts), 'stream cases', len(covered), flush=True)
+        elif kind == '28' and label not in ('mix', 'v6'):
+            violations.add('unexpected_aaaa')
+    print('DNS (resolver, path, type)', dict(counts), 'mixed/only6 coverage', len(covered), flush=True)
     if complete:
-        check(counts['underlay', 'direct', '1'] and len(covered) == 2 * len(steps), 'DNS coverage')
+        check(counts['underlay', 'direct', '1'] and controls == {(h, q) for h in ('mix', 'v6') for q in ('1', '28')},
+              'redirect DNS coverage')
+        check(covered == {(s, f, q) for s in steps for f in ('t4', 't6') for q in ('1', '28')}, 'stream DNS coverage')
+        check(sum(n for (resolver, _, q), n in counts.items() if resolver == 'tunnel' and q == '28')
+              == 2 + 2 * len(steps), 'unexpected AAAA beyond controls')
 
 
 def barrier(name):
@@ -398,7 +446,7 @@ def barrier(name):
     else:
         check(name in steps, 'unknown transition')
         until(lambda: all(active[k] and n >= 2 and b > 0 for k, (n, b) in snapshot(name).items()),
-              'missing live dual-stack stream: ' + name)
+              'missing live mixed-origin IPv4 stream: ' + name)
         starts[name] = time.monotonic()
         if name == 'background':
             adb('shell', 'input', 'keyevent', 'HOME')
@@ -456,7 +504,7 @@ def run(tmp):
         finally:
             log.terminate()
     for name in ('other', 'seed', 'verify', 'othercheck', 'cleared', 'otheragain', 'link', 'get', 'submit-get',
-                 'post', 'submit-post', 'finish', 'leave', 'sample', 'needsjs'):
+                 'post', 'submit-post', 'finish', 'onlysix', 'to-six', 'leave', 'sample', 'needsjs'):
         method = 'POST' if name in ('submit-post', 'finish') else 'GET'
         with lock:
             check(events['A', name, method] == 1 and sum(v for (_, n, _), v in events.items() if n == name) == 1,
@@ -468,8 +516,10 @@ def run(tmp):
     dns_report(tmp, True)
     with lock:
         check(finished == set(steps), 'missing transition')
-        check(all(connections[k, lane] for k in ('A', 'B') for lane in ('4', '6', 'trace')),
+        check(all(connections[k, lane] for k in ('A', 'B') for lane in ('4', 'trace')),
               'missing VPN path')
+        check(len(probe_cost) == 3 and all(rx and tx for rx, tx in probe_cost), 'missing probe metrics')
+        check(last_tick['slow4'] - starts['slow'] > 3, 'no healthy traffic during slow probe')
         check(all(snapshot_value == (events[expected(s), 'tick/' + key, 'GET'], acked[key])
                   for s, pairs in baseline.items() for key, snapshot_value in pairs.items()), 'late stream traffic')
     check(not violations, 'violations: ' + ','.join(sorted(violations)))

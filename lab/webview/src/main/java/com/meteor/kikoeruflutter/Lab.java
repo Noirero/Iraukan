@@ -5,12 +5,14 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.net.ConnectivityManager;
+import android.net.DnsResolver;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Message;
 import android.os.SystemClock;
 import android.util.Log;
@@ -32,6 +34,7 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
 import java.io.File;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Map;
@@ -48,6 +51,7 @@ public final class Lab extends Activity {
     private static final String TAG = "HiraukanLab";
     private static final AtomicBoolean started = new AtomicBoolean();
     private static final String ORIGIN = TunnelProxy.ORIGIN;
+    private static final String NO_IPV4 = "Tujuan tidak memiliki alamat IPv4. Halaman diblokir.";
     private TextView domain;
     private Button back, close;
     private LinearLayout root;
@@ -56,6 +60,7 @@ public final class Lab extends Activity {
     private volatile boolean foreground, focused, rotated, closed = true;
     private volatile String title = "", phase = "startup";
     private volatile boolean popup, download, scheme, cleartext, outside;
+    private volatile boolean refusedRedirect, deadlineExpired;
     private volatile long blockedAt, closedAt;
     private volatile String visibleHost;
     private WebView view;
@@ -149,6 +154,7 @@ public final class Lab extends Activity {
 
     private static boolean allowed(Uri uri) {
         return "https".equals(uri.getScheme()) && ("v4.lab.test:8446".equals(uri.getEncodedAuthority())
+                || "mix.lab.test:8446".equals(uri.getEncodedAuthority())
                 || "v6.lab.test:8446".equals(uri.getEncodedAuthority()));
     }
 
@@ -183,7 +189,18 @@ public final class Lab extends Activity {
         view.setWebViewClient(new WebViewClient() {
             @Override public void onReceivedError(WebView source, WebResourceRequest req,
                     android.webkit.WebResourceError error) {
-                if (source == view && req.isForMainFrame()) log("ERROR main=" + error.getErrorCode());
+                if (source != view || !req.isForMainFrame()) return;
+                String host = req.getUrl().getHost();
+                if (host != null && proxy.noIPv4.contains(host)) {
+                    source.post(() -> {
+                        if (source != view) return;
+                        shutdown();
+                        domain.setText(NO_IPV4);
+                        refusedRedirect = true;
+                    });
+                } else {
+                    log("ERROR main=" + error.getErrorCode());
+                }
             }
 
             @Override public boolean shouldOverrideUrlLoading(WebView source, WebResourceRequest req) {
@@ -241,7 +258,10 @@ public final class Lab extends Activity {
         worker(() -> {
             vpn.store.require(true);
             vpn.arm(id);
-            require(!"connected".equals(vpn.snapshot().get("state")) && proxy.blocked(), "unverified");
+            return null;
+        });
+        require(!tryOpen("unverified", true, true) && proxy.blocked() && closed, "unverified");
+        worker(() -> {
             vpn.connect();
             Map<String, Object> state = vpn.snapshot();
             require("connected".equals(state.get("state")), "vpn_" + state.get("reason"));
@@ -263,16 +283,21 @@ public final class Lab extends Activity {
 
     private void open(String path, boolean separate) throws Exception {
         phase = path;
-        Network network = verified(true);
-        require(network != null, "no_verified_network");
+        require(tryOpen(path, separate, true), "no_verified_network");
+        await(() -> title.equals("ok-" + path), "page");
+        require(TunnelProxy.HOST.equals(visibleHost), "domain");
+    }
+
+    private boolean tryOpen(String path, boolean separate, boolean direct) throws Exception {
+        Network network = verified(direct);
+        if (network == null) return false;
         ui(() -> {
             require(network.equals(getSystemService(ConnectivityManager.class).getBoundNetworkForProcess()), "stale");
             proxy.allow(network, !"grace".equals(path));
             show(path, separate);
             return null;
         });
-        await(() -> title.equals("ok-" + path), "page");
-        require(TunnelProxy.HOST.equals(visibleHost), "domain");
+        return true;
     }
 
     private void stopPage() throws Exception {
@@ -306,17 +331,26 @@ public final class Lab extends Activity {
     }
 
     private void navigation() throws Exception {
+        checkAAAA("mix.lab.test");
+        checkAAAA("v6.lab.test");
         open("link", true);
         tap();
         await(() -> "ok-get".equals(title), "link");
         log("PASS touch_link");
         tap();
-        await(() -> "ok-post".equals(title) && "v6.lab.test".equals(visibleHost), "get_redirect");
-        log("PASS touch_get_v6");
+        await(() -> "ok-post".equals(title) && "mix.lab.test".equals(visibleHost), "get_redirect");
+        log("PASS touch_get_mixed");
         tap();
         await(() -> "ok-finish".equals(title) && TunnelProxy.HOST.equals(visibleHost), "post_redirect");
         stopPage();
-        log("PASS touch_link_get_302_v6_post_307_v4");
+        log("PASS touch_link_get_302_mixed_post_307_v4");
+
+        open("onlysix", true);
+        tap();
+        await(() -> refusedRedirect, "missing_no_ipv4_message");
+        require(ui(() -> closed && foreground && focused && proxy.blocked()
+                && NO_IPV4.contentEquals(domain.getText()) && proxy.noIPv4.contains("v6.lab.test")), "fallback");
+        log("PASS ipv6_only_redirect_refused_before_upstream_socket");
 
         for (String page : new String[]{"popup", "scheme", "cleartext", "away", "download", "needsjs"}) {
             open(page, true);
@@ -345,6 +379,16 @@ public final class Lab extends Activity {
         await(() -> proxy.denied.get() == 3, "excluded_subresources");
         stopPage();
         log("PASS excluded_subresources");
+    }
+
+    // Independent positive control: prove AAAA exists on the same VPN. The
+    // browser's proxy never receives these answers or uses them to open sockets.
+    private void checkAAAA(String host) throws Exception {
+        Network network = verified(true);
+        require(network != null, "dns_control_network");
+        var answers = TunnelProxy.resolve(network, host, DnsResolver.TYPE_AAAA, new CancellationSignal());
+        require(answers.size() == 1 && answers.get(0).equals(InetAddress.getByName("2001:db8:99::1")),
+                "missing_aaaa");
     }
 
     private void experiment() throws Exception {
@@ -396,10 +440,10 @@ public final class Lab extends Activity {
             return null;
         });
         require(ready.await(10, TimeUnit.SECONDS), "proxy");
-        require(verified(true) == null, "off");
+        require(!tryOpen("disabled", true, true) && proxy.blocked() && closed, "off");
         connect(ids[0]);
-        require(verified(false) == null, "proxy_mode");
-        log("PASS off_and_non_direct_gate");
+        require(!tryOpen("manual", true, false) && proxy.blocked() && closed, "proxy_mode");
+        log("PASS off_unverified_and_non_direct_gate");
         phase = "isolation";
         open("other", false);
         android.webkit.WebStorage other = ui(() -> WebViewCompat.getProfile(view).getWebStorage());
@@ -433,9 +477,12 @@ public final class Lab extends Activity {
             while (!closed) {
                 Thread.sleep(1000);
                 if (closed) return;
+                long start = SystemClock.elapsedRealtime();
                 vpn.worker.submit(vpn::check).get(1, TimeUnit.SECONDS);
+                log("STATE probe_ok elapsed_ms=" + (SystemClock.elapsedRealtime() - start));
             }
         } catch (TimeoutException timeout) {
+            deadlineExpired = true;
             proxy.block();
             log("STATE watchdog_deadline");
             runOnUiThread(this::shutdown);
@@ -447,14 +494,20 @@ public final class Lab extends Activity {
     }
 
     private void transitions(String[] ids) throws Exception {
-        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "watch", "off", "revoke", "grace"}) {
+        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "slow", "loss", "watch", "off", "revoke", "grace"}) {
             if ("grace".equals(step)) {
                 barrier("restore_permission");
                 connect(ids[1]);
                 log("STATE repeat_revoke_without_forced_reset");
             }
+            String only6 = "t6-" + step + "-0.lab.test";
+            checkAAAA(only6);
+            checkAAAA("t4-" + step + "-0.lab.test");
             open(step, true);
+            await(() -> proxy.noIPv4.contains(only6), "missing_ipv6_denial");
+            log("PASS no_ipv4_" + step);
             Thread watcher = null;
+            deadlineExpired = false;
             if ("watch".equals(step)) {
                 worker(() -> { vpn.check(); return null; });
                 require(verified(true) != null, "healthy_probe");
@@ -485,6 +538,11 @@ public final class Lab extends Activity {
                 case "watch":
                     await(() -> closed, "watchdog");
                     break;
+                case "slow":
+                    watcher = new Thread(this::watchPeer, "lab-slow-control");
+                    watcher.start();
+                    await(() -> closed, "slow_control");
+                    break;
                 case "revoke":
                 case "grace":
                     require(VpnService.prepare(this) != null, "permission");
@@ -510,7 +568,10 @@ public final class Lab extends Activity {
             if (change < 0) barrier("sealed_" + step);
             if (watcher != null) {
                 watcher.join(3000);
-                require(!watcher.isAlive() && verified(true) == null, "watchdog_stale");
+                require(!watcher.isAlive() && deadlineExpired, "watchdog_stale");
+                boolean healthy = verified(true) != null;
+                require(healthy == "slow".equals(step), "unexpected_vpn_result");
+                log("STATE watchdog_" + step + " false_positive=" + healthy);
             }
             if ("background".equals(step)) {
                 barrier("resume");

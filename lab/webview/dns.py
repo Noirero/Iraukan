@@ -28,16 +28,17 @@ def reply(data, resolver, source):
     if len(labels) == 3 and labels[1:] == [b'lab', b'test']:
         label = labels[0]
         route = {'10.88.0.2': 'A', '10.88.0.3': 'B'}.get(source, 'direct')
-        known = re.fullmatch(rb'calibrate|(?:v|blocked)[46]|t[46]-[a-z]+-[0-9]+', label)
+        known = re.fullmatch(rb'calibrate|mix|(?:v|blocked)[46]|t[46]-[a-z]+-[0-9]+', label)
         tag = label.decode() if known else 'unexpected'
         print(time.monotonic_ns(), resolver, route, tag, qtype, flush=True)
         if known and qclass == 1:
             code = 0
-            v6 = label.startswith((b'v6', b't6', b'blocked6'))
-            if qtype == (28 if v6 else 1):
+            only6 = label.startswith((b'v6', b't6', b'blocked6'))
+            mixed = label == b'mix' or label.startswith(b't4-')
+            if (qtype == 1 and not only6) or (qtype == 28 and (only6 or mixed)):
                 suffix = '2' if label.startswith(b'blocked') else '1'
-                ip = ('2001:db8:99::' if v6 else '192.0.2.') + suffix
-                addr = socket.inet_pton(socket.AF_INET6 if v6 else socket.AF_INET, ip)
+                ip = ('2001:db8:99::' if qtype == 28 else '192.0.2.') + suffix
+                addr = socket.inet_pton(socket.AF_INET6 if qtype == 28 else socket.AF_INET, ip)
                 record = struct.pack('!HHHIH', 0xc00c, qtype, 1, 0, len(addr)) + addr
     return (data[:2] + struct.pack('!HHHHH', 0x8580 | code, 1, int(bool(record)), 0, 0)
             + data[12:pos+5] + record)
