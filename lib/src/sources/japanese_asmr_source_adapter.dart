@@ -6,6 +6,7 @@ import 'package:html/parser.dart' as parser;
 
 import '../models/work.dart';
 import '../utils/source_request_headers.dart';
+import 'catalog_filter.dart';
 import 'catalog_pager.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'japanese_asmr_verified_catalog.dart';
@@ -673,8 +674,10 @@ class JapaneseAsmrSourceAdapter extends HtmlAudioSiteSourceAdapter with PagedCat
     required int page,
     required int pageSize,
     required String feed,
+    CatalogFilter filter = CatalogFilter.all,
   }) {
     return pagerFor(feed).read(
+      filter: filter,
       page: page,
       pageSize: pageSize,
       maxRounds: (pageSize / 14).ceil() * 2 + 2,

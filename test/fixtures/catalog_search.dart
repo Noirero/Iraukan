@@ -320,4 +320,21 @@ void catalogSearchTests() {
       expect(result.status, UnifiedSearchStatus.complete);
     }
   });
+
+  test('a filtered mirror does not reserve a position ahead of visible works', () async {
+    final search = service((_) => [
+      card('511', 'RJ100002', 'sfw'),
+      card('512', 'RJ100001', 'maniax'),
+      card('513', 'RJ100002', 'extreme'),
+    ].join());
+    for (final keyword in ['Rain', '']) {
+      Future<UnifiedSearchPage> load(CatalogFilter filter) => search.search(
+        keyword: keyword, page: 1, pageSize: 40, filter: filter, enabledSources: {jp},
+      );
+      expect((await load(CatalogFilter.sfw)).works, isEmpty);
+      final adult = await load(CatalogFilter.nsfw);
+      expect(adult.works.map((work) => work.id), [100001, 100002]);
+      expect(adult.works.last.sourceUrl, endsWith('/513/'));
+    }
+  });
 }

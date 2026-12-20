@@ -59,12 +59,14 @@ class UnifiedSourceService {
               pageSize: pageSize,
               category: asmr18Category,
               combined: enabled.length > 1,
+              filter: filter,
             );
-          } else if (adapter is PagedCatalog && enabled.length > 1 && keyword.trim().isEmpty) {
+          } else if (adapter is PagedCatalog && query.isEmpty) {
             result = await (adapter as PagedCatalog).browse(
               page: page,
               pageSize: pageSize,
-              feed: 'combined:${asmr18Category.id}',
+              feed: singleArchive ? 'single' : 'combined:${asmr18Category.id}',
+              filter: filter,
             );
           } else {
             result = await adapter.search(keyword: query, page: page, pageSize: pageSize);
@@ -86,24 +88,25 @@ class UnifiedSourceService {
 
     final pages = selected.map((a) => responses[a.kind]).whereType<SourceSearchPage>();
     final grouped = <String, List<SourceWorkCandidate>>{};
+    final adultKeys = <String>{};
     for (final adapter in selected) {
       for (final candidate in responses[adapter.kind]?.items ?? const <SourceWorkCandidate>[]) {
         if (candidate.ref.source != adapter.kind) continue;
         final key = _canonicalKey(candidate);
         if (exact != null && key != 'id:$exact') continue;
+        // A hidden mirror can veto SFW, but must never set the work's rank.
+        if (filter == CatalogFilter.sfw && CatalogFilter.nsfw.accepts(candidate.work)) {
+          adultKeys.add(key);
+        }
+        if (!filter.accepts(candidate.work)) continue;
         grouped.putIfAbsent(key, () => <SourceWorkCandidate>[]).add(candidate);
       }
     }
 
-    final bundles = <UnifiedWorkBundle>[];
-    for (final entry in grouped.entries) {
-      if (filter == CatalogFilter.sfw &&
-          entry.value.any((item) => CatalogFilter.nsfw.accepts(item.work))) {
-        continue;
-      }
-      final visible = entry.value.where((item) => filter.accepts(item.work)).toList();
-      if (visible.isNotEmpty) bundles.add(_mergeGroup(entry.key, visible));
-    }
+    final bundles = [
+      for (final entry in grouped.entries)
+        if (!adultKeys.contains(entry.key)) _mergeGroup(entry.key, entry.value),
+    ];
 
     // Map insertion order is the provider's browse rank, including ties and
     // re-uploads. Only search and federated results have a separate ranking.

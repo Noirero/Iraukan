@@ -538,6 +538,9 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
           S.of(context).noWorks,
           style: Theme.of(context).textTheme.titleLarge,
         ),
+        action: worksState.displayMode != DisplayMode.all && worksState.hasMore
+            ? TextButton(onPressed: notifier.loadMore, child: Text(S.of(context).nextPage))
+            : null,
         message: Text(
           filter != CatalogFilter.all
               ? id

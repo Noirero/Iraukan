@@ -17,7 +17,11 @@ import 'unified_work_detail_screen.dart';
 /// query-builder remains available as Advanced Search for users who need its
 /// tag/circle/VA syntax and server-specific filters.
 class UnifiedSearchScreen extends ConsumerStatefulWidget {
-  const UnifiedSearchScreen({super.key});
+  const UnifiedSearchScreen({super.key, this.pickerTitle, this.pickerMessage, this.resultBuilder});
+
+  final String? pickerTitle;
+  final String? pickerMessage;
+  final Widget Function(Work)? resultBuilder;
 
   @override
   ConsumerState<UnifiedSearchScreen> createState() =>
@@ -172,9 +176,9 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(copy.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        title: Text(widget.pickerTitle ?? copy.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         scrolledUnderElevation: 0,
-        actions: [
+        actions: widget.resultBuilder != null ? null : [
           TextButton.icon(
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute<void>(
@@ -205,7 +209,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
                         TextField(
                           controller: _controller,
                           textInputAction: TextInputAction.search,
-                          autofocus: false,
+                          autofocus: widget.resultBuilder != null,
                           onSubmitted: (text) => _startSearch(text.trim()),
                           decoration: InputDecoration(
                             hintText: copy.hint,
@@ -327,7 +331,7 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
       return _MessageState(
         icon: Icons.travel_explore_rounded,
         title: copy.emptyTitle,
-        message: copy.emptyMessage,
+        message: widget.pickerMessage ?? copy.emptyMessage,
       );
     }
 
@@ -388,7 +392,8 @@ class _UnifiedSearchScreenState extends ConsumerState<UnifiedSearchScreen> {
             ),
           );
         }
-        return _UnifiedSearchResultTile(work: _results[index]);
+        final work = _results[index];
+        return widget.resultBuilder?.call(work) ?? _UnifiedSearchResultTile(work: work);
       },
     );
     return RefreshIndicator(

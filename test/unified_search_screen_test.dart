@@ -1,13 +1,19 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_install_provider.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_provider.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
+import 'package:kikoeru_flutter/src/providers/local_collections_provider.dart';
+import 'package:kikoeru_flutter/src/screens/local_collection_add_work_screen.dart';
 import 'package:kikoeru_flutter/src/screens/unified_search_screen.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
@@ -117,6 +123,56 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     UnifiedSourceRegistry.instance.clear();
+  });
+
+  group('collection search', () {
+    late Directory dir;
+    setUpAll(() async {
+      SharedPreferences.setMockInitialValues({});
+      dir = await Directory.systemTemp.createTemp('hiraukan_picker_');
+      Hive.init(dir.path);
+      await StorageService.init();
+    });
+    tearDownAll(() async {
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+
+    testWidgets('filters new results without changing saved works', (tester) async {
+      final adult = _Adapter(_second);
+      final general = _Adapter(_first)
+        ..respond = (_, __) async => result(_first, ['Rain'], age: 'general', code: 'RJ123456');
+      final container = ProviderContainer(overrides: [
+        unifiedSourceServiceProvider.overrideWithValue(UnifiedSourceService(
+          adapters: [general, adult],
+          registry: UnifiedSourceRegistry.instance,
+        )),
+        audioExtensionInstallProvider.overrideWith((_) => AudioExtensionInstallController(
+          [], initialInstalled: {_first.extensionId, _second.extensionId},
+        )),
+      ]);
+      addTearDown(container.dispose);
+      final collections = container.read(localCollectionsProvider.notifier);
+      final saved = await collections.create('Library');
+      const prior = Work(id: 123457, title: 'Saved', age: 'R18');
+      await collections.addWork(saved.id, prior);
+      container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(home: LocalCollectionAddWorkScreen(collectionId: saved.id)),
+      ));
+      await submit(tester, 'rain');
+      expect(adult.calls, isEmpty);
+      expect(find.text(_second.label), findsNothing);
+      expect(find.text('1 SFW work loaded'), findsOneWidget);
+      expect(collections.contains(saved.id, prior), isTrue);
+      await tester.tap(find.byTooltip('Add to collection'));
+      await tester.pumpAndSettle();
+      expect(container.read(localCollectionsProvider).collections.single.works, hasLength(2));
+      await tap(tester, 'NSFW');
+      expect(find.text('Rain'), findsNothing);
+      expect(container.read(localCollectionsProvider).collections.single.works, hasLength(2));
+    });
   });
 
   for (final id in [true, false]) {

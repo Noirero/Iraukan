@@ -9,6 +9,7 @@ import 'package:html/parser.dart' as html;
 import '../models/work.dart';
 import '../services/log_service.dart';
 import '../services/vpn_route.dart';
+import 'catalog_filter.dart';
 import 'catalog_pager.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
@@ -49,11 +50,13 @@ class HentaiAsmrSourceAdapter
     required int page,
     required int pageSize,
     required String feed,
+    CatalogFilter filter = CatalogFilter.all,
   }) {
     final reader = feed == 'reader';
     // Mixed video/audio archives have a variable number of RJ links. A
     // fixed offset into 15 results repeats or drops works at page boundaries.
     return pagerFor(feed).read(
+      filter: filter,
       page: page,
       pageSize: pageSize,
       maxRounds: (pageSize / 10).ceil() + 2,

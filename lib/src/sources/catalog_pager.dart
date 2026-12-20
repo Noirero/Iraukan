@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 
 import '../services/log_service.dart';
+import 'catalog_filter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
@@ -24,7 +25,12 @@ mixin PagedCatalog {
     );
   }
 
-  Future<SourceSearchPage> browse({required int page, required int pageSize, required String feed});
+  Future<SourceSearchPage> browse({
+    required int page,
+    required int pageSize,
+    required String feed,
+    CatalogFilter filter = CatalogFilter.all,
+  });
 }
 
 /// A provider page is not an app page: it can have fewer usable rows, overlap
@@ -38,6 +44,7 @@ class CatalogPager {
     required int pageSize,
     required int maxRounds,
     required Future<SourceSearchPage> Function(int) load,
+    CatalogFilter filter = CatalogFilter.all,
     bool allowFullOverlap = false,
     bool keepPartialOnError = false,
   }) async {
@@ -72,12 +79,23 @@ class CatalogPager {
       // or cache a short page as if it were complete.
       final rows = batch.isPartial ? [...cursor.rows] : cursor.rows;
       final seen = batch.isPartial ? {...cursor.seen} : cursor.seen;
+      final first = <String, SourceWorkCandidate>{};
       for (final candidate in batch.items) {
         final key =
             SourceHtmlParser.canonicalMatchKey(candidate.ref.canonicalId ?? candidate.work.sourceId) ??
             candidate.ref.localId;
-        if (seen.add(key)) rows.add(candidate);
+        if (seen.contains(key)) continue;
+        final prior = first[key];
+        if (prior != null) {
+          // Keep one slot per identity. When filtering, use the first rated
+          // card at its actual position, with adult evidence taking priority.
+          if (filter == CatalogFilter.all || _ratingRank(prior) >= _ratingRank(candidate)) continue;
+          first.remove(key);
+        }
+        first[key] = candidate;
       }
+      seen.addAll(first.keys);
+      rows.addAll(first.values);
       if (batch.isPartial) {
         if (rows.length <= end - pageSize) throw StateError('Incomplete catalog page');
         return SourceSearchPage(
@@ -103,6 +121,11 @@ class CatalogPager {
       isSnapshot: cursor.snapshot,
       isPartial: interrupted,
     );
+  }
+
+  int _ratingRank(SourceWorkCandidate item) {
+    if (CatalogFilter.nsfw.accepts(item.work)) return 2;
+    return CatalogFilter.sfw.accepts(item.work) ? 1 : 0;
   }
 }
 

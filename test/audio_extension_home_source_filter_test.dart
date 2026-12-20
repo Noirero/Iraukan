@@ -28,7 +28,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Auth extends StateNotifier<AuthState> implements AuthNotifier {
-  _Auth() : super(const AuthState());
+  _Auth([super.initial = const AuthState()]);
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -45,6 +45,26 @@ class _Subtitles extends SubtitleLibraryNotifier {
 }
 
 class _Api extends KikoeruApiService {
+  final popularPages = <int>[];
+
+  @override
+  Future<Map<String, dynamic>> getPopularWorks({
+    int page = 1,
+    int pageSize = 20,
+    String? keyword,
+    int? subtitle,
+    List<String>? withPlaylistStatus,
+  }) async {
+    popularPages.add(page);
+    return {
+      'works': [
+        for (var i = 0; i < pageSize; i++)
+          {'id': page * 1000 + i, 'title': 'Popular $i', 'age': page == 1 ? 'R18' : 'general'},
+      ],
+      'pagination': {'totalCount': pageSize * 2},
+    };
+  }
+
   bool fail = false;
   bool empty = false;
   final orders = <(String?, String?)>[];
@@ -69,10 +89,10 @@ class _Api extends KikoeruApiService {
   }
 }
 
-ProviderContainer _home(_Api api, Dio dio, {bool japanese = false}) {
+ProviderContainer _home(_Api api, Dio dio, {bool japanese = false, AuthState auth = const AuthState()}) {
   final container = ProviderContainer(
     overrides: [
-      authProvider.overrideWith((_) => _Auth()),
+      authProvider.overrideWith((_) => _Auth(auth)),
       historyProvider.overrideWith((_) => _History()),
       currentUserProvider.overrideWithValue(null),
       kikoeruApiServiceProvider.overrideWithValue(api),
@@ -573,6 +593,36 @@ void main() {
     expect(paths, ['/', '/page/2/']);
     expect(find.text('40 SFW works loaded'), findsOneWidget);
     expect(container.read(worksProvider).works.first.id, 200000);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an empty filtered Popular feed can continue without auto-fetching', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final api = _Api();
+    // The simulated API has no cover server.
+    final container = _home(api, Dio(), auth: const AuthState(host: null));
+    container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+    container.read(worksProvider.notifier).setDisplayMode(DisplayMode.popular);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(
+        locale: Locale('en'),
+        localizationsDelegates: S.localizationsDelegates,
+        supportedLocales: S.supportedLocales,
+        home: WorksScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(api.popularPages, [1]);
+    expect(container.read(worksProvider).hasMore, isTrue);
+    expect(container.read(worksProvider).works, isEmpty);
+    await tester.ensureVisible(find.text('Next'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Next').hitTestable());
+    await tester.pumpAndSettle();
+    expect(api.popularPages, [1, 2]);
+    expect(container.read(worksProvider).loadedCount, 40);
+    expect(find.text('40 SFW works loaded'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
