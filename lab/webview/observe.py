@@ -3,6 +3,7 @@ import collections
 import http.server
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import struct
@@ -248,18 +249,57 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
+def capture_windows(raw, boundary):
+    # Keep every frame spanning the installation boundary in the guarded window.
+    check(raw[:4] in (b'\xd4\xc3\xb2\xa1', b'\xa1\xb2\xc3\xd4'), 'pcap format')
+    endian = '<' if raw[0] == 0xd4 else '>'
+    pos = split = 24
+    while pos < len(raw):
+        size = struct.unpack_from(endian + 'I', raw, pos + 8)[0]
+        pos += 16 + size
+        if pos <= boundary:
+            split = pos
+    check(pos == len(raw) and 0 <= boundary <= len(raw), 'incomplete pcap')
+    return raw[:split], raw[:24] + raw[split:]
+
+
+def packets(raw, rule):
+    return subprocess.check_output(['tcpdump', '-nntt', '-r', '-', rule], input=raw,
+                                   stderr=subprocess.PIPE, text=False).decode().splitlines()
+
+
+def summarize(raw, window, calibration, marks):
+    hits = collections.Counter()
+    for ip, lane in {**HOSTS, '192.0.2.54': 'tunnel_dns'}.items():
+        for line in packets(raw, 'dst host ' + ip):
+            # Only fixed labels, ports and relative times may leave this runner.
+            delta = float(line.split()[0]) - calibration
+            phase = next((tag for offset, tag in reversed(marks) if offset <= delta), 'pre_control')
+            port = re.search(r' > ' + re.escape(ip) + r'\.(\d+):', line)
+            kind = next((k for k in ('Flags [S]', 'Flags [R', 'Flags [', 'UDP', 'ICMP6', 'ICMP', 'ARP')
+                         if k in line), 'other')
+            hits[lane, kind, port.group(1) if port else '-', phase, round(delta, 2)] += 1
+    print('UNDERLAY', window, 'count', sum(hits.values()), 'lane/type/port/phase/seconds from control',
+          dict(hits.most_common(20)))
+    return hits
+
+
 def check_capture():
     # Inspect the closed emulator capture locally. Never print packet contents.
-    path = Path(os.environ['RUNNER_TEMP']) / 'webview-lab/underlay.pcap'
-    raw = path.read_bytes().lower()
-    control = raw.count(b'\x09calibrate\x03lab\x04test\x00')
-    other = raw.count(b'\x03lab\x04test\x00') - control
-    destinations = ' or '.join('dst host ' + ip for ip in (*HOSTS, '192.0.2.54'))
-    packets = subprocess.check_output(['tcpdump', '-nnq', '-r', str(path), destinations])
-    print('UNDERLAY size', len(raw), 'calibration markers', control, 'other lab DNS markers', other,
-          'direct packets to test servers', len(packets.splitlines()))
-    check(control > 0, 'missing underlay positive control')
-    check(not other and not packets, 'direct synthetic traffic on underlay')
+    tmp = Path(os.environ['RUNNER_TEMP']) / 'webview-lab'
+    boot, raw = capture_windows((tmp / 'underlay.pcap').read_bytes(), int((tmp / 'before-install').read_text()))
+    control = raw.lower().count(b'\x09calibrate\x03lab\x04test\x00')
+    other = raw.lower().count(b'\x03lab\x04test\x00') - control
+    print('UNDERLAY bytes before/after install', len(boot), len(raw)-24, 'calibration markers', control,
+          'other lab DNS markers', other)
+    times = [float(line.split()[0]) for line in packets(raw, 'udp dst port 53')
+             if 'calibrate.lab.test.' in line.lower()]
+    check(control > 0 and times, 'missing underlay positive control')
+    marks = [(float(t), tag) for t, tag in (line.split() for line in (tmp / 'marks').read_text().splitlines())]
+    marks = [(t - marks[0][0], tag) for t, tag in marks]
+    summarize(boot, 'before-install', times[0], [])
+    hits = summarize(raw, 'installed', times[0], marks)
+    check(not other and not hits, 'direct synthetic traffic on underlay')
 
 
 def expected(step):
@@ -391,6 +431,8 @@ def run(tmp):
                 print(event, flush=True)
                 check(not event.startswith('FAIL '), 'Android probe failed')
                 if event.startswith('WAIT '):
+                    with (tmp / 'marks').open('a') as f:
+                        print(time.monotonic(), event.split()[1], file=f)
                     barrier(event.split()[1])
                 if event == 'DONE':
                     break

@@ -88,6 +88,8 @@ adb shell input keyevent 82
 # The emulator's -tcpdump monitors the virtual modem, not the separate Wi-Fi simulator.
 adb shell svc wifi disable
 adb shell svc data enable
+# Only complete frames already on disk here can predate the APK by construction.
+stat -c %s "$tmp/underlay.pcap" > "$tmp/before-install"
 adb install -t build/outputs/apk/debug/*-debug.apk
 adb shell appops set com.noirero.lab.webview ACTIVATE_VPN allow
 adb shell wm dismiss-keyguard
