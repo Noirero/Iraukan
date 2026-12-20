@@ -8,7 +8,7 @@
         android:fullBackupContent="false" android:dataExtractionRules="@xml/no_transfer"
         android:networkSecurityConfig="@xml/trust">
         <activity android:name=".Lab" android:exported="true" android:launchMode="singleTask"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|locale|layoutDirection|fontScale|fontWeightAdjustment|uiMode|colorMode|mcc|mnc|touchscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -76,3 +76,5 @@ timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r
 adb shell input keyevent 82
 adb install -t build/outputs/apk/debug/*-debug.apk
 adb shell appops set com.noirero.lab.webview ACTIVATE_VPN allow
+adb shell wm dismiss-keyguard
+timeout 90 adb shell am wait-for-broadcast-barrier

@@ -37,11 +37,13 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 /** Standalone emulator probe. No intents, inputs or URLs from the product. */
 public final class Lab extends Activity {
     private static final String TAG = "HiraukanLab";
+    private static final AtomicBoolean started = new AtomicBoolean();
     private static final String ORIGIN = TunnelProxy.ORIGIN;
     private TextView domain;
     private Button back, close;
@@ -62,6 +64,12 @@ public final class Lab extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if (!Build.DEVICE.startsWith("emu") && !Build.HARDWARE.startsWith("ranchu")) {
+            finish();
+            return;
+        }
+        // Only one driver may import the throwaway profiles and change the VPN.
+        if (!started.compareAndSet(false, true)) {
+            log("FAIL unexpected_activity_recreation");
             finish();
             return;
         }
