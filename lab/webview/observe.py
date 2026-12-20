@@ -300,7 +300,7 @@ def run(tmp):
         try:
             for line in log.stdout:
                 event = line.strip()
-                if not event.startswith(('WAIT ', 'ENV ', 'PASS ', 'FEATURE ', 'DONE', 'FAIL ', 'NAV ', 'ERROR ', 'VPN ')):
+                if not event.startswith(('WAIT ', 'ENV ', 'PASS ', 'FEATURE ', 'DONE', 'FAIL ', 'NAV ', 'ERROR ', 'VPN ', 'STATE ')):
                     continue
                 print(event, flush=True)
                 check(not event.startswith('FAIL '), 'Android probe failed')
@@ -329,6 +329,14 @@ if __name__ == '__main__':
     check(os.environ.get('GITHUB_REF') == 'refs/heads/lab/erovoice-webview-vpn', 'lab branch only')
     try:
         run(Path(os.environ['RUNNER_TEMP']) / 'webview-lab')
+    except Exception:
+        # Expose only counts; platform logs can contain URLs or headers.
+        records = adb('logcat', '-d')
+        print('Diagnostic counts', {k: records.count(k.encode()) for k in
+              ('FATAL EXCEPTION', 'chromium', 'Activity pause timeout', 'ANR in ' + APP,
+               'STATE pause', 'STATE config', 'ERROR main=', 'net::ERR_')})
+        print('Cookie marker in logs:', canary.encode() in records)
+        raise
     finally:
         with lock:
             print('Trace counts', {k: events[k, 'trace', 'GET'] for k in ('direct', 'A', 'B')})

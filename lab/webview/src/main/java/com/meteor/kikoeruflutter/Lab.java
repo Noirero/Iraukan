@@ -48,7 +48,7 @@ public final class Lab extends Activity {
     private LinearLayout root;
     private VpnRuntime vpn;
     private TunnelProxy proxy;
-    private volatile boolean foreground, rotated, closed = true;
+    private volatile boolean foreground, focused, rotated, closed = true;
     private volatile String title = "", phase = "startup";
     private volatile boolean popup, download, scheme;
     private WebView view;
@@ -100,13 +100,19 @@ public final class Lab extends Activity {
     }
 
     @Override public void onResume() { super.onResume(); foreground = true; }
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focused = hasFocus;
+    }
     @Override public void onPause() {
+        log("STATE pause " + phase);
         foreground = false;
         shutdown();
         super.onPause();
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
+        log("STATE config " + phase);
         shutdown();
         rotated = true;
     }
@@ -168,6 +174,7 @@ public final class Lab extends Activity {
             }
             @Override public void onPageStarted(WebView source, String url, android.graphics.Bitmap icon) {
                 if (source != view) return;
+                if ("control".equals(phase)) log("STATE control_started");
                 Uri uri = Uri.parse(url);
                 if (!allowed(uri)) { shutdown(); return; }
                 domain.setText(uri.getHost());
@@ -245,7 +252,7 @@ public final class Lab extends Activity {
     }
 
     private void experiment() throws Exception {
-        await(() -> foreground, "foreground");
+        await(() -> foreground && focused, "foreground");
         String version = ui(() -> WebView.getCurrentWebViewPackage().versionName);
         log("ENV api=" + Build.VERSION.SDK_INT + " webview=" + version);
         require((getApplicationInfo().flags & ApplicationInfo.FLAG_ALLOW_BACKUP) == 0, "backup");
@@ -267,7 +274,10 @@ public final class Lab extends Activity {
         phase = "control";
         connect(ids[0]);
         // Deliberately leave a synthetic page open through unbinding, once.
+        await(() -> foreground && focused, "control_focus");
         ui(() -> { show("control", false); return null; });
+        await(() -> title.equals("ok-control") || closed, "control_load");
+        require(!closed, "early_close");
         barrier("control");
         worker(() -> { vpn.off(); return null; });
         barrier("unbound");
@@ -341,7 +351,7 @@ public final class Lab extends Activity {
                 case "background":
                     await(() -> closed && !foreground, "background");
                     barrier("resume");
-                    await(() -> foreground, "resume");
+                    await(() -> foreground && focused, "resume");
                     break;
                 case "loss":
                     // The observer has taken the peer down while the page was active.
