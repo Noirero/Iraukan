@@ -74,6 +74,75 @@ String _japaneseCards(List<String> codes, {int? next}) =>
 ''';
 
 void main() {
+  test('RJ01741351 uses the current feed behind a Blogger redirect, never stale mirrors', () async {
+    const code = 'RJ01741351';
+    var feed = eroFeed(code: code);
+    final http = _ArchiveHttp((uri) {
+      if (uri.path == '/feeds/posts/default') {
+        return ResponseBody.fromString(feed, feed.isEmpty ? 503 : 200);
+      }
+      return ResponseBody.fromString('Moved Temporarily', 302, headers: {
+        'location': ['https://www.blogger.com/interstitial/post'],
+      });
+    });
+    final adapter = EroVoiceSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    final ref = (await adapter.search(keyword: code, page: 1, pageSize: 40)).items.single.ref;
+    final detail = adapter.loadDetail(ref);
+    final files = await adapter.loadTracks(ref);
+    expect((await detail).children, isEmpty);
+    expect(files.map((f) => f['title']), ['TeraBox', 'MEGA', 'Pixeldrain', 'MediaFire', 'ReSharer']);
+    expect(files.map((f) => f['pageUrl']).toSet(), hasLength(5));
+    expect(http.requests.where((r) => r.uri.path == '/feeds/posts/default'), hasLength(1));
+    feed = eroFeed(code: code, links: '<a href="https://ouo.press/new">Updated</a>');
+    expect((await adapter.loadTracks(ref)).single['pageUrl'], 'https://ouo.press/new');
+    final restored = EroVoiceSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    expect((await restored.loadTracks(ref.copyWith())).single['pageUrl'], 'https://ouo.press/new');
+    expect(http.requests.last.uri.queryParameters['q'], code);
+    feed = eroFeed(code: code, path: 'other-post');
+    expect(await adapter.loadTracks(ref), isEmpty);
+    feed = eroFeed(path: '83517-niyaniya');
+    expect(await adapter.loadTracks(ref), isEmpty);
+    feed = '';
+    expect(await adapter.loadTracks(ref), isEmpty);
+    for (final request in http.requests) {
+      expect(request.uri.host, 'e.erovoice.us');
+      expect(request.followRedirects, isFalse);
+      final headers = request.headers.keys.map((k) => k.toLowerCase());
+      expect(headers, isNot(contains('authorization')));
+      expect(headers, isNot(contains('cookie')));
+    }
+  });
+
+  test('EroVoice never pairs an older detail with a new search for the same permalink', () async {
+    var feed = eroFeed();
+    final adapter = EroVoiceSourceAdapter(
+      dio: _catalogClient((uri) => uri.path == '/feeds/posts/default' ? feed : ''),
+    );
+    Future<UnifiedSourceRef> search() async =>
+        (await adapter.search(keyword: 'RJ01697569', page: 1, pageSize: 40)).items.single.ref;
+    final old = await search();
+    feed = eroFeed(links: '<a href="https://ouo.io/updated">New</a>');
+    final current = await search();
+    final previousDetail = adapter.loadDetail(old);
+    final files = await adapter.loadTracks(current);
+    await previousDetail;
+    expect(files.map((f) => f['pageUrl']), ['https://ouo.io/updated']);
+  });
+
+  test('EroVoice prefers a readable permalink and consumes the search mirrors even then', () async {
+    const code = 'RJ01697569';
+    var feed = eroFeed();
+    var page = '<article><a href="https://ouo.press/current">Latest</a></article>';
+    final adapter = EroVoiceSourceAdapter(
+      dio: _catalogClient((uri) => uri.path == '/feeds/posts/default' ? feed : page),
+    );
+    final ref = (await adapter.search(keyword: code, page: 1, pageSize: 40)).items.single.ref;
+    expect((await adapter.loadTracks(ref)).single['pageUrl'], 'https://ouo.press/current');
+    page = '';
+    feed = '';
+    expect(await adapter.loadTracks(ref), isEmpty);
+  });
+
   test('RJ01697569 preserves five original ad labels even when mirrors share an href', () async {
     const ref = UnifiedSourceRef(
       source: UnifiedSourceKind.eroVoice,

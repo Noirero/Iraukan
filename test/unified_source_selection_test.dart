@@ -1920,6 +1920,37 @@ void main() {
     },
   );
 
+  testWidgets('RJ01697569 feed mirrors reach Resource Files when the permalink has no links', (t) async {
+    final dio = Dio();
+    var feed = eroFeed();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (r, h) {
+      final body = r.uri.path == '/feeds/posts/default'
+          ? feed
+          : '<html><title>Content Warning</title><body>Blogger</body></html>';
+      h.resolve(Response<String>(requestOptions: r, statusCode: 200, data: body));
+    }));
+    final adapter = EroVoiceSourceAdapter(dio: dio);
+    registry.clear();
+    final sources = Sources(adapters: [adapter], registry: registry);
+    final result = await t.runAsync(() => sources.search(keyword: 'RJ01697569', page: 1, pageSize: 40));
+    final queue = _Queue();
+    await show(t, result!.works.single, adapter: adapter, queue: queue);
+    await t.pumpAndSettle();
+    for (final label in ['TeraBox', 'MEGA', 'Pixeldrain', 'MediaFire', 'ReSharer']) {
+      expect(find.text('$label — lewat halaman iklan'), findsOneWidget);
+    }
+    expect(find.textContaining('Tautan yang sama'), findsNWidgets(2));
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsNothing);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
+    feed = eroFeed(links: '');
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('lewat halaman iklan'), findsNothing);
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsOneWidget);
+    expect(queue.tasks, isEmpty);
+  });
+
   testWidgets('EroVoice does not keep ad links during refresh, failure or picker cancellation', (t) async {
     only(UnifiedSourceKind.eroVoice);
     final picker = _CancelPicker();
