@@ -31,6 +31,9 @@ String marker() {
 class _Headers extends Fake implements HttpHeaders {
   final fields = <String, Object>{};
   @override
+  List<String>? operator [](String name) =>
+      name == HttpHeaders.locationHeader ? ['http://media.invalid/drop'] : null;
+  @override
   void add(String name, Object value, {bool preserveHeaderCase = false}) {
     fields[name.toLowerCase()] = value;
   }
@@ -43,6 +46,7 @@ class _Headers extends Fake implements HttpHeaders {
 
 class _Request extends Fake implements HttpClientRequest {
   bool closed = false;
+  HttpClientResponse? response;
   @override
   bool followRedirects = true;
   @override
@@ -50,8 +54,17 @@ class _Request extends Fake implements HttpClientRequest {
   @override
   Future<HttpClientResponse> close() async {
     closed = true;
+    if (response != null) return response!;
     throw const HttpException('Transport stopped');
   }
+}
+
+class _Denied extends Fake implements HttpClientResponse {
+  _Denied(this.statusCode);
+  @override
+  final int statusCode;
+  @override
+  final headers = _Headers();
 }
 
 class _Transport extends Fake implements HttpClient {
@@ -151,24 +164,14 @@ class _OpusPlayer extends _Player {
   ProcessingState processingState = ProcessingState.buffering;
   @override
   Duration position = Duration.zero;
-  @override
-  Future<Duration?> setUrl(
-    String url, {
-    Map<String, String>? headers,
-    Duration? initialPosition,
-    bool preload = true,
-    dynamic tag,
-  }) {
-    if (!preparing.isCompleted) preparing.complete();
-    return prepareGate?.future ?? super.setUrl(url, headers: headers);
-  }
-
   final events = StreamController<PlaybackEvent>.broadcast(sync: true);
   final directPlay = Completer<void>();
   final retried = Completer<void>();
   final loading = Completer<void>();
   Completer<void>? loadGate;
+  CachingStreamAudioSource? initial;
   CachingStreamAudioSource? fallback;
+  CachingStreamAudioSource? replacement;
   @override
   Stream<PlaybackEvent> get playbackEventStream => events.stream;
   @override
@@ -201,6 +204,16 @@ class _OpusPlayer extends _Player {
     int? initialIndex,
     Duration? initialPosition,
   }) async {
+    if (initial == null) {
+      initial = source as CachingStreamAudioSource;
+      preparing.complete();
+      if (prepareGate != null) return prepareGate!.future;
+      return duration;
+    }
+    if (loading.isCompleted) {
+      replacement = source as CachingStreamAudioSource;
+      return duration;
+    }
     fallback = source as CachingStreamAudioSource;
     loading.complete();
     await loadGate?.future;
@@ -473,18 +486,37 @@ void main() {
     );
     expect(tracks.map((t) => t.sourceTrackId), ['a_cpz', 'a_nk0', 'a_3to']);
     expect(tracks.map((t) => t.id).toSet(), hasLength(3));
-    final player = _OpusPlayer();
-    final service = AudioPlayerService.forTesting(player);
-    addTearDown(service.dispose);
-    for (final (index, track) in tracks.indexed) {
-      await service.updateQueue(tracks, startIndex: index);
-      expect(player.received, 'https://newapi.asmrhentai.net/storage/RJ244551/${track.sourceTrackId}.opus');
-      expect(player.receivedHeaders, {
-        'Referer': 'https://asmrhentai.net',
-        'Origin': 'https://asmrhentai.net',
-        'User-Agent': 'Hiraukan/3.8 UnifiedSources',
-        'Range': 'bytes=0-',
+    Future<void> verifyRequest(CachingStreamAudioSource source, AudioTrack track) async {
+      final client = _Transport();
+      await HttpOverrides.runZoned(() async {
+        await expectLater(source.request(), throwsA(isA<HttpException>()));
+      }, createHttpClient: (_) => client);
+      expect(client.target.toString(), 'https://newapi.asmrhentai.net/storage/RJ244551/${track.sourceTrackId}.opus');
+      expect(client.request.followRedirects, isFalse);
+      expect(client.request.headers.fields, {
+        'referer': 'https://asmrhentai.net',
+        'origin': 'https://asmrhentai.net',
+        'user-agent': 'Hiraukan/3.8 UnifiedSources',
+        'range': 'bytes=0-',
+        'accept-encoding': 'identity',
       });
+    }
+    for (final (index, track) in tracks.indexed) {
+      final player = _OpusPlayer();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      await service.updateQueue(tracks, startIndex: index);
+      expect(player.received, isNull, reason: 'Native redirects replay provider headers');
+      await verifyRequest(player.initial!, track);
+      await service.play();
+      player.events.addError(PlatformException(code: '0'));
+      await player.retried.future;
+      await verifyRequest(player.fallback!, track);
+      final stale = _Transport();
+      await HttpOverrides.runZoned(() async {
+        await expectLater(player.initial!.request(136), throwsA(isA<HttpException>()));
+      }, createHttpClient: (_) => stale);
+      expect(stale.target, isNull);
       expect(track.playbackHeaders.containsKey('Range'), isFalse);
     }
   });
@@ -519,11 +551,45 @@ void main() {
     }, _Loopback(server.port));
   });
 
+  test('retiring Opus leaves an issued range with its consumer until cancellation', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final release = Completer<void>();
+    server.listen((request) async {
+      final response = request.response
+        ..bufferOutput = false
+        ..statusCode = 206
+        ..contentLength = 4;
+      response.headers.set('content-range', 'bytes 0-3/4');
+      response.add([79, 103]);
+      await response.flush();
+      await release.future;
+      response.add([103, 83]);
+      await response.close();
+    });
+    final source = CachingStreamAudioSource(
+      uri: Uri.parse('http://media.invalid/clip.opus'),
+      hash: marker(),
+      contentTypeOverride: 'audio/ogg',
+    );
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final result = await source.request();
+      expect(result.contentLength, 4);
+      source.retire();
+      release.complete();
+      expect(await result.stream.expand((chunk) => chunk).toList(), 'OggS'.codeUnits);
+      await expectLater(source.request(), throwsA(isA<HttpException>()));
+    }, _Loopback(server.port));
+  });
+
   test('legacy Opus entries cannot forward public headers to an untrusted host', () async {
     final player = _OpusPlayer();
     final service = AudioPlayerService.forTesting(player);
     addTearDown(service.dispose);
-    final wrongHost = opus.copyWith(url: 'https://newapi.asmrhentai.net.invalid/a.opus');
+    final wrongHost = opus.copyWith(
+      sourceKey: ' ASMR_HENTAI_NET ',
+      url: 'https://newapi.asmrhentai.net.invalid/a.opus',
+    );
     await service.updateQueue([wrongHost]);
     expect(player.receivedHeaders, isNull);
     expect(AudioStreamStrategy.shouldTryHeaderAwareFallback(wrongHost), isFalse);
@@ -533,6 +599,32 @@ void main() {
     chain.redirect([opus.url.replaceFirst('a_cpz', 'a_nk0')]);
     expect(chain.headers, {'Range': 'bytes=0-'});
   });
+
+  for (final status in [403, 302]) {
+    test('Opus $status rejection cannot be bypassed by native or app retries', () async {
+      final player = _OpusPlayer()..prepareGate = Completer<Duration?>();
+      final service = AudioPlayerService.forTesting(player);
+      addTearDown(service.dispose);
+      final load = expectLater(service.updateQueue([opus]),
+          throwsA(status == 403 ? OpusFailure.http : OpusFailure.playback));
+      await player.preparing.future;
+      final client = _Transport()..request.response = _Denied(status);
+      var requests = 0;
+      await HttpOverrides.runZoned(() async {
+        for (var i = 0; i < 2; i++) {
+          await expectLater(player.initial!.request(), throwsA(isA<HttpException>()));
+        }
+      }, createHttpClient: (_) {
+        requests++;
+        return client;
+      });
+      player.prepareGate!.completeError(PlayerException(0, 'source failed'));
+      await load;
+      expect(requests, 1);
+      expect(player.fallback, isNull);
+      expect(player.received, isNull);
+    });
+  }
 
   testWidgets('RJ244551 can recover when native prepare never returns', (tester) async {
     final player = _OpusPlayer()..prepareGate = Completer<Duration?>();
@@ -584,6 +676,42 @@ void main() {
     expect(player.receivedHeaders, isNull);
     expect(service.currentTrack, same(next));
     expect(player.fallback, isNull);
+    await service.dispose();
+  });
+
+  testWidgets('pause during Opus prepare interrupts without a second load', (tester) async {
+    final gate = Completer<Duration?>();
+    final player = _OpusPlayer()..prepareGate = gate;
+    final service = AudioPlayerService.forTesting(player);
+    final interrupted = expectLater(
+      service.updateQueue([opus]),
+      throwsA(isA<PlayerInterruptedException>()),
+    );
+    await player.preparing.future;
+    await service.pause();
+    gate.completeError(PlayerException(0, 'paused'));
+    await interrupted;
+    expect(player.starts, 0);
+    expect(player.fallback, isNull);
+    await service.dispose();
+  });
+
+  testWidgets('timeout switching to protected audio stops the failed source', (tester) async {
+    final player = _OpusPlayer()
+      ..prepareGate = Completer<Duration?>()
+      ..loadGate = Completer<void>();
+    final service = AudioPlayerService.forTesting(player);
+    const first = AudioTrack(id: 'first', title: 'First', url: 'https://media.invalid/a.m3u8');
+    await service.updateQueue([first, opus]);
+    await service.play();
+    final next = expectLater(service.skipToNext(), throwsA(OpusFailure.timeout));
+    await player.preparing.future;
+    player.prepareGate!.completeError(PlayerException(0, 'source error'));
+    await player.loading.future;
+    await tester.pump(const Duration(seconds: 24));
+    await next;
+    expect(player.playing, isFalse);
+    player.loadGate!.complete();
     await service.dispose();
   });
 
@@ -670,7 +798,8 @@ void main() {
     addTearDown(service.dispose);
     await service.updateQueue([opus]);
     await service.play();
-    expect(player.received, opus.url);
+    expect(player.initial?.uri.toString(), opus.url);
+    expect(player.received, isNull);
     expect(player.directPlay.isCompleted, isFalse);
     player.events.addError(PlatformException(code: '0', message: 'private error'));
     expect(player.directPlay.isCompleted, isTrue);
@@ -700,6 +829,8 @@ void main() {
           await service.pause();
         case 'new queue':
           await service.updateQueue([opus.copyWith(id: 'other')]);
+          expect(service.currentTrack?.id, 'other');
+          expect(player.replacement, isNotNull);
         case 'lost VPN':
           VpnRoute.close();
       }

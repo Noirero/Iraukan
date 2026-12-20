@@ -376,17 +376,19 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     await _service.seekBackward(duration);
   }
 
-  Future<void> skipToNext() async {
-    await _service.skipToNext();
+  Future<void> _skip(Future<void> change) async {
+    try {
+      await change;
+    } on PlayerInterruptedException {
+      return;
+    } on OpusFailure catch (failure) {
+      _service.onOpusFailure?.call(failure);
+    }
   }
 
-  Future<void> skipToPrevious() async {
-    await _service.skipToPrevious();
-  }
-
-  Future<void> skipToIndex(int index) async {
-    await _service.skipToIndex(index);
-  }
+  Future<void> skipToNext() => _skip(_service.skipToNext());
+  Future<void> skipToPrevious() => _skip(_service.skipToPrevious());
+  Future<void> skipToIndex(int index) => _skip(_service.skipToIndex(index));
 
   Future<void> removeTrackAt(int index) async {
     await _service.removeTrackAt(index);

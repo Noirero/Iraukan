@@ -12,7 +12,6 @@ import 'package:smtc_windows/smtc_windows.dart';
 import '../models/audio_track.dart';
 import '../models/audio_gain_settings.dart';
 import '../sources/unified_source_models.dart';
-import '../utils/source_request_headers.dart';
 import 'cache_service.dart';
 import 'caching_stream_audio_source.dart';
 import 'audio_stream_strategy.dart';
@@ -58,11 +57,7 @@ class AudioPlayerService {
     if (Platform.isAndroid) {
       _androidLoudnessEnhancer = AndroidLoudnessEnhancer();
       _player = AudioPlayer(
-        // External sources such as ASMR Hentai require Referer on every
-        // range request, while HLS sources may need headers on manifest and
-        // segment requests. Send these through ExoPlayer directly instead of
-        // the localhost request-header proxy so Android cannot lose the
-        // source headers between the logical track and the real media request.
+        // Keep HLS manifest and segment headers on the native player.
         useProxyForRequestHeaders: false,
         audioPipeline: AudioPipeline(
           androidAudioEffects: [_androidLoudnessEnhancer!],
@@ -109,6 +104,7 @@ class AudioPlayerService {
   Timer? _opusWatch;
   Object? _opusAttempt;
   CachingStreamAudioSource? _opusRange;
+  bool _opusRetried = false;
   void Function(OpusFailure)? onOpusFailure;
   int _pauseGeneration = 0;
   String? _sessionOwnerKey;
@@ -481,6 +477,7 @@ class AudioPlayerService {
 
   Future<void> clearQueue() async {
     _loadGeneration++;
+    _opusRange?.retire();
     _opusRange = null;
     if (_isSwitchingTrack) {
       _isSwitchingTrack = false;
@@ -507,8 +504,7 @@ class AudioPlayerService {
     final useStreamingCache = AudioStreamStrategy.shouldUseCachingStream(track);
     final generation = ++_loadGeneration;
     final pauseGeneration = _pauseGeneration;
-    final opus = AudioStreamStrategy.shouldTryHeaderAwareFallback(track) &&
-        track.hash?.isNotEmpty == true;
+    final opus = AudioStreamStrategy.shouldTryHeaderAwareFallback(track);
     void checkStartup() {
       if (generation != _loadGeneration || pauseGeneration != _pauseGeneration) {
         throw PlayerInterruptedException('Playback interrupted');
@@ -521,7 +517,9 @@ class AudioPlayerService {
     _prefetchedNextHash = null;
     _cancelOpusWatch();
     _opusAttempt = null;
+    _opusRange?.retire();
     _opusRange = null;
+    _opusRetried = false;
     _sessionCompleted = false;
     _lastSessionPositionMs = 0;
 
@@ -616,35 +614,30 @@ class AudioPlayerService {
         if (localPath == null || fallbackStreamUrl != null) {
           streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
         }
-        try {
-          final headers = track.sourceKey == UnifiedSourceKind.asmrHentaiNet.id
-              ? publicPlaybackHeaders(UnifiedSourceKind.asmrHentaiNet, streamUrl, track.playbackHeaders)
-              : track.playbackHeaders;
-          if (opus) {
-            _opusStatus('prepare');
-            checkStartup();
-          } else {
-            VpnRoute.requireOpen();
-          }
-          final ready = _player.setUrl(
-            streamUrl,
-            // Media3 omits Range at position zero with unknown length. The
-            // provider requires it even there; Media3 overrides it on seek.
-            headers: opus ? {...headers, 'Range': 'bytes=0-'} : (headers.isEmpty ? null : headers),
-          );
-          await (opus ? ready.timeout(_opusStartup) : ready);
-          _log.captureOutput('[Audio] Direct stream ready');
-        } catch (error) {
-          if (!opus || error is PlayerInterruptedException) rethrow;
+        if (opus) {
+          // Native redirects replay default headers. Keep every provider GET
+          // on the guarded range source, including the first read at zero.
           checkStartup();
-          _opusStatus('prepare failed', error);
-          if (error is TimeoutException) {
+          try {
+            await _prepareOpusRange(track, streamUrl);
+          } catch (error) {
+            checkStartup();
+            if (!_canRetryOpus(error)) rethrow;
+            _opusStatus('prepare failed', error);
             await _player.stop();
             checkStartup();
+            await _prepareOpusRange(track, streamUrl, retry: true);
           }
-          await _prepareOpusRange(track, streamUrl);
+          checkStartup();
+        } else {
+          VpnRoute.requireOpen();
+          final protectedSource = track.sourceKey?.trim().toLowerCase() == UnifiedSourceKind.asmrHentaiNet.id;
+          await _player.setUrl(
+            streamUrl,
+            headers: protectedSource || track.playbackHeaders.isEmpty ? null : track.playbackHeaders,
+          );
+          _log.captureOutput('[Audio] Direct stream ready');
         }
-        if (opus) checkStartup();
         unawaited(_hapticsService.prepareForTrack(track));
       }
 
@@ -664,11 +657,15 @@ class AudioPlayerService {
         _log.captureOutput('[Audio] Failed to update media item: ${error.runtimeType}');
       }
     } catch (e) {
-      if (generation != _loadGeneration) {
-        throw PlayerInterruptedException('Track replaced');
+      if (generation != _loadGeneration ||
+          (opus && (pauseGeneration != _pauseGeneration || e is PlayerInterruptedException))) {
+        throw PlayerInterruptedException('Playback interrupted');
       }
-      if (opus && e is! PlayerInterruptedException) {
+      if (opus) {
         _opusStatus('load failed', e);
+        _opusRange?.retire();
+        await _player.stop();
+        if (generation != _loadGeneration) throw PlayerInterruptedException('Track replaced');
         throw _opusFailure(e);
       }
       _log.captureOutput('Error loading audio source: ${e.runtimeType}');
@@ -683,6 +680,7 @@ class AudioPlayerService {
       }
     }
 
+    if (opus) checkStartup();
     if (generation != _loadGeneration) {
       throw PlayerInterruptedException('Track replaced');
     }
@@ -692,6 +690,7 @@ class AudioPlayerService {
       _currentTrackController.add(track);
     }
     await persistPlaybackSession();
+    if (opus) checkStartup();
   }
 
   Future<void> _seekToSegmentStart(AudioTrack track) async {
@@ -841,6 +840,8 @@ class AudioPlayerService {
         await pause();
         await _clearPlaybackSession();
       }
+    } on OpusFailure catch (failure) {
+      onOpusFailure?.call(failure);
     } catch (e) {
       _log.captureOutput('[Audio] Failed to advance playback queue: ${e.runtimeType}');
     } finally {
@@ -970,10 +971,14 @@ class AudioPlayerService {
     return OpusFailure.playback;
   }
 
+  bool _canRetryOpus(Object error) =>
+      !_opusRetried && _opusRange?.rejected != true &&
+      error is! PlayerInterruptedException && _opusFailure(error) != OpusFailure.renderer;
+
   void _opusStatus(String stage, [Object? error]) {
     // just_audio Android reports ExoPlaybackException.type, not the
     // underlying HTTP status or a specific decoder failure.
-    final path = _opusRange == null ? 'direct' : 'range';
+    final path = _opusRetried ? 'retry' : 'initial';
     final route = VpnRoute.blocked ? 'blocked' : VpnController.instance.phase.name;
     final detail = error == null ? '' : ' error=${_nativeCode(error) ?? error.runtimeType}';
     final message = 'ASMR Hentai Opus $path $stage$detail '
@@ -986,11 +991,13 @@ class AudioPlayerService {
     }
   }
 
-  Future<void> _prepareOpusRange(AudioTrack track, String url) async {
+  Future<void> _prepareOpusRange(AudioTrack track, String url, {bool retry = false}) async {
     VpnRoute.requireOpen();
+    _opusRetried = retry;
+    _opusRange?.retire();
     final source = _opusRange = CachingStreamAudioSource(
       uri: Uri.parse(url),
-      hash: track.hash!,
+      hash: track.hash ?? track.id,
       headers: track.playbackHeaders,
       contentTypeOverride: 'audio/ogg',
     );
@@ -1013,7 +1020,7 @@ class AudioPlayerService {
     // immediately, without awaiting the lifetime of the playing track.
     final track = currentTrack;
     final attempt = !_isSwitchingTrack && track != null &&
-        track.hash?.isNotEmpty == true && AudioStreamStrategy.shouldTryHeaderAwareFallback(track)
+        AudioStreamStrategy.shouldTryHeaderAwareFallback(track)
         ? Object()
         : null;
     _cancelOpusWatch();
@@ -1070,11 +1077,10 @@ class AudioPlayerService {
     _opusAttempt = recovery;
     bool current() => identical(recovery, _opusAttempt) &&
         identical(track, currentTrack) && !VpnRoute.blocked;
-    final fallback = _opusRange != null;
     _opusStatus('play failed', originalError);
     final resumePosition = _logicalPosition(_player.position);
     try {
-      if (fallback) {
+      if (!_canRetryOpus(originalError)) {
         final failure = _opusFailure(originalError);
         final paused = pause();
         onOpusFailure?.call(failure);
@@ -1083,7 +1089,7 @@ class AudioPlayerService {
       }
       await _player.stop();
       if (!current()) return;
-      await _prepareOpusRange(track, track.url);
+      await _prepareOpusRange(track, track.url, retry: true);
       if (!current()) return;
 
       final absolutePosition = track.isSegmented
@@ -1100,6 +1106,7 @@ class AudioPlayerService {
       if (!current()) return;
       _opusAttempt = null;
       _opusStatus('recovery failed', error);
+      _opusRange?.retire();
       onOpusFailure?.call(_opusFailure(error));
       if (error is TimeoutException) await _player.stop();
     }
@@ -1599,6 +1606,8 @@ class AudioPlayerService {
 
   // Cleanup
   Future<void> dispose() async {
+    _loadGeneration++;
+    _opusRange?.retire();
     _cancelOpusWatch();
     _opusAttempt = null;
     await persistPlaybackPosition();

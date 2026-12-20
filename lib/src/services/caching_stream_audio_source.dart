@@ -29,11 +29,23 @@ class CachingStreamAudioSource extends StreamAudioSource {
   bool _redirectRejected = false;
   bool get redirectRejected => _redirectRejected;
 
-  // Only the protected Opus retry overrides the media type. Its source is
+  // Only protected Opus overrides the media type. Its source is
   // excluded from the streaming cache and Media3 may abandon a GET to seek.
   bool get _opus => contentTypeOverride == 'audio/ogg';
   int? _lastStatus;
   int? get lastStatus => _lastStatus;
+  bool get rejected => _redirectRejected || (lastStatus ?? 0) ~/ 100 == 4;
+  final _pending = <HttpClient>{};
+  bool _retired = false;
+
+  // just_audio can keep a proxy handler after a source has been replaced.
+  void retire() {
+    _retired = true;
+    for (final client in _pending.toList()) {
+      client.close(force: true);
+    }
+    _pending.clear();
+  }
 
   void _trace(String event) {
     LogService.instance.info(
@@ -54,6 +66,9 @@ class CachingStreamAudioSource extends StreamAudioSource {
   }
 
   Future<StreamAudioResponse> _request(int? start, int? end) async {
+    if (_opus && (_retired || rejected)) {
+      throw const HttpException('Audio source unavailable');
+    }
     final resolvedStart = start ?? 0;
     final chain = PlaybackRequest(uri.toString(), headers);
     if (_opus) {
@@ -74,6 +89,7 @@ class CachingStreamAudioSource extends StreamAudioSource {
     }
 
     final client = HttpClient();
+    if (_opus) _pending.add(client);
     late final HttpClientResponse response;
     try {
       while (true) {
@@ -118,6 +134,10 @@ class CachingStreamAudioSource extends StreamAudioSource {
     } catch (_) {
       client.close(force: true);
       rethrow;
+    } finally {
+      // After handoff the proxy owns cancellation. Closing a live stream
+      // here would truncate its declared Content-Length during a seek.
+      _pending.remove(client);
     }
 
     final totalLength = _parseSourceLength(response.headers, resolvedStart);
@@ -260,6 +280,7 @@ class CachingStreamAudioSource extends StreamAudioSource {
         yield chunk;
       }
     } catch (error) {
+      if (_retired) return;
       _trace('read failed ${error.runtimeType}');
       throw const HttpException('Audio read failed');
     } finally {

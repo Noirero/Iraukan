@@ -4,6 +4,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:just_audio/just_audio.dart' show PlayerInterruptedException;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../l10n/app_localizations.dart';
@@ -514,6 +515,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           _store.identityFor(active) == _store.identityFor(tracks[index])) {
         await player.seek(resume);
       }
+    } on PlayerInterruptedException {
+      return;
     } on OpusFailure catch (failure) {
       if (current()) _message(opusFailureMessage(failure, _id));
     } catch (_) {
