@@ -422,6 +422,140 @@ void main() {
   }
 
   const tryReader = 'Coba pembaca publik (Jina)';
+  testWidgets('RJ01712946 Automatic offers Jina for a saved public link with catalog punctuation', (t) async {
+    const target = Work(
+      id: 1712946, title: 'Fixture', sourceId: 'RJ01712946', duration: 5086,
+      sourceUrl: 'https://hentaiasmr.moe/rj01712946-%E3%80%90%E9%9B%A8%E3%80%91.html',
+    );
+    registry.ensureFromWork(target);
+    final http = _DetailHttp();
+    await show(t, target, adapter: HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http));
+    await t.pumpAndSettle();
+    expect(find.text('Sumber: Otomatis · HentaiASMR'), findsOneWidget);
+    expect(find.textContaining('HentaiASMR menolak akses langsung (HTTP 403).'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsOneWidget);
+    expect(http.requests.single.uri.toString(), target.sourceUrl);
+    expect(find.textContaining('pihak ketiga'), findsOneWidget);
+    expect(find.text(tryReader), findsOneWidget);
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(http.requests.map((r) => r.uri.toString()), [target.sourceUrl, target.sourceUrl]);
+    final page = readerWithoutPostId(count: 6)
+        .replaceAll(readerRef.detailUrl, target.sourceUrl!).replaceAll('01790699', '01712946');
+    http.reader = () async => ResponseBody.fromString(page, 200, headers: {
+      'content-type': ['text/plain'],
+    });
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    expect(http.requests, hasLength(3));
+    expect(http.requests.last.uri.toString(), 'https://r.jina.ai/${target.sourceUrl}');
+    expect(find.text('Putar semua (6)'), findsOneWidget);
+    final files = t.widget<UnifiedResourceFiles>(find.byType(UnifiedResourceFiles)).files;
+    expect(files.resolved.source.source, readerRef.source);
+    expect(files.downloads, hasLength(6));
+    expect(b.calls, 0);
+  });
+
+  testWidgets('Automatic retains the HentaiASMR offer if the next mirror fails', (t) async {
+    const target = Work(id: 1790699, title: 'Fixture', sourceId: 'RJ01790699');
+    registry.register(const UnifiedWorkBundle(
+      work: target,
+      canonicalKey: 'id:RJ1790699',
+      sources: [
+        readerRef,
+        UnifiedSourceRef(source: second, localId: 'fixture', canonicalId: 'RJ01790699',
+            detailUrl: 'https://example.invalid/fixture'),
+      ],
+    ));
+    b.tracks = () async => throw StateError('private mirror error');
+    final http = _DetailHttp();
+    await show(t, target, adapter: HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http));
+    await t.pumpAndSettle();
+    expect(find.text('Sumber: Otomatis · HentaiASMR'), findsOneWidget);
+    expect(b.calls, 1);
+    expect(http.requests.single.uri.toString(), readerRef.detailUrl);
+    expect(find.textContaining('HTTP 403'), findsOneWidget);
+    expect(find.textContaining('pihak ketiga'), findsOneWidget);
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    expect(find.text('Putar semua (8)'), findsOneWidget);
+    expect(b.calls, 1);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), isNull);
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
+  });
+
+  testWidgets('Unavailable reader explains recovery and retry uses the current catalog link', (t) async {
+    const target = Work(id: 1790699, title: 'Fixture', sourceId: 'RJ01790699');
+    void update(UnifiedSourceRef source) => registry.register(UnifiedWorkBundle(
+      work: target, canonicalKey: 'id:RJ1790699', sources: [source],
+    ));
+    update(readerRef.copyWith(detailUrl: '${readerRef.detailUrl}?token=private-marker'));
+    final http = _DetailHttp();
+    await show(t, target, adapter: HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http),
+        english: true, narrow: true);
+    await t.pumpAndSettle();
+    expect(http.requests.single.uri.toString(), readerRef.detailUrl);
+    expect(find.textContaining('HTTP 403'), findsOneWidget);
+    expect(find.textContaining('private-marker'), findsNothing);
+    expect(find.text('Try public reader (Jina)'), findsNothing);
+    expect(find.textContaining('HentaiASMR catalog'), findsOneWidget);
+    update(readerRef);
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'hentaiasmr.moe']);
+    expect(find.textContaining('third-party'), findsOneWidget);
+    await t.tap(find.text('Try public reader (Jina)'));
+    await t.pumpAndSettle();
+    expect(find.text('Play All (8)'), findsOneWidget);
+    expect(http.requests, hasLength(3));
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('Automatic does not attach a later mirror 403 to HentaiASMR', (t) async {
+    register(work, [readerRef.source, second]);
+    final options = RequestOptions(path: 'https://example.invalid/');
+    b.tracks = () async => throw DioException.badResponse(
+      statusCode: 403, requestOptions: options, response: Response(requestOptions: options, statusCode: 403),
+    );
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (r, h) {
+      h.resolve(Response<String>(requestOptions: r, statusCode: 200, data: '<title>RJ123456</title>'));
+    }));
+    await show(t, work, adapter: HentaiAsmrSourceAdapter(dio: dio));
+    await t.pumpAndSettle();
+    expect(b.calls, 1);
+    expect(find.textContaining('HTTP 403'), findsNothing);
+    expect(find.text(tryReader), findsNothing);
+    expect(find.text('Coba lagi'), findsOneWidget);
+  });
+
+  testWidgets('An unverified HentaiASMR link never produces a stale offer', (t) async {
+    const target = Work(id: 1790699, title: 'Fixture', sourceId: 'RJ01790699');
+    void update(UnifiedSourceRef source) => registry.register(UnifiedWorkBundle(
+      work: target, canonicalKey: 'id:RJ1790699', sources: [source],
+    ));
+    update(readerRef);
+    final pending = Completer<void>();
+    final http = _DetailHttp();
+    final dio = Dio()..httpClientAdapter = http;
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (r, h) async {
+      await pending.future;
+      h.next(r);
+    }));
+    await show(t, target, adapter: HentaiAsmrSourceAdapter(dio: dio));
+    update(readerRef.copyWith(detailUrl: 'https://hentaiasmr.moe/rj01790699-new.html'));
+    pending.complete();
+    await t.pumpAndSettle();
+    expect(http.requests.single.uri.toString(), readerRef.detailUrl);
+    expect(find.text(tryReader), findsNothing);
+    expect(find.textContaining('katalog HentaiASMR'), findsOneWidget);
+    update(readerRef.copyWith(detailUrl: ''));
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('katalog HentaiASMR'), findsOneWidget);
+    expect(find.text(tryReader), findsNothing);
+    expect(http.requests, hasLength(1));
+  });
+
   testWidgets('RJ01784743 Automatic keeps the ten-entry HentaiASMR reader pinned without postid', (t) async {
     const target = Work(id: 1784743, title: 'Fixture', sourceId: 'RJ01784743');
     final source = UnifiedSourceRef(

@@ -43,8 +43,10 @@ class HentaiDetailDenied implements Exception {
   static Set<String> _classes(Element? element) =>
       (element?.attributes['class'] ?? '').split(RegExp(r'[ \t\n\r\f]+')).toSet();
 
+  // Catalog slugs also contain Japanese punctuation and decorative symbols.
+  // Keep a single segment and exclude URL delimiters even after decoding.
   static final _permalink = RegExp(
-    r'^/(RJ\d{5,10})(?:-[\p{L}\p{N}_～~-]+)?(?:\.html|/)$',
+    r'^/(RJ\d{5,10})(?:-[\p{L}\p{N}_～~【】、。「」『』・〜！♡♪☆○-]+)?(?:\.html|/)$',
     caseSensitive: false,
     unicode: true,
   );
@@ -70,6 +72,13 @@ class HentaiDetailDenied implements Exception {
     } on FormatException {
       return false;
     }
+  }
+
+  bool matches(UnifiedWorkBundle? bundle) {
+    final key = SourceHtmlParser.canonicalMatchKey(source.detailUrl);
+    return key != null && bundle != null &&
+        SourceHtmlParser.canonicalMatchKey(bundle.canonicalKey) == key &&
+        bundle.sources.where((ref) => ref.source == source.source).singleOrNull == source;
   }
 
   void cancel() => _cancel.cancel();

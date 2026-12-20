@@ -1527,6 +1527,26 @@ void main() {
       });
     });
 
+    test('reader preserves observed catalog punctuation in the denied public permalink', () async {
+      final slug = Uri.encodeComponent('【雨】、。「音」『海』・〜！♡♪☆○');
+      final url = '$origin/rj01790699-$slug.html';
+      final ref = readerRef.copyWith(detailUrl: url);
+      reply = page(readerDetail.replaceAll(readerRef.detailUrl, url));
+      try {
+        await adapter.loadDetail(ref);
+        fail('Expected a manual offer');
+      } on HentaiDetailDenied catch (denied) {
+        expect(http.requests.single.uri.toString(), url);
+        expect((await denied.read()).children, hasLength(8));
+        await expectLater(denied.read(), throwsFormatException);
+      }
+      expect(http.requests, hasLength(2));
+      final request = http.requests.last;
+      expect(request.uri.toString(), 'https://r.jina.ai/$url');
+      expect(request.headers.keys.map((k) => k.toLowerCase()),
+          unorderedEquals(['user-agent', 'accept', 'x-respond-with', 'x-respond-timing']));
+    });
+
     test('no offer for private, ambiguous, login, search or non-detail links', () async {
       for (final url in [
         'http://hentaiasmr.moe/rj01790699.html',
@@ -1535,6 +1555,9 @@ void main() {
         '$origin/?s=RJ01790699', '$origin/wp-login.php', '$origin/account/rj01790699.html',
         '$origin/rj01790699.html?token=private', '$origin/rj01790699.html#private',
         '$origin/rj01790699-%3Fauth%3Dsecret.html', '$origin/rj01790699-%2Faccount.html',
+        for (final suffix in ['【RJ888888】', '♡?token=x', '♪#fragment', '、/account', '【..】',
+          '。%2f', '♡\\login', '♪\n', '【\u202e】', '☆@user', '○&token=x'])
+          '$origin/rj01790699-${Uri.encodeComponent(suffix)}.html',
         '$origin/account/../rj01790699.html', '$origin/rj01790699%2F',
         '$origin/rj999999.html', '$origin/rj01790699-rj999999.html', '$origin/rj01790699.mp3',
       ]) {

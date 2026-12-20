@@ -202,6 +202,7 @@ class UnifiedSourceService {
     String host = '',
     String token = '',
     HentaiDetailDenied? reader,
+    UnifiedSourceKind? reportFailureFor,
   }) async {
     if (reader != null && (allowFallback || preferredSource != UnifiedSourceKind.hentaiAsmr)) {
       throw const FormatException('Reader requires a pinned HentaiASMR detail');
@@ -231,6 +232,7 @@ class UnifiedSourceService {
     final pinned = !allowFallback ||
         (preferredSource != null && availableForPlayback(bundle, preferredSource));
     Object? lastError;
+    Object? selectedError;
     var attempted = 0;
     ResolvedSourceTracks? resources;
     for (final ref in _orderedRefs(playable, null)) {
@@ -246,9 +248,7 @@ class UnifiedSourceService {
       try {
         // Both lists come from one HTML page. A second GET can be denied
         // even after the provider has already supplied the playable files.
-        if (reader != null && (reader.source != ref ||
-            SourceHtmlParser.canonicalMatchKey(bundle.canonicalKey) !=
-                SourceHtmlParser.canonicalMatchKey(ref.detailUrl))) {
+        if (reader != null && (reader.source != ref || !reader.matches(registry.bundleForWork(work)))) {
           throw const FormatException('Reader target changed');
         }
         final detail = reader != null
@@ -297,12 +297,14 @@ class UnifiedSourceService {
         );
       } catch (error) {
         lastError = error;
+        // A later mirror failure must not erase the visible source's 403.
+        if (ref.source == reportFailureFor) selectedError = error;
       }
     }
     throw SourcePlaybackUnavailableException(
       sources: availableSourceKinds,
       unsupportedOnly: false,
-      lastError: lastError,
+      lastError: reportFailureFor == null ? lastError : selectedError,
       resources: resources,
     );
   }

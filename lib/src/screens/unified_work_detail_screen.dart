@@ -405,6 +405,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     HentaiDetailDenied? reader,
   }) async {
     final service = ref.read(unifiedSourceServiceProvider);
+    final hentai = target.source == UnifiedSourceKind.hentaiAsmr;
     ResolvedSourceTracks? result;
     Object? failure;
     try {
@@ -426,6 +427,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           preferredSource: manual,
           allowFallback: manual == null,
           reader: reader,
+          reportFailureFor: hentai && manual == null ? target.source : null,
           host: auth.host ?? '',
           token: auth.token ?? '',
         );
@@ -439,7 +441,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       // Keep the current source's last readable tree on a failed refresh.
     }
     if (!_active(generation)) return;
-    final source = result?.source ?? target;
+    // A retry can use a newer catalog permalink than the one on screen.
+    final denied = hentai && reader == null && result == null &&
+        (failure is HentaiDetailDenied || (failure is DioException && failure.response?.statusCode == 403));
+    final offer = denied && failure is HentaiDetailDenied && failure.matches(service.registry.bundleForWork(widget.work))
+        ? failure
+        : null;
+    final source = result?.source ?? offer?.source ?? target;
     final changed = source != target;
     final direct = source.source == UnifiedSourceKind.hentaiAsmr;
     final cause = failure is KikoeruApiException ? failure.originalError : failure;
@@ -467,11 +475,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         _loadingDetail = false;
         _reader = null;
         if (result?.detail != null) _detail = result!.detail;
-        if (_trackError && (manual != null || _bundle?.playableSources.length == 1)) {
+        if (_trackError && (denied || manual != null || _bundle?.playableSources.length == 1)) {
           _resolved = null;
-          if (reader == null && failure is HentaiDetailDenied && failure.source == target) {
-            _reader = failure;
-          }
+          _reader = offer;
           _directFailure = _directMessage(failure, reader: reader);
         }
       }
@@ -599,6 +605,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         'No valid HentaiASMR audio links were found.',
       ),
     };
+    if (reader == null && _reader == null &&
+        (error is HentaiDetailDenied || status == 403 || error is FormatException)) {
+      return '$reason ${_text(
+        'Tautan publik belum dapat diverifikasi. Buka kembali karya dari katalog HentaiASMR atau pilih sumber lain.',
+        'Could not verify the public link. Reopen this work from the HentaiASMR catalog or choose another source.',
+      )}';
+    }
     return '$reason ${_text("Coba lagi atau pilih sumber lain.", "Retry or choose another source.")}';
   }
 
