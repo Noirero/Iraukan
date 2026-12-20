@@ -51,7 +51,7 @@ openssl x509 -req -in "$tmp/tls.csr" -CA src/main/res/raw/lab_ca.pem \
 native=../../android/app/src/main/java/com/meteor/kikoeruflutter
 cp "$native"/{VpnStore,VpnProfile,IraukanVpnService}.java build/lab-src/
 grep -q 'https://www.cloudflare.com/cdn-cgi/trace' "$native/VpnRuntime.java"
-sed 's#https://www.cloudflare.com/cdn-cgi/trace#https://192.0.2.1:8443/trace#' \
+sed 's#https://www.cloudflare.com/cdn-cgi/trace#https://192.0.2.1:8445/trace#' \
     "$native/VpnRuntime.java" > build/lab-src/VpnRuntime.java
 
 image='system-images;android-36;google_apis;x86_64'

@@ -22,6 +22,7 @@ final class TunnelProxy {
     private final Set<Socket> sockets = new HashSet<>();
     final AtomicInteger denied = new AtomicInteger();
     private Network bound;
+    private int port;
     private int generation;
 
     TunnelProxy() throws IOException {
@@ -39,8 +40,9 @@ final class TunnelProxy {
 
     synchronized boolean blocked() { return bound == null && sockets.isEmpty(); }
 
-    synchronized void allow(Network network) {
+    synchronized void allow(Network network, boolean scriptless) {
         if (network == null || bound != null) throw new IllegalStateException();
+        port = scriptless ? 8446 : 8443;
         bound = network;
     }
 
@@ -66,11 +68,12 @@ final class TunnelProxy {
             return;
         }
         int lease = generation;
+        int target = port;
         sockets.add(client);
-        new Thread(() -> connect(client, lease), "lab-tunnel").start();
+        new Thread(() -> connect(client, lease, target), "lab-tunnel").start();
     }
 
-    private void connect(Socket client, int lease) {
+    private void connect(Socket client, int lease, int target) {
         Socket remote = null;
         try {
             client.setSoTimeout(10000);
@@ -83,7 +86,7 @@ final class TunnelProxy {
                 header.write(b);
                 last = (last << 8) | b;
             }
-            if (!header.toString("US-ASCII").startsWith("CONNECT " + HOST + ":8443 HTTP/1.1\r\n")) {
+            if (!header.toString("US-ASCII").startsWith("CONNECT " + HOST + ":" + target + " HTTP/1.1\r\n")) {
                 denied.incrementAndGet();
                 client.getOutputStream().write("HTTP/1.1 403 Denied\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                 return;
@@ -93,7 +96,7 @@ final class TunnelProxy {
                 remote = bound.getSocketFactory().createSocket();
                 sockets.add(remote);
             }
-            remote.connect(new InetSocketAddress(InetAddress.getByName(HOST), 8443), 5000);
+            remote.connect(new InetSocketAddress(InetAddress.getByName(HOST), target), 5000);
             client.setSoTimeout(0);
             client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             Socket upstream = remote;

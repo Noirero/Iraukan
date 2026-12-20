@@ -130,12 +130,14 @@ public final class Lab extends Activity {
         closed = true;
     }
 
-    private static boolean allowed(Uri uri) {
-        return "https".equals(uri.getScheme()) && "192.0.2.1:8443".equals(uri.getEncodedAuthority());
+    private static boolean allowed(Uri uri, String authority) {
+        return "https".equals(uri.getScheme()) && authority.equals(uri.getEncodedAuthority());
     }
 
     private void show(String path, boolean separate) {
         require(foreground && closed, "not_visible");
+        boolean scriptless = path.startsWith("static_");
+        String authority = TunnelProxy.HOST + ("control".equals(path) ? ":8444" : scriptless ? ":8446" : ":8443");
         title = "";
         closed = false;
         view = new WebView(this);
@@ -150,7 +152,7 @@ public final class Lab extends Activity {
         settings.setSupportMultipleWindows(true);
         // Exercise the refusal callback even for a script-generated popup.
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
-        settings.setJavaScriptEnabled(!"nojs".equals(path));
+        settings.setJavaScriptEnabled(!scriptless);
         settings.setDomStorageEnabled(true);
         view.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onCreateWindow(WebView source, boolean dialog, boolean gesture, Message result) {
@@ -170,18 +172,18 @@ public final class Lab extends Activity {
 
             @Override public boolean shouldOverrideUrlLoading(WebView source, WebResourceRequest req) {
                 if (!"https".equals(req.getUrl().getScheme())) scheme = true;
-                return source != view || !allowed(req.getUrl());
+                return source != view || !allowed(req.getUrl(), authority);
             }
             @Override public void onPageStarted(WebView source, String url, android.graphics.Bitmap icon) {
                 if (source != view) return;
                 if ("control".equals(phase)) log("STATE control_started");
                 Uri uri = Uri.parse(url);
-                if (!allowed(uri)) { shutdown(); return; }
+                if (!allowed(uri, authority)) { shutdown(); return; }
                 domain.setText(uri.getHost());
             }
         });
         root.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
-        view.loadUrl(ORIGIN + "/" + path);
+        view.loadUrl("https://" + authority + "/" + path);
     }
 
     private <T> T ui(Callable<T> task) throws Exception {
@@ -238,7 +240,7 @@ public final class Lab extends Activity {
         require(network != null, "no_verified_network");
         ui(() -> {
             require(network.equals(getSystemService(ConnectivityManager.class).getBoundNetworkForProcess()), "stale");
-            proxy.allow(network);
+            proxy.allow(network, path.startsWith("static_"));
             show(path, separate);
             return null;
         });
@@ -338,19 +340,30 @@ public final class Lab extends Activity {
         stopPage();
         log("PASS domain_back_popup_scheme_attachment_external_block");
 
-        for (String step : new String[]{"nojs", "close", "rotation", "background", "switch", "reconnect", "loss", "off", "revoke"}) {
-            phase = step;
-            open(step, true);
-            barrier(step);
+        transitions(ids, "");
+        barrier("restore_permission");
+        connect(ids[0]);
+        transitions(ids, "static_");
+    }
+
+    private void transitions(String[] ids, String prefix) throws Exception {
+        for (String step : new String[]{"close", "rotation", "background", "switch", "reconnect", "loss", "off", "revoke"}) {
+            String test = prefix + step;
+            open(test, true);
+            barrier(test);
             switch (step) {
                 case "rotation":
                     rotated = false;
-                    ui(() -> { setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE); return null; });
+                    ui(() -> {
+                        setRequestedOrientation(prefix.isEmpty() ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                        return null;
+                    });
                     await(() -> rotated && closed && foreground, "rotation");
                     break;
                 case "background":
                     await(() -> closed && !foreground, "background");
-                    barrier("resume");
+                    barrier(prefix + "resume");
                     await(() -> foreground && focused, "resume");
                     break;
                 case "loss":
@@ -366,7 +379,7 @@ public final class Lab extends Activity {
                     break;
                 default:
                     stopPage();
-                    if ("switch".equals(step)) barrier("before_switch");
+                    if ("switch".equals(step)) barrier(prefix + "before_switch");
                     if ("off".equals(step)) {
                         worker(() -> { vpn.off(); return null; });
                         require(verified(true) == null, "off");
@@ -375,9 +388,9 @@ public final class Lab extends Activity {
                     }
             }
             require(proxy.blocked() && closed, "active_after_transition");
-            barrier("end_" + step);
+            barrier("end_" + test);
             if ("off".equals(step) || "loss".equals(step)) connect(ids[1]);
-            log("PASS local_shutdown_" + step);
+            log("PASS local_shutdown_" + test);
         }
     }
 }
