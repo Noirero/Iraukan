@@ -54,6 +54,9 @@ class HtmlAudioSiteSourceAdapter implements UnifiedSourceAdapter {
   }) async {
     final logicalPage = page < 1 ? 1 : page;
     final html = await _getHtml(catalogUrlBuilder(keyword.trim(), logicalPage));
+    if (SourceHtmlParser.unavailableCatalog(html)) {
+      throw const FormatException('Invalid catalog response');
+    }
     final parsed = _parseCatalogPage(html);
     final items = parsed.length > pageSize
         ? parsed.take(pageSize).toList(growable: false)
@@ -89,9 +92,7 @@ class HtmlAudioSiteSourceAdapter implements UnifiedSourceAdapter {
       final start = math.max(0, match.start - 900);
       final end = math.min(html.length, match.end + 1300);
       final context = html.substring(start, end);
-      final canonical = SourceHtmlParser.extractCanonicalId(
-        resolved + ' ' + context,
-      );
+      final canonical = SourceHtmlParser.extractCanonicalId(uri.path);
       final localId = canonical ?? uri.path;
       final title = _catalogTitle(
         match.group(2) ?? '',
@@ -119,7 +120,11 @@ class HtmlAudioSiteSourceAdapter implements UnifiedSourceAdapter {
       final work = Work(
         id: SourceHtmlParser.stableNegativeId(cacheNamespace + ':' + localId),
         title: title,
-        age: 'R18',
+        age: kind == UnifiedSourceKind.asmr18 && uri.origin == siteBaseUrl &&
+                uri.userInfo.isEmpty && canonical != null &&
+                const {'allages', 'all-ages'}.contains(uri.pathSegments.first.toLowerCase())
+            ? 'general'
+            : null,
         duration: duration,
         images: cover == null ? null : [cover],
         sourceUrl: resolved,

@@ -19,6 +19,7 @@ import '../providers/audio_provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/local_work_marks_provider.dart';
 import '../providers/recommendation_provider.dart';
+import '../sources/catalog_filter.dart';
 import '../providers/subtitle_controller_provider.dart';
 import '../providers/work_detail_display_provider.dart';
 import '../services/audio_file_url_resolver.dart';
@@ -943,6 +944,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     ];
     // Only already resolved recommendations for a verified native mirror
     // apply here. External tag and actor IDs are not Kikoeru IDs.
+    final filter = ref.watch(catalogFilterProvider);
     final related =
         bundle?.hasSource(UnifiedSourceKind.asmrOne) == true &&
             bundle?.canonicalKey == 'id:RJ${work.id}' &&
@@ -951,6 +953,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         ? ref
               .watch(recommendationProvider(work.id))
               .recommendations
+              .where(filter.accepts)
               .where((item) => item.id != work.id && item.title.trim().isNotEmpty)
         : const <Work>[];
     return GlobalAudioPlayerWrapper(

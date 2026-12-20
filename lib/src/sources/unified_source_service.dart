@@ -8,6 +8,7 @@ import '../services/audio_file_url_resolver.dart';
 import '../utils/source_request_headers.dart';
 import 'source_adapter.dart';
 import 'asmr18_source_adapter.dart';
+import 'catalog_filter.dart';
 import 'catalog_pager.dart';
 import 'hentai_asmr_source_adapter.dart';
 import 'source_html_parser.dart';
@@ -29,15 +30,19 @@ class UnifiedSourceService {
     required int page,
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
+    CatalogFilter filter = CatalogFilter.all,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
     bool useHentaiReader = false,
     bool Function()? shouldRegisterResults,
   }) async {
-    final enabled = enabledSources ?? UnifiedSourceKind.values.toSet();
+    final enabled = (enabledSources ?? UnifiedSourceKind.values).where(filter.allows).toSet();
+    final code = SourceHtmlParser.rjQuery(keyword);
+    final query = code ?? keyword.trim();
+    final exact = SourceHtmlParser.canonicalMatchKey(code);
     final selected =
         adapters.where((adapter) => enabled.contains(adapter.kind)).toList();
     final health = <UnifiedSourceKind, UnifiedSourceHealth>{};
-    final pages = <SourceSearchPage>[];
+    final responses = <UnifiedSourceKind, SourceSearchPage>{};
     final singleArchive = enabled.length == 1 && keyword.trim().isEmpty;
     var catalogDenied = false;
 
@@ -49,22 +54,24 @@ class UnifiedSourceService {
             result = await adapter.browse(page: page, pageSize: pageSize, feed: 'reader');
           } else if (adapter is Asmr18SourceAdapter) {
             result = await adapter.searchWithCategory(
-              keyword: keyword,
+              keyword: query,
               page: page,
               pageSize: pageSize,
               category: asmr18Category,
               combined: enabled.length > 1,
+              filter: filter,
             );
-          } else if (adapter is PagedCatalog && enabled.length > 1 && keyword.trim().isEmpty) {
+          } else if (adapter is PagedCatalog && query.isEmpty) {
             result = await (adapter as PagedCatalog).browse(
               page: page,
               pageSize: pageSize,
-              feed: 'combined:${asmr18Category.id}',
+              feed: singleArchive ? 'single' : 'combined:${asmr18Category.id}',
+              filter: filter,
             );
           } else {
-            result = await adapter.search(keyword: keyword, page: page, pageSize: pageSize);
+            result = await adapter.search(keyword: query, page: page, pageSize: pageSize);
           }
-          pages.add(result);
+          responses[adapter.kind] = result;
           health[adapter.kind] = result.isSnapshot || result.isPartial
               ? UnifiedSourceHealth.degraded
               : UnifiedSourceHealth.healthy;
@@ -79,22 +86,31 @@ class UnifiedSourceService {
       health.putIfAbsent(source, () => UnifiedSourceHealth.unknown);
     }
 
-    final candidates =
-        pages.expand((result) => result.items).toList(growable: false);
+    final pages = selected.map((a) => responses[a.kind]).whereType<SourceSearchPage>();
     final grouped = <String, List<SourceWorkCandidate>>{};
-    for (final candidate in candidates) {
-      final key = _canonicalKey(candidate);
-      grouped.putIfAbsent(key, () => <SourceWorkCandidate>[]).add(candidate);
+    final adultKeys = <String>{};
+    for (final adapter in selected) {
+      for (final candidate in responses[adapter.kind]?.items ?? const <SourceWorkCandidate>[]) {
+        if (candidate.ref.source != adapter.kind) continue;
+        final key = _canonicalKey(candidate);
+        if (exact != null && key != 'id:$exact') continue;
+        // A hidden mirror can veto SFW, but must never set the work's rank.
+        if (filter == CatalogFilter.sfw && CatalogFilter.nsfw.accepts(candidate.work)) {
+          adultKeys.add(key);
+        }
+        if (!filter.accepts(candidate.work)) continue;
+        grouped.putIfAbsent(key, () => <SourceWorkCandidate>[]).add(candidate);
+      }
     }
 
-    final bundles = <UnifiedWorkBundle>[];
-    for (final entry in grouped.entries) {
-      bundles.add(_mergeGroup(entry.key, entry.value));
-    }
+    final bundles = [
+      for (final entry in grouped.entries)
+        if (!adultKeys.contains(entry.key)) _mergeGroup(entry.key, entry.value),
+    ];
 
     // Map insertion order is the provider's browse rank, including ties and
     // re-uploads. Only search and federated results have a separate ranking.
-    if (keyword.trim().isNotEmpty || selected.length > 1) {
+    if (filter == CatalogFilter.all && (query.isNotEmpty || selected.length > 1)) {
       bundles.sort((a, b) {
         if (a.sources.length != b.sources.length) {
           return b.sources.length.compareTo(a.sources.length);
@@ -597,9 +613,7 @@ class UnifiedSourceService {
 
   String _canonicalKey(SourceWorkCandidate candidate) {
     final canonical = SourceHtmlParser.canonicalMatchKey(
-      candidate.ref.canonicalId ??
-          candidate.work.sourceId ??
-          candidate.work.title,
+      candidate.ref.canonicalId ?? candidate.work.sourceId,
     );
     if (canonical != null) return 'id:$canonical';
 

@@ -10,7 +10,6 @@ import '../utils/responsive_grid_helper.dart';
 import '../utils/work_cover_prefetch.dart';
 import 'enhanced_work_card.dart';
 import 'home_artwork_work_card.dart';
-import 'unified_source_filter_bar.dart';
 import 'unified_work_card.dart';
 import 'virtualized_sliver_collection.dart';
 
@@ -43,7 +42,7 @@ class WorksGridView extends ConsumerWidget {
     this.physics,
     this.showInlineLoadingIndicator = false,
     this.unifiedSourcesEnabled = false,
-    this.showUnifiedSourceFilterBar = true,
+    this.useHomeArtworkCards = false,
   });
 
   final List<Work> works;
@@ -77,10 +76,7 @@ class WorksGridView extends ConsumerWidget {
   /// during an earlier federated search.
   final bool unifiedSourcesEnabled;
 
-  /// Search owns the multi-source filter bar. Home supplies its own source
-  /// discovery surface, so it disables this automatic search bar. Home also
-  /// uses this distinction to opt into the artwork-first card treatment.
-  final bool showUnifiedSourceFilterBar;
+  final bool useHomeArtworkCards;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -88,14 +84,6 @@ class WorksGridView extends ConsumerWidget {
     final auth = ref.watch(
       authProvider.select((state) => (state.host ?? '', state.token ?? '')),
     );
-    final hasUnifiedWorks = unifiedSourcesEnabled &&
-        works.any((work) => UnifiedSourceRegistry.instance.contains(work.id));
-    final effectiveSliversBefore = <Widget>[
-      ...sliversBefore,
-      if (showUnifiedSourceFilterBar && hasUnifiedWorks)
-        const SliverToBoxAdapter(child: UnifiedSourceFilterBar()),
-    ];
-    final useHomeArtworkCards = !showUnifiedSourceFilterBar;
 
     return LayoutBuilder(builder: (context, constraints) {
       final mediaSize = MediaQuery.sizeOf(context);
@@ -140,7 +128,7 @@ class WorksGridView extends ConsumerWidget {
       return VirtualizedSliverCollection<Work>(
         controller: scrollController,
         pageStorageKey: pageStorageKey,
-        sliversBefore: effectiveSliversBefore,
+        sliversBefore: sliversBefore,
         items: works,
         itemId: (work) => work.id,
         itemBuilder: (context, work, index) {

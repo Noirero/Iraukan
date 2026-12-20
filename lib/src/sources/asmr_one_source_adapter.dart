@@ -36,13 +36,18 @@ class AsmrOneSourceAdapter implements UnifiedSourceAdapter {
             subtitle: 0,
           );
 
-    final rawWorks = (result['works'] as List?) ?? const [];
+    final rawWorks = result['works'];
+    if (rawWorks is! List) throw const FormatException('Missing ASMR.one works');
     final items = <SourceWorkCandidate>[];
     for (final item in rawWorks) {
       final work = Work.fromJson(Map<String, dynamic>.from(item as Map));
-      final canonical = SourceHtmlParser.extractCanonicalId(
-        work.sourceId ?? work.title,
-      );
+      final url = Uri.tryParse(work.sourceUrl ?? '');
+      final canonical = SourceHtmlParser.extractCanonicalId(work.sourceId) ??
+          SourceHtmlParser.extractCanonicalId(url?.pathSegments.lastOrNull) ??
+          SourceHtmlParser.extractCanonicalId(
+            RegExp(r'\[((?:RJ|BJ|VJ)\d{5,10})\]\s*$', caseSensitive: false)
+                .firstMatch(work.title)?[1],
+          );
       final detailUrl = work.sourceUrl ??
           'https://www.asmr.one/work/${work.sourceId ?? work.id}';
       final cover =

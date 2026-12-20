@@ -9,6 +9,32 @@ class UnifiedSourceRegistry {
 
   final Map<int, UnifiedWorkBundle> _byWorkId = {};
   final Map<String, UnifiedWorkBundle> _byCanonicalKey = {};
+  // Badges and artwork belong to this result, not every mirror ever opened.
+  var _catalog = Expando<UnifiedWorkBundle>();
+
+  UnifiedWorkBundle? catalogBundle(Work work) => _catalog[work] ?? bundleForWork(work);
+
+  // Combine only the mirrors observed in this search, including later pages.
+  List<Work> mergeCatalogRows(List<Work> existing, List<Work> incoming) {
+    final rows = {for (final work in existing) work.id: work};
+    for (final work in incoming) {
+      final previous = rows[work.id];
+      final first = previous == null ? null : _catalog[previous];
+      final next = _catalog[work];
+      if (first != null && next != null && first.canonicalKey == next.canonicalKey) {
+        final refs = {
+          for (final ref in [...first.sources, ...next.sources]) ref.source: ref,
+        };
+        _catalog[work] = UnifiedWorkBundle(
+          work: work,
+          canonicalKey: next.canonicalKey,
+          sources: refs.values.toList(growable: false),
+        );
+      }
+      rows[work.id] = work;
+    }
+    return rows.values.toList(growable: false);
+  }
 
   UnifiedWorkBundle? bundleFor(int workId) => _byWorkId[workId];
 
@@ -59,6 +85,7 @@ class UnifiedSourceRegistry {
 
   void registerAll(Iterable<UnifiedWorkBundle> bundles) {
     for (final bundle in bundles) {
+      _catalog[bundle.work] = bundle;
       register(bundle);
     }
   }
@@ -184,6 +211,7 @@ class UnifiedSourceRegistry {
   }
 
   void clear() {
+    _catalog = Expando<UnifiedWorkBundle>();
     _byWorkId.clear();
     _byCanonicalKey.clear();
   }

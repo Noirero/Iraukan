@@ -9,6 +9,7 @@ import 'package:html/parser.dart' as html;
 import '../models/work.dart';
 import '../services/log_service.dart';
 import '../services/vpn_route.dart';
+import 'catalog_filter.dart';
 import 'catalog_pager.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
@@ -49,11 +50,13 @@ class HentaiAsmrSourceAdapter
     required int page,
     required int pageSize,
     required String feed,
+    CatalogFilter filter = CatalogFilter.all,
   }) {
     final reader = feed == 'reader';
     // Mixed video/audio archives have a variable number of RJ links. A
     // fixed offset into 15 results repeats or drops works at page boundaries.
     return pagerFor(feed).read(
+      filter: filter,
       page: page,
       pageSize: pageSize,
       maxRounds: (pageSize / 10).ceil() + 2,
@@ -127,7 +130,7 @@ class HentaiAsmrSourceAdapter
     final startIndex = (logicalPage - 1) * logicalPageSize;
 
     final cachedTotal = _totalCountCache[cacheKey];
-    if (cachedTotal != null && startIndex >= cachedTotal) {
+    if (logicalPage > 1 && cachedTotal != null && startIndex >= cachedTotal) {
       return SourceSearchPage(
         items: const [],
         totalCount: cachedTotal,
@@ -141,6 +144,9 @@ class HentaiAsmrSourceAdapter
       _catalogUrl(trimmedKeyword, firstSitePage),
     );
     final firstItems = _parseCatalogPage(firstHtml);
+    if (firstItems.isEmpty && SourceHtmlParser.unavailableCatalog(firstHtml)) {
+      throw const FormatException('Invalid HentaiASMR search response');
+    }
 
     final discoveredLastSitePage =
         _parseLastSitePage(firstHtml, fallback: firstSitePage);
@@ -202,7 +208,7 @@ class HentaiAsmrSourceAdapter
       // conservative upper bound over hiding that page completely. Once the
       // page is parseable again the exact count replaces this value.
       final lastPageCount =
-          lastItems.isEmpty ? _sitePageSize : lastItems.length;
+          lastItems.isEmpty && lastSitePage > 1 ? _sitePageSize : lastItems.length;
       totalCount =
           ((lastSitePage - 1) * _sitePageSize) + lastPageCount;
       _totalCountCache[cacheKey] = totalCount;
@@ -220,7 +226,7 @@ class HentaiAsmrSourceAdapter
         .take(logicalPageSize)
         .toList(growable: false);
     final hasMore = finalSitePage < lastSitePage ||
-        startIndex + items.length < totalCount;
+        combined.length > offsetInFirstSitePage + items.length;
 
     return SourceSearchPage(
       items: items,

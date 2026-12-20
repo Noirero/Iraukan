@@ -10,6 +10,7 @@ import 'package:kikoeru_flutter/src/extensions/audio_extension_registry.dart';
 import 'package:kikoeru_flutter/src/models/sort_options.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/history_provider.dart';
+import 'package:kikoeru_flutter/src/providers/search_result_provider.dart';
 import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_library_provider.dart';
 import 'package:kikoeru_flutter/src/providers/works_provider.dart';
@@ -17,6 +18,7 @@ import 'package:kikoeru_flutter/src/screens/works_screen.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart'
     hide kikoeruApiServiceProvider;
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/sources/hentai_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/japanese_asmr_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
@@ -26,7 +28,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Auth extends StateNotifier<AuthState> implements AuthNotifier {
-  _Auth() : super(const AuthState());
+  _Auth([super.initial = const AuthState()]);
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -43,6 +45,26 @@ class _Subtitles extends SubtitleLibraryNotifier {
 }
 
 class _Api extends KikoeruApiService {
+  final popularPages = <int>[];
+
+  @override
+  Future<Map<String, dynamic>> getPopularWorks({
+    int page = 1,
+    int pageSize = 20,
+    String? keyword,
+    int? subtitle,
+    List<String>? withPlaylistStatus,
+  }) async {
+    popularPages.add(page);
+    return {
+      'works': [
+        for (var i = 0; i < pageSize; i++)
+          {'id': page * 1000 + i, 'title': 'Popular $i', 'age': page == 1 ? 'R18' : 'general'},
+      ],
+      'pagination': {'totalCount': pageSize * 2},
+    };
+  }
+
   bool fail = false;
   bool empty = false;
   final orders = <(String?, String?)>[];
@@ -67,10 +89,10 @@ class _Api extends KikoeruApiService {
   }
 }
 
-ProviderContainer _home(_Api api, Dio dio, {bool japanese = false}) {
+ProviderContainer _home(_Api api, Dio dio, {bool japanese = false, AuthState auth = const AuthState()}) {
   final container = ProviderContainer(
     overrides: [
-      authProvider.overrideWith((_) => _Auth()),
+      authProvider.overrideWith((_) => _Auth(auth)),
       historyProvider.overrideWith((_) => _History()),
       currentUserProvider.overrideWithValue(null),
       kikoeruApiServiceProvider.overrideWithValue(api),
@@ -243,10 +265,12 @@ void main() {
     await tester.tap(find.text('Coba pembaca publik (Jina)'));
     await tester.pumpAndSettle();
     expect(container.read(worksProvider).works.first.sourceId, 'RJ100000');
+    expect(container.read(worksProvider).loadedCount, 40);
     final next = notifier.nextPage();
     await tester.pumpAndSettle();
     await next;
     expect(container.read(worksProvider).works.first.sourceId, 'RJ200000');
+    expect(container.read(worksProvider).loadedCount, 80);
     expect(requests.where((r) => r.uri.host == 'r.jina.ai').map((r) => r.uri.toString()), [
       'https://r.jina.ai/https://hentaiasmr.moe/',
       'https://r.jina.ai/https://hentaiasmr.moe/page/2',
@@ -257,6 +281,7 @@ void main() {
     await fresh;
     expect(requests.last.uri.host, 'hentaiasmr.moe');
     expect(container.read(worksProvider).works.first.sourceId, 'RJ300000');
+    expect(container.read(worksProvider).loadedCount, 40);
   });
 
   test('A failed HentaiASMR next page retains the last successful page for retry', () async {
@@ -369,7 +394,7 @@ void main() {
   });
 
   for (final source in [HomeSourceFilter.hentaiAsmr, HomeSourceFilter.asmrOne]) {
-    test('Home ${source.name} refresh replaces results and exposes failure', () async {
+    test('Home ${source.name} refresh replaces results on success and retains them on failure', () async {
       SharedPreferences.setMockInitialValues({});
       final api = _Api();
       final stalled = Completer<RequestInterceptorHandler>();
@@ -426,15 +451,180 @@ void main() {
         expect(feed().works.take(5).map((w) => w.id), codes.take(5));
         expect(UnifiedSourceRegistry.instance.bundleFor(987654), isNull);
       }
+      final visible = feed().works;
+      final raw = feed().rawWorks;
       api.fail = true;
       await notifier.refresh();
-      expect(feed().works, isEmpty);
-      expect(feed().rawWorks, isEmpty);
-      expect(feed().hasLoaded, isFalse);
+      expect(feed().works, visible);
+      expect(feed().rawWorks, raw);
+      expect(feed().hasLoaded, isTrue);
+      expect(feed().failedPage, 1);
       expect(feed().sourceHealth[source.unifiedSource], UnifiedSourceHealth.broken);
-      expect(feed().error, isNotNull);
+      expect(feed().loadMoreError, isNotNull);
+      api.fail = false;
+      await notifier.refresh();
+      expect(feed().failedPage, isNull);
+      expect(feed().loadMoreError, isNull);
     });
   }
+
+  testWidgets('advanced search keeps the query and sources when filtering or retrying', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    var fail = false;
+    final queries = <String?>[];
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (req, handler) {
+      if (req.uri.host == 'japaneseasmr.com') queries.add(req.uri.queryParameters['s']);
+      if (fail) return handler.reject(DioException(requestOptions: req));
+      handler.resolve(Response<String>(requestOptions: req, statusCode: 200, data: '''
+        <article><h2><a href="/501/">Rain [RJ100001]</a></h2>
+        <a rel="category tag" href="/category/rating/sfw/">SFW</a></article>
+        <article><h2><a href="/502/">Rain [RJ100002]</a></h2></article>
+      '''));
+    }));
+    final container = _home(_Api(), dio, japanese: true);
+    final notifier = container.read(searchResultProvider.notifier);
+    SearchResultState state() => container.read(searchResultProvider);
+    await tester.pump();
+    final initial = notifier.initializeSearch(keyword: 'Rain');
+    await tester.pumpAndSettle();
+    await initial;
+    expect(queries, ['Rain']);
+    expect(state().loadedCount, 2);
+    final sources = state().enabledSources;
+    container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+    await tester.pumpAndSettle();
+    expect(state().works.single.id, 100001);
+    expect(state().loadedCount, 1);
+    expect(state().enabledSources, sources);
+    fail = true;
+    final failed = notifier.refresh();
+    await tester.pumpAndSettle();
+    await failed;
+    expect(state().error, isNotNull);
+    expect(state().works.single.id, 100001);
+    fail = false;
+    final recovered = notifier.refresh();
+    await tester.pumpAndSettle();
+    await recovered;
+    expect(state().error, isNull);
+    expect(state().works.single.id, 100001);
+    expect(queries, List.filled(4, 'Rain'));
+  });
+
+  testWidgets('SFW hides the selected adult archive without overwriting it', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    var requests = 0;
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (req, handler) {
+      requests++;
+      handler.resolve(Response<String>(requestOptions: req, statusCode: 200,
+          data: '<a href="/RJ100000.html">Rain</a>'));
+    }));
+    final container = _home(_Api(), dio);
+    container.read(worksProvider);
+    await tester.pump();
+    final selected = _select(container, HomeSourceFilter.hentaiAsmr);
+    await tester.pumpAndSettle();
+    await selected;
+    final before = requests;
+    container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+    await tester.pumpAndSettle();
+    final hidden = container.read(worksProvider);
+    expect(hidden.sourceFilter, HomeSourceFilter.hentaiAsmr);
+    expect(hidden.works, isEmpty);
+    expect(hidden.loadedCount, 0);
+    expect(requests, before);
+    container.read(catalogFilterProvider.notifier).state = CatalogFilter.nsfw;
+    await tester.pumpAndSettle();
+    expect(container.read(worksProvider).works.single.id, 100000);
+    expect(requests, greaterThan(before));
+  });
+
+  testWidgets('narrow Home can advance past an empty SFW page and count unique works', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final paths = <String>[];
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (req, handler) {
+      paths.add(req.uri.path);
+      final second = req.uri.path == '/page/2/';
+      final cards = List.generate(40, (i) {
+        final n = (second ? 200000 : 100000) + i;
+        return '<article><h2><a href="/$n/">Rain [RJ$n]</a></h2>'
+            '<a rel="category tag" href="/category/rating/${second ? 'sfw' : 'maniax'}/">Rating</a></article>';
+      });
+      handler.resolve(Response<String>(
+        requestOptions: req,
+        statusCode: 200,
+        data: cards.join() + (second ? '' : '<a href="/page/2/">Next</a>'),
+      ));
+    }));
+    final container = _home(_Api(), dio, japanese: true);
+    container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+    final notifier = container.read(worksProvider.notifier);
+    await tester.pump();
+    notifier.setSourceFilter(HomeSourceFilter.japaneseAsmr);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: MaterialApp(
+        theme: ThemeData.dark(),
+        locale: const Locale('en'),
+        localizationsDelegates: S.localizationsDelegates,
+        supportedLocales: S.supportedLocales,
+        home: const WorksScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('0 SFW works loaded'), findsOneWidget);
+    expect(paths, ['/']);
+    expect(container.read(worksProvider).hasMore, isTrue);
+    await tester.scrollUntilVisible(
+      find.text('Next'),
+      200,
+      scrollable: find.descendant(of: find.byType(CustomScrollView), matching: find.byType(Scrollable)).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Next').hitTestable());
+    await tester.pumpAndSettle();
+    expect(paths, ['/', '/page/2/']);
+    expect(find.text('40 SFW works loaded'), findsOneWidget);
+    expect(container.read(worksProvider).works.first.id, 200000);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an empty filtered Popular feed can continue without auto-fetching', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final api = _Api();
+    // The simulated API has no cover server.
+    final container = _home(api, Dio(), auth: const AuthState(host: null));
+    container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+    container.read(worksProvider.notifier).setDisplayMode(DisplayMode.popular);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(
+        locale: Locale('en'),
+        localizationsDelegates: S.localizationsDelegates,
+        supportedLocales: S.supportedLocales,
+        home: WorksScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(api.popularPages, [1]);
+    expect(container.read(worksProvider).hasMore, isTrue);
+    expect(container.read(worksProvider).works, isEmpty);
+    await tester.ensureVisible(find.text('Next'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Next').hitTestable());
+    await tester.pumpAndSettle();
+    expect(api.popularPages, [1, 2]);
+    expect(container.read(worksProvider).loadedCount, 40);
+    expect(find.text('40 SFW works loaded'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   test('ASMR+18 exposes independent catalog category filters', () {
     expect(

@@ -1,17 +1,25 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
+import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_install_provider.dart';
 import 'package:kikoeru_flutter/src/extensions/audio_extension_provider.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
+import 'package:kikoeru_flutter/src/providers/local_collections_provider.dart';
+import 'package:kikoeru_flutter/src/screens/local_collection_add_work_screen.dart';
 import 'package:kikoeru_flutter/src/screens/unified_search_screen.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
+import 'package:kikoeru_flutter/src/widgets/catalog_controls.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _first = UnifiedSourceKind.asmrOne;
@@ -42,14 +50,17 @@ SourceSearchPage result(
   UnifiedSourceKind source,
   List<String> titles, {
   bool more = false,
+  String? age,
+  String? code,
 }) {
   return SourceSearchPage(
     items: [
       for (final title in titles)
         SourceWorkCandidate(
-          work: Work(id: 1, title: title),
+          work: Work(id: 1, title: title, age: age),
           ref: UnifiedSourceRef(
             source: source,
+            canonicalId: code,
             localId: title,
             detailUrl: 'https://example.invalid/${Uri.encodeComponent(title)}',
           ),
@@ -112,6 +123,198 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     UnifiedSourceRegistry.instance.clear();
+  });
+
+  group('collection search', () {
+    late Directory dir;
+    setUpAll(() async {
+      SharedPreferences.setMockInitialValues({});
+      dir = await Directory.systemTemp.createTemp('hiraukan_picker_');
+      Hive.init(dir.path);
+      await StorageService.init();
+    });
+    tearDownAll(() async {
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+
+    testWidgets('filters new results without changing saved works', (tester) async {
+      final adult = _Adapter(_second);
+      final general = _Adapter(_first)
+        ..respond = (_, __) async => result(_first, ['Rain'], age: 'general', code: 'RJ123456');
+      final container = ProviderContainer(overrides: [
+        unifiedSourceServiceProvider.overrideWithValue(UnifiedSourceService(
+          adapters: [general, adult],
+          registry: UnifiedSourceRegistry.instance,
+        )),
+        audioExtensionInstallProvider.overrideWith((_) => AudioExtensionInstallController(
+          [], initialInstalled: {_first.extensionId, _second.extensionId},
+        )),
+      ]);
+      addTearDown(container.dispose);
+      final collections = container.read(localCollectionsProvider.notifier);
+      final saved = await collections.create('Library');
+      const prior = Work(id: 123457, title: 'Saved', age: 'R18');
+      await collections.addWork(saved.id, prior);
+      container.read(catalogFilterProvider.notifier).state = CatalogFilter.sfw;
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(home: LocalCollectionAddWorkScreen(collectionId: saved.id)),
+      ));
+      await submit(tester, 'rain');
+      expect(adult.calls, isEmpty);
+      expect(find.text(_second.label), findsNothing);
+      expect(find.text('1 SFW work loaded'), findsOneWidget);
+      expect(collections.contains(saved.id, prior), isTrue);
+      await tester.tap(find.byTooltip('Add to collection'));
+      await tester.pumpAndSettle();
+      expect(container.read(localCollectionsProvider).collections.single.works, hasLength(2));
+      await tap(tester, 'NSFW');
+      expect(find.text('Rain'), findsNothing);
+      expect(container.read(localCollectionsProvider).collections.single.works, hasLength(2));
+    });
+  });
+
+  for (final id in [true, false]) {
+    testWidgets(
+      'loaded count help, large text and narrow ${id ? 'Indonesian' : 'English'} layout',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 620);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              locale: Locale(id ? 'id' : 'en'),
+              supportedLocales: S.supportedLocales,
+              localizationsDelegates: S.localizationsDelegates,
+              theme: id ? ThemeData.dark() : ThemeData.light(),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: const TextScaler.linear(2)),
+                child: child!,
+              ),
+              home: const Scaffold(body: CatalogControls(count: 32)),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text(id ? '32 karya dimuat' : '32 works loaded'),
+          findsOneWidget,
+        );
+        await tap(tester, 'SFW');
+        expect(
+          find.text(id ? '32 karya SFW dimuat' : '32 SFW works loaded'),
+          findsOneWidget,
+        );
+        await tester.tap(find.byIcon(Icons.info_outline));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(
+            id ? 'bukan jumlah seluruh katalog' : 'not the full catalog',
+          ),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'changing content during search cancels old rows and hides the selected adult source',
+    (tester) async {
+      final pending = Completer<SourceSearchPage>();
+      final first = _Adapter(_first)
+        ..respond = (_, __) async =>
+            result(_first, ['safe work'], age: 'general');
+      final adult = _Adapter(_second)..respond = (_, __) => pending.future;
+      await show(tester, [first, adult]);
+      await filter(tester, _second);
+      await submit(tester, 'rain');
+      await tap(tester, 'SFW');
+      pending.complete(result(_second, ['late adult'], age: 'R18'));
+      await tester.pumpAndSettle();
+      expect(find.text('late adult'), findsNothing);
+      expect(find.text(_second.label), findsNothing);
+      expect(find.textContaining('SFW hides'), findsOneWidget);
+      expect(first.calls, isEmpty);
+      await tap(tester, 'All sources');
+      await tester.pumpAndSettle();
+      expect(find.text('safe work'), findsOneWidget);
+      expect(adult.calls, [('rain', 1)]);
+      await tap(tester, 'NSFW');
+      await tester.pumpAndSettle();
+      expect(find.text('safe work'), findsNothing);
+      expect(find.text('late adult'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'partial first-page retry preserves good works through a second failure',
+    (tester) async {
+      final first = _Adapter(_first)
+        ..respond = (_, __) async => result(_first, ['first work']);
+      final second = _Adapter(_second)..respond = unavailable;
+      await show(tester, [first, second]);
+      await submit(tester, 'rain');
+      first.respond = unavailable;
+      await tap(tester, 'Retry');
+      expect(find.text('first work'), findsOneWidget);
+      expect(find.text('Some sources failed'), findsOneWidget);
+      second.respond = (_, __) async => result(_second, ['second work']);
+      await tap(tester, 'Retry');
+      expect(find.text('first work'), findsOneWidget);
+      expect(find.text('second work'), findsOneWidget);
+      expect(find.text('2 works loaded'), findsOneWidget);
+      expect(second.calls, List.filled(3, ('rain', 1)));
+    },
+  );
+
+  testWidgets('partial search and source labels fit a narrow screen at 200%', (
+    tester,
+  ) async {
+    final source = _Adapter(_first)
+      ..respond = (_, __) async => result(_first, ['Rain']);
+    await show(tester, [source, _Adapter(_second)..respond = unavailable]);
+    tester.view.physicalSize = const Size(320, 540);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    await submit(tester, 'rain');
+    await tester.pumpAndSettle();
+    expect(find.text('Some sources failed'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Rain'),
+      100,
+      scrollable: find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Rain'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a later mirror adds a badge without counting a second work', (tester) async {
+    const code = 'RJ01766491';
+    final first = _Adapter(_first)
+      ..respond = (_, page) async =>
+          result(_first, page == 1 ? ['Rain'] : [], code: code, more: page == 1);
+    final second = _Adapter(_second)
+      ..respond = (_, page) async =>
+          result(_second, page == 2 ? ['Rain'] : [], code: code, more: page == 1);
+    await show(tester, [first, second]);
+    await submit(tester, 'rain');
+    await tap(tester, 'Load more');
+    expect(find.text('1 work loaded'), findsOneWidget);
+    expect(find.text('ASMR.one · HentaiASMR'), findsOneWidget);
+    await filter(tester, _first);
+    expect(find.text('ASMR.one · HentaiASMR'), findsNothing);
+    expect(find.text('Rain'), findsOneWidget);
   });
 
   testWidgets('pagination uses rain while the field contains draft sleep', (

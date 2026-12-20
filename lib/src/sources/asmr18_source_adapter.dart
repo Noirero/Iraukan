@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 
 import '../models/work.dart';
 import '../utils/source_request_headers.dart';
+import 'catalog_filter.dart';
 import 'catalog_pager.dart';
 import 'html_audio_site_source_adapter.dart';
 import 'labeled_audio_metadata.dart';
@@ -312,6 +313,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     required int page,
     required int pageSize,
     required Asmr18CatalogCategory category,
+    CatalogFilter filter = CatalogFilter.all,
     bool combined = false,
   }) async {
     final logicalPage = page < 1 ? 1 : page;
@@ -336,6 +338,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     // Preserve site order within each category and round, not response timing.
     var active = categories;
     return pager.read(
+      filter: filter,
       page: logicalPage,
       pageSize: logicalPageSize,
       maxRounds: (logicalPageSize / _providerPageSize).ceil() + 2,
@@ -348,10 +351,12 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
         if (available.isEmpty) {
           throw StateError('ASMR+18 catalog categories are unavailable');
         }
-        active = [
-          for (var i = 0; i < pages.length; i++)
-            if (pages[i]?.hasMore == true) active[i],
-        ];
+        if (available.length == pages.length) {
+          active = [
+            for (var i = 0; i < pages.length; i++)
+              if (pages[i]?.hasMore == true) active[i],
+          ];
+        }
         final items = available.expand((page) => page.items).toList();
         return SourceSearchPage(
           items: items,

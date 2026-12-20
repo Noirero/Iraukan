@@ -1,11 +1,15 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
+import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/providers/work_card_display_provider.dart';
 import 'package:kikoeru_flutter/src/providers/works_provider.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/screens/work_card_display_settings_screen.dart';
 import 'package:kikoeru_flutter/src/widgets/age_rating_chip.dart';
 import 'package:kikoeru_flutter/src/widgets/enhanced_work_card.dart';
@@ -36,6 +40,18 @@ Future<void> _pumpAsyncPreferenceLoad(WidgetTester tester) async {
 }
 
 void main() {
+  late Directory storage;
+  setUpAll(() async {
+    SharedPreferences.setMockInitialValues({});
+    storage = await Directory.systemTemp.createTemp('hiraukan_cards_');
+    Hive.init(storage.path);
+    await StorageService.init();
+  });
+  tearDownAll(() async {
+    await Hive.close();
+    await storage.delete(recursive: true);
+  });
+
   setUp(() {
     SharedPreferences.setMockInitialValues({});
   });

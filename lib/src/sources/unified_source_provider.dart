@@ -5,6 +5,7 @@ import '../providers/auth_provider.dart';
 import '../services/miyorare_audio_catalog_service.dart';
 import 'asmr_one_source_adapter.dart';
 import 'asmr18_source_adapter.dart';
+import 'catalog_filter.dart';
 import 'asmr_hentai_net_source_adapter.dart';
 import 'ero_voice_source_adapter.dart';
 import 'hentai_asmr_source_adapter.dart';
@@ -26,6 +27,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
     required int page,
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
+    CatalogFilter filter = CatalogFilter.all,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
     bool useHentaiReader = false,
     bool Function()? shouldRegisterResults,
@@ -35,6 +37,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
       page: page,
       pageSize: pageSize,
       enabledSources: enabledSources,
+      filter: filter,
       asmr18Category: asmr18Category,
       useHentaiReader: useHentaiReader,
       shouldRegisterResults: shouldRegisterResults,
