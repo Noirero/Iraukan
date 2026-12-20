@@ -1469,6 +1469,43 @@ void main() {
     }
   });
 
+  test('HentaiASMR page two and search resolve the same direct RJ01790699 detail', () async {
+    const origin = HentaiAsmrSourceAdapter.baseUrl;
+    const card = '<a href="/rj01790699.html">RJ01790699</a>';
+    final http = _ArchiveHttp((uri) {
+      if (uri.host == 'r.jina.ai') {
+        final second = uri.path.endsWith('/page/2');
+        return ResponseBody.fromString(
+          '<link rel="canonical" href="$origin${second ? '/page/2' : ''}">'
+          '<a class="current">${second ? 2 : 1}</a>'
+          '${second ? card : '<a href="/RJ100000.html">A</a><a href="/page/2">Next</a>'}',
+          200,
+        );
+      }
+      if (uri.hasQuery) return ResponseBody.fromString(card, 200);
+      if (uri.path == '/') return ResponseBody.fromString('Denied', 403);
+      return ResponseBody.fromString(
+        '<h1>RJ01790699</h1>${List.generate(8, (i) => '<audio src="/$i.mp3"></audio>').join()}',
+        200,
+        headers: {'content-type': ['text/html; charset=UTF-8']},
+      );
+    });
+    final adapter = HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http);
+    await expectLater(adapter.search(keyword: '', page: 1, pageSize: 1), throwsA(isA<DioException>()));
+    await adapter.browse(page: 1, pageSize: 1, feed: 'reader');
+    final page = await adapter.browse(page: 2, pageSize: 1, feed: 'reader');
+    final search = await adapter.search(keyword: 'RJ01790699', page: 1, pageSize: 1);
+    final ref = page.items.single.ref;
+    expect(ref.localId, 'RJ01790699');
+    expect(ref.detailUrl, search.items.single.ref.detailUrl);
+    expect(ref.detailUrl, '$origin/rj01790699.html');
+    expect(await adapter.loadTracks(ref), hasLength(8));
+    expect(http.requests.where((r) => r.uri.host == 'r.jina.ai'), hasLength(2));
+    expect(http.requests.last.uri.origin, origin);
+    expect(LogService.instance.logs.last.message,
+        'HentaiASMR direct detail: HTTP 200 type=text/html redirect=false');
+  });
+
   test('HentaiASMR retries the public root after a challenge and only logs the status', () async {
     var blocked = true;
     final http = _ArchiveHttp((uri) => blocked

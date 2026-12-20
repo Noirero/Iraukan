@@ -85,6 +85,7 @@ class _OfflineFileExplorerWidgetState
       );
 
   AudioFileUrlResolver get _audioUrlResolver => AudioFileUrlResolver(
+        fileExists: DownloadService.instance.offlineFileCheck(widget.work.id, _workDirPath!),
         resolveDownloadedPath: (_, __) async => null,
         downloadRootPath: () async {
           final downloadDir = await DownloadPathService.getDownloadDirectory();
@@ -158,7 +159,9 @@ class _OfflineFileExplorerWidgetState
         return;
       }
 
-      final scanResult = await const OfflineLocalFileScanner().scan(
+      final scanResult = await OfflineLocalFileScanner(
+        fileExists: DownloadService.instance.offlineFileCheck(widget.work.id, workDir.path),
+      ).scan(
         fileTree: widget.fileTree!,
         workDirPath: workDir.path,
       );
@@ -259,7 +262,8 @@ class _OfflineFileExplorerWidgetState
         'hash=${FileTreeUtils.property(audioFile, 'hash')}',
       );
 
-      final targetResult = await _audioUrlResolver.resolveOfflinePlaybackTarget(
+      final resolver = _audioUrlResolver;
+      final targetResult = await resolver.resolveOfflinePlaybackTarget(
         file: audioFile,
         workId: widget.work.id,
         parentPath: parentPath,
@@ -299,7 +303,7 @@ class _OfflineFileExplorerWidgetState
         fileTree: _localFiles,
         parentPath: parentPath,
         selectedFile: audioFile,
-        resolveUrl: (file) => _audioUrlResolver.resolveOffline(
+        resolveUrl: (file) => resolver.resolveOffline(
           file: file,
           workDir: target.workDir,
           parentPath: parentPath,

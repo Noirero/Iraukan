@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_preferences.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -433,6 +434,27 @@ void main() {
 
     expect(detail.title, 'Canonical Work Title');
     expect(detail.sourceUrl, canonical.ref.detailUrl);
+  });
+
+  test('hydration keeps the fresh HentaiASMR card and restores only missing mirrors', () async {
+    const saved = Work(id: 1790699, sourceId: 'RJ01790699', title: 'Work');
+    const fresh = UnifiedSourceRef(
+      source: UnifiedSourceKind.hentaiAsmr, localId: 'RJ01790699', canonicalId: 'RJ01790699',
+      detailUrl: 'https://hentaiasmr.moe/RJ01790699-current.html',
+    );
+    const mirror = UnifiedSourceRef(
+      source: UnifiedSourceKind.japaneseAsmr, localId: '42', detailUrl: 'https://japaneseasmr.com/42/',
+    );
+    UnifiedWorkBundle bundle(List<UnifiedSourceRef> refs) =>
+        UnifiedWorkBundle(work: saved, canonicalKey: 'id:RJ1790699', sources: refs);
+    await UnifiedSourcePreferences.saveBundle(bundle([
+      fresh.copyWith(detailUrl: 'https://hentaiasmr.moe/rj01790699.html'), mirror,
+    ]));
+    final registry = UnifiedSourceRegistry.instance..register(bundle([fresh]));
+    final service = UnifiedSourceService(adapters: const [], registry: registry);
+    expect((await service.hydrateWork(saved))!.sources, [fresh, mirror]);
+    registry.clear();
+    expect((await service.hydrateWork(saved))!.sources, [fresh, mirror]);
   });
 
   test('multi-source fallback bundle survives a registry restart', () async {

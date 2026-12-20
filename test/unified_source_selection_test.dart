@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -20,6 +21,7 @@ import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/recommendation_provider.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
+import 'package:kikoeru_flutter/src/services/audio_file_url_resolver.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/file_name_translation_service.dart';
@@ -29,6 +31,7 @@ import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/subtitle_language_settings.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
+import 'package:kikoeru_flutter/src/services/vpn_route.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
@@ -369,6 +372,173 @@ void main() {
   void detailSources(List<UnifiedSourceRef> sources) {
     registry.clear();
     registry.register(UnifiedWorkBundle(work: work, canonicalKey: 'id:RJ123456', sources: sources));
+  }
+
+  testWidgets('HentaiASMR manual detail reports denial, rejects challenges and retries directly', (t) async {
+    const kind = UnifiedSourceKind.hentaiAsmr;
+    registry.clear();
+    register(work, [kind, second]);
+    final requests = <RequestOptions>[];
+    var status = 403;
+    var html = 'private response';
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (r, h) {
+      requests.add(r);
+      final response = Response<String>(requestOptions: r, statusCode: status, data: html);
+      if (status == 200) {
+        h.resolve(response);
+      } else {
+        h.reject(DioException.badResponse(statusCode: status, requestOptions: r, response: response));
+      }
+    }));
+    final player = _Playback();
+    await show(t, work, adapter: HentaiAsmrSourceAdapter(dio: dio), playback: player);
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+    requests.clear();
+    await t.tap(find.widgetWithText(ChoiceChip, kind.label));
+    await t.pumpAndSettle();
+    expect(find.textContaining('HentaiASMR menolak akses langsung (HTTP 403)'), findsOneWidget);
+    expect(find.textContaining('private response'), findsNothing);
+    expect(find.text('track JapaneseASMR'), findsNothing);
+    expect(requests, hasLength(1));
+    status = 302;
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('HTTP 302'), findsOneWidget);
+    status = 200;
+    html = '<title>Just a moment...</title><audio src="/challenge.mp3"></audio>';
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('verifikasi'), findsOneWidget);
+    expect(find.textContaining('Putar semua'), findsNothing);
+    html = '<h1>RJ123456</h1>${List.generate(8, (i) =>
+        '<audio src="https://cdn.hentaiasmr.moe/mf/$i.mp3"></audio>').join()}';
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(find.text('Putar semua (8)'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsNothing);
+    await t.tap(find.byTooltip('Putar 0.mp3'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.sourceKey, kind.id);
+    status = 403;
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('HTTP 403'), findsOneWidget);
+    expect(find.textContaining('Putar semua'), findsNothing);
+    expect(requests, hasLength(5));
+    for (final r in requests) {
+      expect(r.uri.origin, HentaiAsmrSourceAdapter.baseUrl);
+      expect(r.followRedirects, isFalse);
+    }
+    expect(b.calls, 1);
+  });
+
+  testWidgets('late Automatic JapaneseASMR cannot replace manual HentaiASMR', (t) async {
+    const kind = UnifiedSourceKind.hentaiAsmr;
+    registry.clear();
+    register(work, [kind, second]);
+    final pending = Completer<List<dynamic>>();
+    final detail = Completer<Work>();
+    b.tracks = () => pending.future;
+    b.detail = () => detail.future;
+    final adapter = Adapter(kind);
+    adapter.tracks = () async => [];
+    await show(t, work, adapter: adapter);
+    expect(b.calls, 1);
+    adapter.tracks = () async => audio('track HentaiASMR');
+    await choose(t, kind.label);
+    pending.complete(audio('obsolete'));
+    detail.complete(work.copyWith(title: 'old detail'));
+    await t.pumpAndSettle();
+    expect(find.text('track HentaiASMR'), findsOneWidget);
+    expect(find.text('obsolete'), findsNothing);
+    expect(find.text('old detail'), findsNothing);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), kind);
+  });
+
+  testWidgets('a blocked route retires online Play and reopening restores it', (t) async {
+    final player = _Playback();
+    await show(t, work, playback: player);
+    expect(find.text('Putar semua (1)'), findsOneWidget);
+    VpnRoute.blocked = true;
+    addTearDown(() => VpnRoute.blocked = false);
+    await t.tap(find.text('Putar semua (1)'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack, isNull);
+    expect(find.textContaining('Belum diunduh'), findsOneWidget);
+    expect(find.textContaining('Putar semua'), findsNothing);
+    VpnRoute.blocked = false;
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(find.text('Putar semua (1)'), findsOneWidget);
+  });
+
+  testWidgets('transport present but track cache expired and service unreachable', (t) async {
+    final queue = _Queue()..paths['saved'] = '/downloads/123456/Disc/Track01.wav';
+    queue.files['saved'] = ('Disc/Track01.wav', '$host/file');
+    queue.emit(DownloadStatus.completed);
+    a.tracks = () async => throw const SocketException('offline');
+    await UnifiedSourcePreferences.savePreferredSource(one);
+    final player = _Playback();
+    await show(t, work, queue: queue, playback: player);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Putar semua (1)'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.url, 'file:///downloads/123456/Disc/Track01.wav');
+    expect(b.calls, 0);
+  });
+
+  for (final cached in [true, false]) {
+    for (final downloaded in [true, false]) {
+      testWidgets('RJ01683351 offline: track cache $cached, file $downloaded', (t) async {
+        VpnRoute.blocked = true;
+        addTearDown(() => VpnRoute.blocked = false);
+        const item = Work(id: 1683351, title: 'Saved', sourceId: 'RJ01683351');
+        const name = 'Track01.wav';
+        const hash = 'verified';
+        const path = '/downloads/1683351/$name';
+        const row = {'type': 'audio', 'title': name, 'hash': hash, 'mediaStreamUrl': '$host/file'};
+        registry.clear();
+        registry.ensureFromWork(item);
+        final queue = _Queue();
+        for (final key in [hash, 'hentai_asmr:1683351:$hash', 'paused']) {
+          queue.tasks.add(DownloadTask(
+            id: key, workId: item.id, workTitle: item.title, fileName: name,
+            hash: key, downloadUrl: '$host/file', createdAt: DateTime(2026),
+            status: key == 'paused' ? DownloadStatus.paused : DownloadStatus.completed,
+          ));
+          if (downloaded || key != hash) queue.paths[key] = key == hash ? path : '/other/$name';
+        }
+        final disk = await AudioFileUrlResolver(
+          resolveDownloadedPath: queue.getDownloadedFilePath,
+          resolveCachedAudioPath: (_) async => null,
+          downloadRootPath: () async => '/downloads',
+          fileExists: (p) async => downloaded && p == path,
+        ).resolveOffline(file: row, workDir: '/downloads/1683351', parentPath: '');
+        expect(disk, downloaded ? 'file://$path' : null);
+        a.detail = () async => item;
+        a.tracks = () async {
+          if (!cached) throw const SocketException('offline');
+          return [row];
+        };
+        final player = _Playback();
+        await show(t, item, playback: player, queue: queue);
+        await t.pumpAndSettle();
+        if (downloaded) {
+          await t.tap(find.byTooltip('Putar $name'));
+          await t.pumpAndSettle();
+          expect(player.currentTrack?.url, disk);
+          expect(player.currentTrack?.sourceKey, one.id);
+          expect(player.currentTrack?.hash, hash);
+          queue.paths.remove(hash);
+          await t.tap(find.text('Putar semua (1)'));
+          await t.pumpAndSettle();
+          expect(find.textContaining('Putar semua'), findsNothing);
+        }
+        expect(find.byTooltip('Putar $name'), findsNothing);
+        expect(find.textContaining('Belum diunduh'), findsOneWidget);
+        expect(a.calls, 0);
+      });
+    }
   }
 
   testWidgets('JapaneseASMR and ASMR Hentai resume by saved ID and share only local Mark', (

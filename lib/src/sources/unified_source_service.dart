@@ -126,7 +126,8 @@ class UnifiedSourceService {
   /// when the user actually opens/plays it.
   Future<UnifiedWorkBundle?> hydrateWork(Work work, {UnifiedSourceKind? origin}) async {
     final cached = await UnifiedSourcePreferences.loadBundle(work);
-    if (cached != null) registry.register(cached);
+    // A saved mirror must not replace a permalink from the current catalog.
+    if (cached != null) registry.register(cached, restoring: true);
 
     final reconstructed =
         registry.bundleForWork(work) ?? registry.ensureFromWork(work, origin: origin);
@@ -239,7 +240,14 @@ class UnifiedSourceService {
         continue;
       }
       try {
-        final files = await adapter.loadTracks(ref);
+        // Both lists come from one HTML page. A second GET can be denied
+        // even after the provider has already supplied the playable files.
+        final detail = adapter is HentaiAsmrSourceAdapter
+            ? await adapter.loadDetail(ref)
+            : null;
+        final files = detail == null
+            ? await adapter.loadTracks(ref)
+            : HentaiAsmrSourceAdapter.trackFiles(detail.children ?? const []);
         final usedFallback = attempted > 1 ||
             (preferredSource != null && ref.source != preferredSource);
         final indices = Map<Map, int>.identity();
@@ -263,6 +271,7 @@ class UnifiedSourceService {
         }
         return ResolvedSourceTracks(
           source: ref,
+          detail: detail?.copyWith(id: work.id),
           files: files,
           usedFallback: usedFallback,
           tracks: tracks,

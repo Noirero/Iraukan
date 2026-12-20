@@ -1,11 +1,14 @@
 import 'package:dio/dio.dart';
 
 import '../models/work.dart';
+import '../services/log_service.dart';
 import 'catalog_pager.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+
+class HentaiAsmrChallenge implements Exception {}
 
 class HentaiAsmrSourceAdapter
     with PagedCatalog
@@ -354,8 +357,14 @@ class HentaiAsmrSourceAdapter
   Future<(Uri, String)> _page(UnifiedSourceRef ref) async {
     final expected = ref.canonicalId ?? ref.localId;
     final base = SourceHtmlParser.publicDetailUri(ref.detailUrl, baseUrl, expected);
-    final html = await _getHtml(base.toString());
-    SourceHtmlParser.requireMatchingWork(expected, SourceHtmlParser.extractTitle(html));
+    final html = await _getHtml(base.toString(), detail: true);
+    final title = SourceHtmlParser.extractTitle(html);
+    if (RegExp(r'^(Just a moment|Attention Required|Verify you are human)', caseSensitive: false)
+            .hasMatch(title ?? '') ||
+        html.contains('/cdn-cgi/challenge-platform/')) {
+      throw HentaiAsmrChallenge();
+    }
+    SourceHtmlParser.requireMatchingWork(expected, title);
     return (base, html);
   }
 
@@ -481,7 +490,10 @@ class HentaiAsmrSourceAdapter
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
     final (base, html) = await _page(ref);
-    final files = _audioFiles(html, base, ref);
+    return trackFiles(_audioFiles(html, base, ref));
+  }
+
+  static List<dynamic> trackFiles(List<AudioFile> files) {
     return files.asMap().entries.map((entry) {
       final file = entry.value;
       final url = file.mediaDownloadUrl!;
@@ -515,17 +527,35 @@ class HentaiAsmrSourceAdapter
     }
   }
 
-  Future<String> _getHtml(String url) async {
-    final response = await _dio.get<String>(
-      url,
-      options: Options(
-        responseType: ResponseType.plain,
-        headers: {'Referer': '$baseUrl/'},
-        followRedirects: false,
-        validateStatus: (status) => status != null && status >= 200 && status < 300,
-      ),
+  Future<String> _getHtml(String url, {bool detail = false}) async {
+    try {
+      final response = await _dio.get<String>(
+        url,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {'Referer': '$baseUrl/'},
+          followRedirects: false,
+          validateStatus: (status) => status != null && status >= 200 && status < 300,
+        ),
+      );
+      if (detail) _report(response);
+      return response.data ?? '';
+    } on DioException catch (error) {
+      if (detail) _report(error.response, error.type);
+      rethrow;
+    }
+  }
+
+  void _report(Response? response, [DioExceptionType? error]) {
+    final status = response?.statusCode;
+    final mime = response?.headers['content-type']?.firstOrNull?.split(';').first.toLowerCase();
+    final type = const {'text/html', 'text/plain', 'application/json'}.contains(mime) ? mime : 'other';
+    final redirect = status != null && status >= 300 && status < 400;
+    LogService.instance.info(
+      'HentaiASMR direct detail: ${status == null ? error?.name : 'HTTP $status'} '
+      'type=$type redirect=$redirect',
+      tag: 'Source',
     );
-    return response.data ?? '';
   }
 }
 

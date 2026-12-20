@@ -182,7 +182,7 @@ class DownloadService {
   bool _eroVoice(String? hash) => hash?.startsWith('ero_voice:') == true;
 
   // The provider prefix survives a restart and a change of account.
-  bool _isExtensionTask(DownloadTask task) => UnifiedSourceKind.values.any(
+  static bool isExtensionTask(DownloadTask task) => UnifiedSourceKind.values.any(
     (source) => source != UnifiedSourceKind.asmrOne &&
         task.hash?.startsWith('${source.id}:') == true,
   );
@@ -191,7 +191,7 @@ class DownloadService {
     final server = _server;
     if (server == null) return null;
     final url = task.downloadUrl;
-    if (_isExtensionTask(task)) {
+    if (isExtensionTask(task)) {
       return acceptsPublicUrl(url) ? Uri.parse(url) : null;
     }
     final uri = url.startsWith('/api/media/')
@@ -1044,7 +1044,7 @@ class DownloadService {
       await _downloadFile(
         uri,
         tempFilePath,
-        publicFile: _isExtensionTask(task),
+        publicFile: isExtensionTask(task),
         eroFile: _eroVoice(task.hash) ? task.fileName : null,
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
@@ -1093,7 +1093,7 @@ class DownloadService {
       if (cancelToken.isCancelled) return;
       VpnRoute.requireOpen();
       await tempFile.rename(filePath);
-      final localBytes = _eroVoice(task.hash) ? await file.length() : null;
+      final localBytes = await file.length();
       if (cancelToken.isCancelled) return;
 
       _log.info('下载完成: ${task.fileName}', tag: 'Download');
@@ -1421,38 +1421,61 @@ class DownloadService {
   Future<String?> getDownloadedFilePath(int workId, String? hash) async {
     if (hash == null || hash.trim().isEmpty) return null;
 
-    final task = _tasks.firstWhere(
-      (t) =>
-          t.workId == workId &&
-          t.hash?.trim() == hash.trim() &&
-          t.status == DownloadStatus.completed,
-      orElse: () => DownloadTask(
-        id: '',
-        workId: 0,
-        workTitle: '',
-        fileName: '',
-        downloadUrl: '',
-        createdAt: DateTime.now(),
-      ),
+    final task = _tasks.where((t) =>
+        t.workId == workId &&
+        t.hash?.trim() == hash.trim() &&
+        t.status == DownloadStatus.completed).singleOrNull;
+    if (task == null || task.fileName.endsWith('.downloading')) return null;
+
+    final workDir = _workDirectoryForMetadata(
+      await _getDownloadDirectory(), workId, task.workMetadata,
     );
-
-    if (task.id.isEmpty) return null;
-
-    final workDir = await _getWorkDownloadDirectory(workId);
     final file = File(
       DownloadFilePathService.localPathForRelativePath(
-        rootPath: workDir,
+        rootPath: workDir.path,
         relativePath: task.fileName,
       ),
     );
-    if (await file.exists() && await file.length() > 0) {
-      if (_eroVoice(hash) &&
-          !await EroVoiceFile.valid(file, task.fileName, expectedBytes: task.totalBytes)) {
-        return null;
-      }
-      return file.path;
+    if (!_tasks.contains(task) || _tasks.any((other) =>
+        other.workId == workId && other.id != task.id && other.fileName == task.fileName)) {
+      return null;
     }
-    return null;
+    return await _completeFile(file, task) ? file.path : null;
+  }
+
+  // Downloads also supports imported files without a remote hash. Index the
+  // exact relative paths in this work, never a display title or basename.
+  Future<bool> Function(String) offlineFileCheck(int workId, String workDir) {
+    final byPath = <String, DownloadTask?>{};
+    for (final task in _tasks) {
+      if (task.workId != workId) continue;
+      final path = DownloadFilePathService.localPathForRelativePath(
+        rootPath: workDir, relativePath: task.fileName,
+      );
+      // A shared destination cannot establish which provider owns the bytes.
+      byPath[path] = byPath.containsKey(path) ? null : task;
+    }
+    return (path) async {
+      if (path.endsWith('.downloading')) return File(path).exists();
+      final task = byPath[path];
+      if (byPath.containsKey(path) && task == null) return false;
+      return _completeFile(File(path), task);
+    };
+  }
+
+  Future<bool> _completeFile(File file, DownloadTask? task) async {
+    if (task != null && task.status != DownloadStatus.completed) return false;
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size <= 0 ||
+        await File('${file.path}.downloading').exists()) {
+      return false;
+    }
+    if (task == null) return true;
+    final expected = task.totalBytes ?? task.downloadedBytes;
+    if (expected > 0 && stat.size != expected) return false;
+    return !_eroVoice(task.hash) ||
+        await EroVoiceFile.valid(file, task.fileName, expectedBytes: task.totalBytes);
   }
 
   void _updateTask(DownloadTask updatedTask, {bool immediate = false}) {
@@ -1501,7 +1524,7 @@ class DownloadService {
       // An external download is not a legacy native package. Let the disk
       // scan build its tree locally rather than fetching a native mirror.
       final tasks = _tasks.where((task) => task.workId == workId);
-      if (tasks.isNotEmpty && tasks.every(_isExtensionTask)) continue;
+      if (tasks.isNotEmpty && tasks.every(isExtensionTask)) continue;
 
       _log.info('发现本地作品文件夹，尝试补全元数据: RJ$workId', tag: 'Download');
 
@@ -1969,7 +1992,7 @@ class DownloadService {
         if (task.status == DownloadStatus.completed) {
           // Provider-local/BJ/VJ identities have negative IDs. Verify only
           // the exact queued path; never import arbitrary negative folders.
-          final workDir = task.workId < 0 && _isExtensionTask(task)
+          final workDir = task.workId < 0 && isExtensionTask(task)
               ? Directory(p.join(downloadDir.path, task.workId.toString()))
               : workFolders[task.workId];
           if (workDir == null) {

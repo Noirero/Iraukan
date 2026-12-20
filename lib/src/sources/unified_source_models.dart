@@ -288,6 +288,7 @@ class UnifiedSearchPage {
 
 class ResolvedSourceTracks {
   final UnifiedSourceRef source;
+  final Work? detail;
   final List<dynamic> files;
   final bool usedFallback;
   final List<AudioTrack> tracks;
@@ -297,6 +298,7 @@ class ResolvedSourceTracks {
 
   const ResolvedSourceTracks({
     required this.source,
+    this.detail,
     required this.files,
     required this.usedFallback,
     this.tracks = const [],

@@ -29,7 +29,7 @@ class UnifiedSourceRegistry {
 
   bool contains(int workId) => _byWorkId.containsKey(workId);
 
-  void register(UnifiedWorkBundle bundle) {
+  void register(UnifiedWorkBundle bundle, {bool restoring = false}) {
     final normalized = _normalizeCanonicalWork(bundle);
     final existing = _byCanonicalKey[normalized.canonicalKey];
     if (existing == null) {
@@ -39,10 +39,11 @@ class UnifiedSourceRegistry {
 
     final refs = <UnifiedSourceKind, UnifiedSourceRef>{
       for (final ref in existing.sources) ref.source: ref,
-      for (final ref in normalized.sources) ref.source: ref,
+      for (final ref in normalized.sources)
+        if (!restoring || !existing.hasSource(ref.source)) ref.source: ref,
     };
     final merged = UnifiedWorkBundle(
-      work: normalized.work,
+      work: restoring ? existing.work : normalized.work,
       canonicalKey: normalized.canonicalKey,
       sources: refs.values.toList(growable: false)
         ..sort((a, b) => a.source.priority.compareTo(b.source.priority)),
