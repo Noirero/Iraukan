@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -468,6 +469,117 @@ public final class Lab extends Activity {
         log("PASS distinct_storage_handles_clear_callback");
         navigation();
         transitions(ids);
+        barrier("restore_matrix");
+        for (String policy : new String[]{"one", "two", "three", "stage"}) {
+            connect(ids[1]);
+            for (String event : new String[]{"fast", "medium", "long", "over", "busy", "loss",
+                    "revoke", "switch", "reconnect", "off"}) {
+                trial(ids, policy, event);
+            }
+        }
+    }
+
+    private void openStream(String step) throws Exception {
+        String only6 = "t6-" + step + "-0.lab.test";
+        checkAAAA(only6);
+        checkAAAA("t4-" + step + "-0.lab.test");
+        open(step, true);
+        await(() -> proxy.noIPv4.contains(only6), "missing_ipv6_denial");
+        log("PASS no_ipv4_" + step);
+    }
+
+    // One monitored interval per fixture. The deadline runs outside the
+    // single VPN worker and includes time spent waiting in its queue.
+    private void trial(String[] ids, String policy, String event) throws Exception {
+        String step = policy + event;
+        boolean plan = event.equals("switch") || event.equals("reconnect") || event.equals("off");
+        boolean revoke = event.equals("revoke");
+        boolean loss = event.equals("loss");
+        boolean busy = event.equals("busy");
+        boolean staged = policy.equals("stage");
+        int budget = policy.equals("one") ? 1000 : policy.equals("two") ? 2000 : 3000;
+        openStream(step);
+        barrier(step);
+        Thread.sleep(1000);
+        if (busy) {
+            CountDownLatch occupied = new CountDownLatch(1);
+            vpn.worker.execute(() -> {
+                occupied.countDown();
+                SystemClock.sleep(2400);
+            });
+            require(occupied.await(5, TimeUnit.SECONDS), "worker_not_busy");
+        }
+        long start = SystemClock.elapsedRealtime();
+        long[] nativeTimes = {-1, -1};
+        Future<Boolean> probe = vpn.worker.submit(() -> {
+            nativeTimes[0] = SystemClock.elapsedRealtime() - start;
+            try {
+                vpn.check();
+                return "connected".equals(vpn.snapshot().get("state"));
+            } finally {
+                nativeTimes[1] = SystemClock.elapsedRealtime() - start;
+            }
+        });
+        // The runner waits for the HTTPS request before triggering the change.
+        if (plan || revoke) barrier("fire_" + step);
+        boolean expired = false, soft = false, passed = false;
+        if (!plan) {
+            if (staged) {
+                try {
+                    probe.get(start + 1000 - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
+                } catch (TimeoutException timeout) {
+                    proxy.pauseNew(true);
+                    soft = true;
+                }
+            }
+            try {
+                passed = probe.get(start + budget - SystemClock.elapsedRealtime(), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                expired = true;
+            }
+        }
+        long decision = SystemClock.elapsedRealtime() - start;
+        boolean survived = passed && !closed;
+        if (survived) {
+            require(!loss && !revoke && !plan, "unsafe_continuation");
+            proxy.pauseNew(false);
+            barrier("live_" + step);
+            require(!closed, "unexpected_shutdown");
+        }
+        // Successful controls close manually only after a fresh image request.
+        // On failure block immediately, without waiting for a worker callback.
+        proxy.block();
+        stopPage();
+        require(proxy.blocked() && closed, "trial_gate");
+        int held = proxy.pauseNew(false);
+        if (soft && survived) require(held > 0, "missing_held_connect");
+        // Only the over-budget healthy control attempts to interrupt active
+        // native I/O. A cancelled Future is not evidence that check() stopped.
+        boolean cancel = (busy || event.equals("over")) && expired && probe.cancel(!busy);
+        barrier("sealed_" + step);
+        boolean healthy = verified(true) != null; // FIFO fence behind check(), including after cancel
+        long drained = SystemClock.elapsedRealtime() - start;
+        require((busy && cancel) ? nativeTimes[0] < 0 : nativeTimes[1] >= 0, "native_fence");
+        if (revoke) require(VpnService.prepare(this) != null, "permission");
+        if (loss || revoke) require(!healthy && !survived, "unexpected_route");
+        else if (!event.equals("over")) require(healthy, "unhealthy_control");
+        long change = -1;
+        if (plan) {
+            change = SystemClock.elapsedRealtime() - start;
+            require(closedAt <= start + change && proxy.blocked(), "trial_order");
+            if (event.equals("off")) {
+                worker(() -> { vpn.off(); return null; });
+                require(verified(true) == null, "trial_off");
+            } else connect(ids[0]);
+        }
+        log("STATE trial " + step + " decision_ms=" + decision + " closed_ms=" + (closedAt - start)
+                + " change_ms=" + change + " expired=" + expired + " held=" + held
+                + " survived=" + survived + " false_positive=" + (!plan && !loss && !revoke && !survived)
+                + " cancel=" + cancel + " native_start_ms=" + nativeTimes[0] + " native_end_ms=" + nativeTimes[1]
+                + " fence_ms=" + drained + " healthy=" + healthy);
+        barrier("end_" + step);
+        if (revoke) barrier("restore_" + step);
+        if (!plan && !healthy) connect(ids[1]);
     }
 
     // Lab comparison: an independent deadline must not queue behind the 8s
@@ -500,12 +612,7 @@ public final class Lab extends Activity {
                 connect(ids[1]);
                 log("STATE repeat_revoke_without_forced_reset");
             }
-            String only6 = "t6-" + step + "-0.lab.test";
-            checkAAAA(only6);
-            checkAAAA("t4-" + step + "-0.lab.test");
-            open(step, true);
-            await(() -> proxy.noIPv4.contains(only6), "missing_ipv6_denial");
-            log("PASS no_ipv4_" + step);
+            openStream(step);
             Thread watcher = null;
             deadlineExpired = false;
             if ("watch".equals(step)) {

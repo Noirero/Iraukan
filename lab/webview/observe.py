@@ -27,6 +27,14 @@ violations = set()
 lock = threading.Lock()
 canary = 'EV_LAB_CANARY_417'
 steps = ('close', 'rotation', 'background', 'switch', 'reconnect', 'slow', 'loss', 'watch', 'off', 'revoke', 'grace')
+policies = ('one', 'two', 'three', 'stage')
+delays = {'fast': 400, 'medium': 1600, 'long': 2500, 'over': 3600, 'busy': 0, 'loss': 0,
+          'revoke': 700, 'switch': 700, 'reconnect': 700, 'off': 700}
+trials = {p + event: event for p in policies for event in delays}
+steps += tuple(trials)
+received = set()
+costs = {}
+cancelled_queue = set()
 probe_cost = []
 probe_count = 0
 flows = collections.defaultdict(set)
@@ -165,11 +173,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         route = ROUTES.get(self.client_address[0], 'direct')
         family = HOSTS[self.server.server_address[0]]
         probe = 0
+        trial = None
         with lock:
             events[route, name, self.command] += 1
             if name == 'trace' and phase == 'slow':
                 probe_count += 1
                 probe = probe_count
+            if name == 'trace' and phase.removeprefix('fire_') in trials:
+                trial = phase.removeprefix('fire_')
+                if trial in received or route != expected(trial):
+                    violations.add('duplicate_or_misrouted_probe')
+                received.add(trial)
             if family != '4':
                 violations.add('wrong_family')
             host = self.headers.get('Host')
@@ -247,6 +261,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if probe == 3:
             # Only delay verification. The peer, DNS and browser stream stay live.
             time.sleep(1.6)
+        if trial:
+            time.sleep(delays[trials[trial]] / 1000)
         self.send_response((307 if name == 'submit-post' else 302) if name in redirects else 200)
         self.send_header('Cache-Control', 'no-store')
         if name in ('other', 'seed'):
@@ -270,16 +286,22 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             kind = 'application/octet-stream'
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(content)))
-        self.end_headers()
-        self.wfile.write(content)
-        if probe:
-            # Linux TCP_INFO, encrypted TCP bytes at response write, excluding IP/WG overhead.
-            info = self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 208)
-            rx = struct.unpack_from('=Q', info, 128)[0]
-            tx = struct.unpack_from('=Q', info, 200)[0]
-            with lock:
-                probe_cost.append((rx, tx))
-            print(f'PROBE {probe} delay_ms={1600 if probe == 3 else 0} received={rx} sent={tx}', flush=True)
+        try:
+            self.end_headers()
+            self.wfile.write(content)
+        finally:
+            if probe or trial:
+                # Linux TCP_INFO, encrypted TCP bytes at write, excluding IP/WG overhead.
+                info = self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 208)
+                rx = struct.unpack_from('=Q', info, 128)[0]
+                tx = struct.unpack_from('=Q', info, 200)[0]
+                with lock:
+                    if trial:
+                        costs[trial] = rx, tx
+                    else:
+                        probe_cost.append((rx, tx))
+                delay = delays[trials[trial]] if trial else (1600 if probe == 3 else 0)
+                print(f'PROBE {trial or probe} delay_ms={delay} received={rx} sent={tx}', flush=True)
 
     do_POST = do_GET
 
@@ -346,12 +368,14 @@ def check_capture():
     summarize(boot, 'before-install', times[0], [], {})
     hits = summarize(raw, 'installed', times[0], marks, known)
     print('UNDERLAY per transition', {step: sum(n for hit, n in hits.items()
-          if hit[-2].removeprefix('sealed_').removeprefix('end_') == step) for step in steps})
+          if hit[-2].split('_')[-1] == step) for step in steps})
     check(packets(raw, 'udp dst port 51820'), 'missing WireGuard transport control')
     check(not other and not hits, 'direct synthetic traffic on underlay')
 
 
 def expected(step):
+    if step in trials:
+        return 'A' if trials[step] in ('reconnect', 'off') else 'B'
     return 'A' if step in ('close', 'rotation', 'background', 'switch') else 'B'
 
 
@@ -417,8 +441,19 @@ def barrier(name):
         print('CONTROL underlay DNS before enabling WebView', flush=True)
     elif name == 'no_script_retry':
         time.sleep(1.2)
-    elif name == 'restore_permission':
+    elif name.startswith('restore_'):
         adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'allow')
+    elif name.startswith('fire_'):
+        step = name[5:]
+        until(lambda: step in received, 'no in-flight native request: ' + step)
+        check(step not in costs and active[step+'4'], 'missed overlap: ' + step)
+        starts[step] = time.monotonic()
+        if trials[step] == 'revoke':
+            adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'ignore')
+    elif name.startswith('live_'):
+        step = name[5:]
+        released = time.monotonic()
+        until(lambda: last_tick[step+'4'] > released, 'no traffic after verification: ' + step)
     elif name == 'resume':
         adb('shell', 'am', 'start', '-n', ACTIVITY)
     elif name.startswith('sealed_'):
@@ -427,13 +462,13 @@ def barrier(name):
         baseline[step] = snapshot(step)
     elif name.startswith('end_'):
         step = name[4:]
-        if step in ('loss', 'watch'):
+        if step in ('loss', 'watch') or trials.get(step) == 'loss':
             restore_peer()
         until(lambda: not any(active[k] for k in baseline[step]), 'stream not closed: ' + step)
         time.sleep(1.2)
         for key, (ticks, total) in snapshot(step).items():
             before, size = baseline[step][key]
-            if key in timed_out and step not in ('loss', 'watch', 'revoke', 'grace'):
+            if key in timed_out and trials.get(step, step) not in ('loss', 'watch', 'revoke', 'grace'):
                 violations.add('no_peer_close_' + key)
             if ticks != before or total != size:
                 violations.add('after_gate_' + key)
@@ -450,7 +485,7 @@ def barrier(name):
         starts[name] = time.monotonic()
         if name == 'background':
             adb('shell', 'input', 'keyevent', 'HOME')
-        elif name in ('loss', 'watch'):
+        elif name in ('loss', 'watch') or trials.get(name) == 'loss':
             subprocess.run(['sudo', 'ip', 'link', 'set', 'wg-lab', 'down'], check=True)
         elif name in ('revoke', 'grace'):
             adb('shell', 'appops', 'set', APP, 'ACTIVATE_VPN', 'ignore')
@@ -493,6 +528,10 @@ def run(tmp):
                     continue
                 print(event, flush=True)
                 check(not event.startswith('FAIL '), 'Android probe failed')
+                if event.startswith('STATE trial ') and 'native_start_ms=-1 ' in event:
+                    step = event.split()[2]
+                    check(trials[step] == 'busy' and 'cancel=true ' in event, 'unexpected skipped check')
+                    cancelled_queue.add(step)
                 if event.startswith('WAIT '):
                     with (tmp / 'marks').open('a') as f:
                         print(time.monotonic(), event.split()[1], file=f)
@@ -519,6 +558,11 @@ def run(tmp):
         check(all(connections[k, lane] for k in ('A', 'B') for lane in ('4', 'trace')),
               'missing VPN path')
         check(len(probe_cost) == 3 and all(rx and tx for rx, tx in probe_cost), 'missing probe metrics')
+        missing = cancelled_queue | {s for s in trials if trials[s] == 'loss'}
+        check(received == costs.keys() == set(trials) - missing, 'probe accounting')
+        for policy in policies:
+            samples = [sum(cost) for step, cost in costs.items() if step.startswith(policy)]
+            print('COST', policy, 'requests', len(samples), 'TCP bytes', sum(samples))
         check(last_tick['slow4'] - starts['slow'] > 3, 'no healthy traffic during slow probe')
         check(all(snapshot_value == (events[expected(s), 'tick/' + key, 'GET'], acked[key])
                   for s, pairs in baseline.items() for key, snapshot_value in pairs.items()), 'late stream traffic')

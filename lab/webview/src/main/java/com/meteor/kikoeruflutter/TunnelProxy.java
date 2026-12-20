@@ -34,6 +34,8 @@ final class TunnelProxy {
     final AtomicInteger denied = new AtomicInteger();
     private Network bound;
     private boolean forceReset;
+    private boolean paused;
+    private int held;
     private int generation;
 
     TunnelProxy() throws IOException {
@@ -54,13 +56,31 @@ final class TunnelProxy {
     synchronized void allow(Network network, boolean reset) {
         if (network == null || bound != null) throw new IllegalStateException();
         forceReset = reset;
+        held = 0;
         noIPv4.clear();
         bound = network;
+    }
+
+    // Soft deadline: wait on new CONNECTs, without replaying a request or
+    // tearing down an established stream. The hard deadline revokes the lease.
+    synchronized int pauseNew(boolean pause) {
+        paused = pause && bound != null;
+        if (!paused) notifyAll();
+        return held;
+    }
+
+    private synchronized boolean admitted(int lease) throws IOException {
+        if (paused) held++;
+        while (paused && lease == generation) {
+            try { wait(); } catch (InterruptedException e) { throw new IOException(e); }
+        }
+        return bound != null && lease == generation;
     }
 
     synchronized void block() {
         generation++;
         bound = null;
+        pauseNew(false);
         for (CancellationSignal query : queries) query.cancel();
         queries.clear();
         for (Socket socket : sockets) {
@@ -135,7 +155,7 @@ final class TunnelProxy {
             Network network;
             CancellationSignal query = new CancellationSignal();
             synchronized (this) {
-                if (bound == null || lease != generation) return;
+                if (!admitted(lease)) return;
                 network = bound;
                 queries.add(query);
             }
@@ -156,7 +176,7 @@ final class TunnelProxy {
             InetAddress address = answers.get(0);
             if (!(address instanceof Inet4Address) || !"192.0.2.1".equals(address.getHostAddress())) return;
             synchronized (this) {
-                if (bound != network || lease != generation) return;
+                if (!admitted(lease) || bound != network) return;
                 remote = network.getSocketFactory().createSocket();
                 sockets.add(remote);
             }
