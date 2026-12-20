@@ -367,8 +367,9 @@ def check_capture():
             known[family, route, port] = alias
     summarize(boot, 'before-install', times[0], [], {})
     hits = summarize(raw, 'installed', times[0], marks, known)
+    completed = {tag[4:] for _, tag in marks if tag.startswith('end_')}
     print('UNDERLAY per transition', {step: sum(n for hit, n in hits.items()
-          if hit[-2].split('_')[-1] == step) for step in steps})
+          if hit[-2].split('_')[-1] == step) for step in steps if step in completed})
     check(packets(raw, 'udp dst port 51820'), 'missing WireGuard transport control')
     check(not other and not hits, 'direct synthetic traffic on underlay')
 
@@ -513,8 +514,10 @@ def run(tmp):
         adb('shell', '-T', f"run-as {APP} sh -c 'cat > files/{n}.conf'",
             data=(tmp / f'{n}.conf').read_bytes())
     adb('logcat', '-c')
+    # Logcat is lossy during bursts. Keep it for privacy checks, not barriers.
+    adb('shell', 'run-as', APP, 'mkfifo', 'files/events')
     adb('shell', 'am', 'start', '-n', ACTIVITY)
-    with subprocess.Popen(['adb', 'logcat', '-v', 'raw', '-s', 'HiraukanLab:I'],
+    with subprocess.Popen(['adb', 'shell', '-T', 'run-as', APP, 'cat', 'files/events'],
                           stdout=subprocess.PIPE, text=True) as log:
         try:
             for line in log.stdout:

@@ -34,6 +34,8 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.PrintStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -67,7 +69,13 @@ public final class Lab extends Activity {
     private WebView view;
     private Profile profile;
 
-    private static void log(String event) { Log.i(TAG, event); }
+    private static volatile PrintStream observer;
+
+    private static void log(String event) {
+        Log.i(TAG, event);
+        PrintStream out = observer;
+        if (out != null) out.println(event);
+    }
     private static void require(boolean ok, String what) {
         if (!ok) throw new IllegalStateException(what);
     }
@@ -103,6 +111,8 @@ public final class Lab extends Activity {
         setContentView(root);
         new Thread(() -> {
             try {
+                // The runner owns the other end of this app-private FIFO.
+                observer = new PrintStream(new FileOutputStream(new File(getFilesDir(), "events")), true);
                 experiment();
                 log("DONE");
             } catch (Throwable e) {
@@ -112,6 +122,7 @@ public final class Lab extends Activity {
                 log("FAIL " + phase + " " + e.getClass().getSimpleName() + " "
                         + (reason != null && reason.matches("[a-z_-]{1,40}") ? reason : "unknown"));
             } finally {
+                if (observer != null) observer.close();
                 runOnUiThread(this::shutdown);
                 vpn.worker.execute(() -> { try { vpn.off(); } catch (Exception ignored) {} });
             }
@@ -251,7 +262,7 @@ public final class Lab extends Activity {
     private void barrier(String name) throws Exception {
         log("WAIT " + name);
         File ack = new File(getFilesDir(), name);
-        await(ack::exists, "observer");
+        await(ack::exists, "observer_" + name);
     }
 
     private void connect(String id) throws Exception {
