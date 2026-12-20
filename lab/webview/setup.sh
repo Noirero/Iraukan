@@ -4,7 +4,9 @@ set -euo pipefail
 umask 077
 tmp="$RUNNER_TEMP/webview-lab"
 mkdir "$tmp"
-export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+command -v sdkmanager avdmanager adb
+echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
 test -c /dev/kvm
 sudo chown "$(id -u)" /dev/kvm
 if ! command -v wg >/dev/null; then
@@ -53,10 +55,12 @@ sed 's#https://www.cloudflare.com/cdn-cgi/trace#https://192.0.2.1:8443/trace#' \
     "$native/VpnRuntime.java" > build/lab-src/VpnRuntime.java
 
 image='system-images;android-36;google_apis;x86_64'
-sdkmanager 'platforms;android-35' 'build-tools;35.0.0' "$image" > "$tmp/sdk.log"
+sdkmanager 'platforms;android-35' 'build-tools;35.0.0' emulator "$image" > "$tmp/sdk.log" ||
+    { tail -c 900 "$tmp/sdk.log"; exit 1; }
+command -v emulator
 echo no | avdmanager create avd -n lab -k "$image" --device pixel_6
 emulator -avd lab -no-window -no-boot-anim -no-snapshot -no-audio \
-    -gpu swiftshader_indirect -accel on -cores 2 > "$tmp/emulator.log" 2>&1 &
+    -gpu swiftshader -accel on -cores 2 > "$tmp/emulator.log" 2>&1 &
 emu=$!
 curl --fail --silent --show-error -L https://services.gradle.org/distributions/gradle-8.14.3-bin.zip -o "$tmp/g.zip"
 echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  $tmp/g.zip" | sha256sum -c -
