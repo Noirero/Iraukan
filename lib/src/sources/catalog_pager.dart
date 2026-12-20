@@ -1,3 +1,6 @@
+import 'package:dio/dio.dart';
+
+import '../services/log_service.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
@@ -7,6 +10,19 @@ mixin PagedCatalog {
   final _feeds = <String, CatalogPager>{};
 
   CatalogPager pagerFor(String feed) => _feeds.putIfAbsent(feed, CatalogPager.new);
+
+  // Keep diagnostics useful on the device's route without recording URLs,
+  // response bodies, request headers or exception text.
+  void reportCatalogFailure(UnifiedSourceKind source, int page, Object error, {bool reader = false}) {
+    final status = error is DioException ? error.response?.statusCode : null;
+    final reason = status != null
+        ? 'HTTP $status'
+        : error is DioException ? error.type.name : error.runtimeType;
+    LogService.instance.warning(
+      '${source.label} ${reader ? 'reader' : 'direct'} page $page: $reason',
+      tag: 'Catalog',
+    );
+  }
 
   Future<SourceSearchPage> browse({required int page, required int pageSize, required String feed});
 }

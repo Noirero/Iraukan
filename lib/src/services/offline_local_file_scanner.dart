@@ -237,6 +237,7 @@ class OfflineLocalFileScanner {
       if (entity is! File) continue;
       if (await fileExists('${entity.path}.downloading')) continue;
       if (!knownRelativePaths.add(normalizedRelativePath)) continue;
+      if (!await fileExists(entity.path)) continue;
 
       final size = await entity.length();
       targetItems.add({

@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:io' show Platform, SocketException;
 
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:dio/dio.dart' show CancelToken;
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:dio/dio.dart' show CancelToken, DioException, DioExceptionType;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:just_audio/just_audio.dart' show PlayerInterruptedException;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../l10n/app_localizations.dart';
@@ -19,10 +22,16 @@ import '../providers/recommendation_provider.dart';
 import '../providers/subtitle_controller_provider.dart';
 import '../providers/work_detail_display_provider.dart';
 import '../services/audio_file_url_resolver.dart';
+import '../services/audio_player_service.dart' show OpusFailure;
+import '../services/download_service.dart';
 import '../services/history_database.dart';
+import '../services/kikoeru_api_service.dart' show KikoeruApiException;
 import '../services/source_subtitle_service.dart';
 import '../services/track_playback_progress_store.dart';
+import '../services/vpn_controller.dart';
+import '../services/vpn_route.dart';
 import '../sources/ero_voice_source_adapter.dart';
+import '../sources/hentai_asmr_source_adapter.dart';
 import '../sources/japanese_asmr_source_adapter.dart';
 import '../sources/unified_source_models.dart';
 import '../sources/unified_source_preferences.dart';
@@ -82,9 +91,16 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   ResolvedSourceTracks? _downloadList;
   Map<String, String> _offline = const {};
   ProviderSubscription<AsyncValue<Map<String, String>>>? _offlineSubscription;
+  StreamSubscription<ConnectivityResult>? _connectivity;
+  bool _localOnly = false;
+  String? _directFailure;
+  HentaiDetailDenied? _reader;
   final _resources = GlobalKey();
   late final AppLifecycleListener _lifecycle;
   List<AudioTrack> get _tracks => _resolved?.tracks ?? const [];
+  bool get _readerDownloadsOnly =>
+      _resolved?.source.source == UnifiedSourceKind.hentaiAsmr &&
+      _resolved?.detail?.children?.firstOrNull?.type == 'download';
   UnifiedSourceKind? _preferredSource;
   bool _fromHistory = false;
   bool _restoring = true;
@@ -119,7 +135,14 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(onResume: _checkDisk);
+    _lifecycle = AppLifecycleListener(onResume: () {
+      _checkDisk();
+      _checkRoute();
+    });
+    if (Platform.isAndroid || Platform.isIOS) {
+      _connectivity = Connectivity().onConnectivityChanged.listen((_) => _checkRoute());
+      VpnController.instance.addListener(_checkRoute);
+    }
     _progressSubscription = _store.changes.listen((identity) {
       if (_tracks.any((track) => _store.identityFor(track) == identity)) {
         unawaited(_reloadProgress(_generation));
@@ -141,15 +164,22 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
 
   @override
   void dispose() {
+    _reader?.cancel();
+    VpnController.instance.removeListener(_checkRoute);
+    _connectivity?.cancel();
     _lifecycle.dispose();
     _progressSubscription.cancel();
     super.dispose();
   }
 
   void _switchTo(UnifiedSourceRef? source) {
+    _reader?.cancel();
+    _reader = null;
     _offlineSubscription?.close();
     _offlineSubscription = null;
     _downloadList = null;
+    _localOnly = false;
+    _directFailure = null;
     _offline = const {};
     _source = source;
     _detail = null;
@@ -157,7 +187,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     _progress = const {};
     _detailError = _trackError = false;
     _loadingDetail = _loadingTracks = false;
-    if (source != null && source.source.canDownload && source.source != UnifiedSourceKind.asmrOne) {
+    if (source != null && source.source.canDownload) {
       final disk = unifiedOfflineProvider((widget.work.id, source.source));
       final only = source.source.isDownloadOnly;
       _offline = ref.read(disk).valueOrNull ?? const {};
@@ -165,9 +195,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         if (!mounted || _source != source || !next.hasValue || next.isLoading) return;
         setState(() {
           _offline = next.requireValue;
-          if (only) _updateLocalFiles();
+          if (only || _localOnly) _updateLocalFiles();
         });
-        if (only && _tracks.isNotEmpty) unawaited(_reloadProgress(_generation));
+        if ((only || _localOnly) && _tracks.isNotEmpty) unawaited(_reloadProgress(_generation));
       });
       if (only) _updateLocalFiles();
     }
@@ -177,6 +207,24 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     if (mounted && _offlineSubscription != null) {
       ref.invalidate(unifiedOfflineProvider((widget.work.id, _source!.source)));
     }
+  }
+
+  Future<bool> _offlineRoute() async {
+    if (VpnRoute.blocked) return true;
+    if (!Platform.isAndroid && !Platform.isIOS) return false;
+    try {
+      final connection = await Connectivity().checkConnectivity();
+      return VpnRoute.blocked || connection == ConnectivityResult.none;
+    } on Exception {
+      return VpnRoute.blocked;
+    }
+  }
+
+  Future<void> _checkRoute() async {
+    if (_source?.source != UnifiedSourceKind.asmrOne) return;
+    final generation = _generation;
+    final offline = await _offlineRoute();
+    if (_active(generation) && offline != _localOnly) await _refresh();
   }
 
   void _showResources() {
@@ -196,7 +244,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       ref.read(unifiedDownloadsProvider),
       ref.read(authProvider).host,
       offline: _offline,
-    ).localEroVoice();
+    ).localAudio();
+    if (_localOnly) _trackError = _tracks.isEmpty;
   }
 
   Future<void> _restorePreferenceAndLoad() async {
@@ -224,6 +273,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
 
   Future<void> _loadContent({UnifiedSourceKind? filesOnly}) async {
     if (_restoring) return _restorePreferenceAndLoad();
+    _reader?.cancel();
+    _reader = null;
     final generation = ++_generation;
     final bundle = _bundle;
     if (bundle == null || bundle.sources.isEmpty) {
@@ -238,12 +289,34 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         : bundle.sources.where((s) => s.source == manual).firstOrNull;
     setState(() {
       if (_source != target) _switchTo(target);
+      _directFailure = null;
       _detailError = _trackError = false;
       _loadingTracks = _loadingDetail = target != null;
       if (target == null) _trackError = true;
     });
     if (target == null) return;
-    await Future.wait([_loadDetail(generation, target), _loadFiles(generation, target, manual)]);
+    if (target.source == UnifiedSourceKind.asmrOne) {
+      final offline = await _offlineRoute();
+      if (!_active(generation)) return;
+      if (offline || _localOnly) {
+        setState(() {
+          _localOnly = offline;
+          _resolved = null;
+          if (offline) {
+            _loadingTracks = _loadingDetail = false;
+            _updateLocalFiles();
+          }
+        });
+        if (offline) {
+          if (_tracks.isNotEmpty) await _reloadProgress(generation);
+          return;
+        }
+      }
+    }
+    await Future.wait([
+      if (target.source != UnifiedSourceKind.hentaiAsmr) _loadDetail(generation, target),
+      _loadFiles(generation, target, manual),
+    ]);
   }
 
   // A merged search result may borrow a cover or duration from a mirror.
@@ -314,13 +387,27 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     }
   }
 
+  Future<void> _readPublicDetail(HentaiDetailDenied offer) async {
+    if (_reader != offer || _loadingTracks || _source != offer.source) return;
+    final generation = ++_generation;
+    setState(() {
+      _trackError = false;
+      _directFailure = null;
+      _loadingTracks = _loadingDetail = true;
+    });
+    await _loadFiles(generation, offer.source, offer.source.source, reader: offer);
+  }
+
   Future<void> _loadFiles(
     int generation,
     UnifiedSourceRef target,
-    UnifiedSourceKind? manual,
-  ) async {
+    UnifiedSourceKind? manual, {
+    HentaiDetailDenied? reader,
+  }) async {
     final service = ref.read(unifiedSourceServiceProvider);
+    final hentai = target.source == UnifiedSourceKind.hentaiAsmr;
     ResolvedSourceTracks? result;
+    Object? failure;
     try {
       if (target.source.isDownloadOnly) {
         final downloads = await service.resolveDownloads(
@@ -339,19 +426,31 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           widget.work,
           preferredSource: manual,
           allowFallback: manual == null,
+          reader: reader,
+          reportFailureFor: hentai && manual == null ? target.source : null,
           host: auth.host ?? '',
           token: auth.token ?? '',
         );
       }
     } on SourcePlaybackUnavailableException catch (error) {
+      failure = error.lastError;
       // Keep real bonus files even if no audio URL survived validation.
       if (_resolved == null) result = error.resources;
-    } catch (_) {
+    } catch (error) {
+      if (reader != null) failure = error;
       // Keep the current source's last readable tree on a failed refresh.
     }
     if (!_active(generation)) return;
-    final source = result?.source ?? target;
+    // A retry can use a newer catalog permalink than the one on screen.
+    final denied = hentai && reader == null && result == null &&
+        (failure is HentaiDetailDenied || (failure is DioException && failure.response?.statusCode == 403));
+    final offer = denied && failure is HentaiDetailDenied && failure.matches(service.registry.bundleForWork(widget.work))
+        ? failure
+        : null;
+    final source = result?.source ?? offer?.source ?? target;
     final changed = source != target;
+    final direct = source.source == UnifiedSourceKind.hentaiAsmr;
+    final cause = failure is KikoeruApiException ? failure.originalError : failure;
     setState(() {
       if (changed) {
         _switchTo(source);
@@ -364,12 +463,156 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         _resolved = result;
       }
       _loadingTracks = false;
-      _trackError = result == null || (source.source.canPlay && _tracks.isEmpty);
+      _trackError = result == null || (source.source.canPlay && _tracks.isEmpty && !_readerDownloadsOnly);
+      // A VPN interface can still be present when the transport has gone.
+      if (source.source == UnifiedSourceKind.asmrOne && result == null &&
+          (VpnRoute.blocked || cause is SocketException ||
+              (cause is DioException && cause.response == null))) {
+        _localOnly = true;
+        _updateLocalFiles();
+      }
+      if (direct) {
+        _loadingDetail = false;
+        _reader = null;
+        if (result?.detail != null) _detail = result!.detail;
+        if (_trackError && (denied || manual != null || _bundle?.playableSources.length == 1)) {
+          _resolved = null;
+          _reader = offer;
+          _directFailure = _directMessage(failure, reader: reader);
+        }
+      }
     });
     await Future.wait([
-      if (changed) _loadDetail(generation, source),
+      if (direct ? result != null && result.detail == null : changed) _loadDetail(generation, source),
       if (_tracks.isNotEmpty) _reloadProgress(generation),
     ]);
+  }
+
+  String _readerMessage(HentaiDetailDenied reader, Object? error) {
+    final status = reader.status;
+    final reason = switch (reader.stage) {
+      HentaiReaderStage.target => _text(
+        'Sumber atau tautan karya tidak dapat dikonfirmasi.',
+        'Could not confirm the source or work link.',
+      ),
+      _ when reader.stage == HentaiReaderStage.redirect || (status != null && status >= 300 && status < 400) =>
+        _text('Pengalihan Jina diblokir.', 'Jina redirect blocked.'),
+      _ when status == 401 || status == 403 => _text('Jina menolak akses.', 'Jina denied access.'),
+      _ when status == 429 => _text('Batas permintaan Jina tercapai.', 'Jina rate limit reached.'),
+      _ when status != null && status != 200 =>
+        _text('Respons HTTP Jina ditolak.', 'Unexpected HTTP response from Jina.'),
+      HentaiReaderStage.request || HentaiReaderStage.body => switch (error) {
+        TimeoutException() || DioException(type: DioExceptionType.connectionTimeout ||
+            DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout) =>
+          _text('Koneksi ke Jina gagal: waktu habis.', 'The connection to Jina timed out.'),
+        DioException(type: DioExceptionType.cancel) =>
+          _text('Permintaan Jina dibatalkan.', 'Jina request cancelled.'),
+        _ => _text(
+          'Koneksi ke Jina gagal. Periksa jaringan dan VPN.',
+          'Could not connect to Jina. Check the network and VPN.',
+        ),
+      },
+      HentaiReaderStage.size || HentaiReaderStage.markup =>
+        _text('Respons Jina melebihi batas.', 'The Jina response exceeds the limit.'),
+      HentaiReaderStage.document when error is HentaiAsmrChallenge => _text(
+        'Jina menampilkan halaman verifikasi atau login.',
+        'Jina returned a verification or login page.',
+      ),
+      HentaiReaderStage.mime || HentaiReaderStage.empty || HentaiReaderStage.encoding ||
+          HentaiReaderStage.document =>
+        _text('Respons Jina kosong atau tidak terbaca.', 'Empty or unreadable Jina response.'),
+      HentaiReaderStage.origin || HentaiReaderStage.canonical || HentaiReaderStage.metadata ||
+          HentaiReaderStage.identity || HentaiReaderStage.article =>
+        _text('Identitas karya tidak dapat diverifikasi.', 'Could not verify the work identity.'),
+      HentaiReaderStage.cdn => _text('Tautan audio tidak valid.', 'Invalid audio link.'),
+      HentaiReaderStage.playlist => _text(
+        'Playlist atau tautan unduhan tidak dapat diverifikasi.',
+        'Could not verify a playlist or download link.',
+      ),
+      HentaiReaderStage.playback =>
+        _text('Audio tidak dapat disiapkan.', 'Could not prepare audio.'),
+      _ => _text('Daftar audio tidak lengkap atau tidak valid.', 'Incomplete or invalid audio list.'),
+    };
+    final http = status == null ? '' : 'HTTP $status · ';
+    final stage = reader.stage.name;
+    final structure = reader.structure;
+    return '$reason\nJina · $http${_text('Tahap', 'Stage')}: $stage · '
+        '${_text('Track valid', 'Valid tracks')}: ${reader.validTracks} · '
+        '${_text('URL valid', 'Valid URLs')}: ${reader.validUrls}.'
+        '${structure == null ? '' : _readerStructure(structure)}';
+  }
+
+  String _readerStructure(HentaiReaderStructure s) {
+    String count(int n) => n >= 100 ? '100+' : '$n';
+    final id = switch (s.postArticles) {
+      0 => '0',
+      1 => s.validId ? _text('format sesuai', 'valid format') : _text('format salah', 'malformed'),
+      _ => '2+',
+    };
+    final body = switch (s.bodyIds) {
+      0 => '0',
+      1 when !s.validId => '1',
+      1 => s.bodyMatches ? _text('cocok', 'match') : _text('berbeda', 'mismatch'),
+      _ => '2+',
+    };
+    final hints = [
+      if (s.ogUrl) 'OG',
+      if (s.classMatches) _text('kelas cocok', 'class match'),
+      if (s.bodyIds == 0 && s.rawPostId) _text('teks postid', 'postid text'),
+      if (s.password) _text('kolom sandi', 'password field'),
+      if (s.challenge) _text('verifikasi', 'challenge'),
+      if (s.ageGate) _text('batas usia', 'age gate'),
+      if (s.redirect) _text('skrip pengalihan', 'redirect script'),
+      if (s.downloadButton) _text('tombol unduh', 'download button'),
+      if (s.missingEnd) _text('penutup HTML kurang', 'missing HTML end tag'),
+    ];
+    return '\n${_text('Struktur', 'Structure')}: ${s.size} · '
+        '${_text('Artikel', 'Articles')}: ${count(s.articles)} · ${_text('ID post', 'Post ID')}: $id · postid: $body · '
+        '${_text('Penanda playlist', 'Playlist markers')}: ${count(s.entries)} · '
+        '${_text('Tautan unduhan', 'Download links')}: ${count(s.downloads)}'
+        '${hints.isEmpty ? '' : ' · ${hints.join(', ')}'}.';
+  }
+
+  String _directMessage(Object? error, {required HentaiDetailDenied? reader}) {
+    final status = error is DioException ? error.response?.statusCode : null;
+    final reason = reader != null ? _readerMessage(reader, error) : switch (error) {
+      _ when error is HentaiDetailDenied || status == 403 => _text(
+        'HentaiASMR menolak akses langsung (HTTP 403).',
+        'HentaiASMR denied direct access (HTTP 403).',
+      ),
+      DioException() when status != null && status >= 300 && status < 400 => _text(
+        'Pengalihan detail HentaiASMR diblokir (HTTP $status).',
+        'HentaiASMR detail redirect blocked (HTTP $status).',
+      ),
+      DioException() when status != null => _text(
+        'Detail HentaiASMR gagal dimuat (HTTP $status).',
+        'HentaiASMR details failed to load (HTTP $status).',
+      ),
+      DioException() => _text(
+        'Koneksi langsung ke HentaiASMR gagal. Periksa jaringan dan VPN.',
+        'Direct connection to HentaiASMR failed. Check the network and VPN.',
+      ),
+      HentaiAsmrChallenge() => _text(
+        'HentaiASMR menampilkan verifikasi, bukan detail karya.',
+        'HentaiASMR returned a verification page instead of work details.',
+      ),
+      FormatException() => _text(
+        'Tautan atau identitas karya HentaiASMR tidak valid.',
+        'The HentaiASMR link or work identity is invalid.',
+      ),
+      _ => _text(
+        'Tautan audio HentaiASMR tidak ditemukan atau tidak valid.',
+        'No valid HentaiASMR audio links were found.',
+      ),
+    };
+    if (reader == null && _reader == null &&
+        (error is HentaiDetailDenied || status == 403 || error is FormatException)) {
+      return '$reason ${_text(
+        'Tautan publik belum dapat diverifikasi. Buka kembali karya dari katalog HentaiASMR atau pilih sumber lain.',
+        'Could not verify the public link. Reopen this work from the HentaiASMR catalog or choose another source.',
+      )}';
+    }
+    return '$reason ${_text("Coba lagi atau pilih sumber lain.", "Retry or choose another source.")}';
   }
 
   Future<void> _reloadProgress(int generation) async {
@@ -462,7 +705,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       final offline = <String, String>{};
       final hashes = {
         for (final track in tracks)
-          if (files.resolved.source.source.isDownloadOnly)
+          if (files.resolved.source.source.isDownloadOnly || _localOnly)
             track.hash!: track.hash!
           else if (files.taskHash(track.hash) case final key?)
             key: track.hash!,
@@ -470,6 +713,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       for (final task in downloads.tasks) {
         if (task.workId != widget.work.id ||
             task.status != DownloadStatus.completed ||
+            (files.resolved.source.source == UnifiedSourceKind.asmrOne &&
+                DownloadService.isExtensionTask(task)) ||
             task.hash == null ||
             !hashes.containsKey(task.hash)) {
           continue;
@@ -483,7 +728,14 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         if (!current()) return;
       }
       if (!current()) return;
-      if (files.resolved.source.source.isDownloadOnly && offline.length != tracks.length) {
+      if (files.resolved.source.source == UnifiedSourceKind.asmrOne && !_localOnly &&
+          await _offlineRoute()) {
+        if (current()) await _refresh();
+        return;
+      }
+      if (!current()) return;
+      if ((files.resolved.source.source.isDownloadOnly || _localOnly) &&
+          offline.length != tracks.length) {
         _checkDisk();
         _message(_text('File lokal berubah. Coba lagi.', 'Local files changed. Try again.'));
         return;
@@ -513,6 +765,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           _store.identityFor(active) == _store.identityFor(tracks[index])) {
         await player.seek(resume);
       }
+    } on PlayerInterruptedException {
+      return;
+    } on OpusFailure catch (failure) {
+      if (current()) _message(opusFailureMessage(failure, _id));
     } catch (_) {
       if (current()) {
         _message(_text('Audio gagal diputar. Coba lagi.', 'Playback failed. Try again.'));
@@ -683,7 +939,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                   source.source != UnifiedSourceKind.asmr18 &&
                   !only)))
         only ? 'Rating ${work.age!.trim()}' : work.age!.trim(),
-      if (only) downloadOnly,
+      if (only || _readerDownloadsOnly) downloadOnly,
     ];
     // Only already resolved recommendations for a verified native mirror
     // apply here. External tag and actor IDs are not Kikoeru IDs.
@@ -858,8 +1114,15 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                 const Center(child: CircularProgressIndicator()),
               if (_trackError || unreadable)
                 Text(
-                  _restoring || bundle == null
+                  _localOnly
+                      ? _text(
+                          'Belum diunduh atau file lokal tidak tersedia. Sambungkan jaringan lalu coba lagi.',
+                          'Not downloaded or local file unavailable. Reconnect and retry.',
+                        )
+                      : _restoring || bundle == null
                       ? _text('Sumber belum dapat dimuat.', 'Could not load the source.')
+                      : _directFailure != null
+                      ? _directFailure!
                       : !only && resolved != null && _tracks.isNotEmpty
                       ? _text(
                           'File belum dapat diperbarui. Menampilkan daftar sebelumnya.',
@@ -880,6 +1143,16 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                           'No playable audio from ${manual.label}. Retry or choose another source.',
                         ),
                 ),
+              if (_reader case final offer? when _trackError) ...[
+                Text(_text(
+                  'Jina adalah pembaca publik pihak ketiga. Hanya alamat detail publik karya ini yang dikirim ke Jina.',
+                  'Jina is a third-party public reader. Only the public address of this work’s detail page is sent to Jina.',
+                )),
+                OutlinedButton(
+                  onPressed: () => _readPublicDetail(offer),
+                  child: Text(_text('Coba pembaca publik (Jina)', 'Try public reader (Jina)')),
+                ),
+              ],
               if (_trackError || _detailError || unreadable)
                 TextButton.icon(
                   onPressed: _refresh,

@@ -43,7 +43,10 @@ final unifiedOfflineProvider = StreamProvider.autoDispose
                   (t) =>
                       t.workId == workId &&
                       t.status == DownloadStatus.completed &&
-                      t.hash?.startsWith('${source.id}:') == true,
+                      t.hash?.trim().isNotEmpty == true &&
+                      (source == UnifiedSourceKind.asmrOne
+                          ? !DownloadService.isExtensionTask(t)
+                          : t.hash!.startsWith('${source.id}:')),
                 )
                 .toList(),
           )
@@ -195,11 +198,11 @@ class UnifiedFiles {
   bool hasSubtitle = false;
   final subtitleLanguages = <String>{};
 
-  // The EroVoice adapter never supplies playable tracks. Project only
-  // completed, verified local files into the normal progress/player model.
-  ResolvedSourceTracks localEroVoice() {
+  // Rebuild from completed tasks even when the provider's track cache is gone.
+  ResolvedSourceTracks localAudio() {
     final rows = [...resolved.files];
     final source = resolved.source;
+    final native = source.source == UnifiedSourceKind.asmrOne;
     final keys = {for (final item in downloads.values) item.hash: item.taskHash};
     final listed = keys.values.toSet();
     for (final task in queue.tasks) {
@@ -210,12 +213,14 @@ class UnifiedFiles {
           listed.contains(key)) {
         continue;
       }
-      final name =
-          Uri.tryParse(task.downloadUrl)?.pathSegments.lastOrNull ?? task.fileName.split('/').last;
+      final name = native
+          ? task.fileName
+          : Uri.tryParse(task.downloadUrl)?.pathSegments.lastOrNull ?? task.fileName.split('/').last;
+      if (native && !FileTreeUtils.isAudio({'title': name})) continue;
       rows.add({
         'title': name,
         'hash': key,
-        'type': EroVoiceFile.audio.contains(EroVoiceFile.extension(name)) ? 'audio' : 'archive',
+        'type': native || EroVoiceFile.audio.contains(EroVoiceFile.extension(name)) ? 'audio' : 'archive',
         'localOnly': true,
       });
       keys[key] = key;
@@ -228,7 +233,7 @@ class UnifiedFiles {
       if (key == null ||
           path == null ||
           _type(file) != 'audio' ||
-          !EroVoiceFile.audio.contains(EroVoiceFile.extension(path))) {
+          (!native && !EroVoiceFile.audio.contains(EroVoiceFile.extension(path)))) {
         continue;
       }
       indices[file] = tracks.length;
@@ -533,7 +538,8 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
             icon: const Icon(Icons.play_arrow),
             label: Text('${_textFor("Putar semua", "Play All")} (${tracks.length})'),
           ),
-        if (!only && files.downloads.isEmpty && resolved.files.isNotEmpty)
+        if (!only && files.downloads.isEmpty && resolved.files.isNotEmpty &&
+            resolved.files.any((file) => file is! Map || file['localOnly'] != true))
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Text(

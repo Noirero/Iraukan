@@ -1,11 +1,23 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
+import 'package:html/dom.dart' show Element;
+import 'package:html/parser.dart' as html;
 
 import '../models/work.dart';
+import '../services/log_service.dart';
+import '../services/vpn_route.dart';
 import 'catalog_pager.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+
+part 'hentai_asmr_detail_reader.dart';
+
+class HentaiAsmrChallenge implements Exception {}
 
 class HentaiAsmrSourceAdapter
     with PagedCatalog
@@ -38,6 +50,7 @@ class HentaiAsmrSourceAdapter
     required int pageSize,
     required String feed,
   }) {
+    final reader = feed == 'reader';
     // Mixed video/audio archives have a variable number of RJ links. A
     // fixed offset into 15 results repeats or drops works at page boundaries.
     return pagerFor(feed).read(
@@ -47,14 +60,22 @@ class HentaiAsmrSourceAdapter
       // An 18-post page can be followed by a 15-post page containing only
       // already seen works. Keep the same request budget across the overlap.
       allowFullOverlap: true,
-      keepPartialOnError: true,
+      // A single-source page can retry in place. Combined results can
+      // advance on other providers, so keep any verified rows there.
+      keepPartialOnError: page == 1 || feed.startsWith('combined:'),
       load: (sitePage) async {
-        final html = await _getHtml(_catalogUrl('', sitePage));
+        final String html;
+        try {
+          html = reader ? await _readArchive(sitePage) : await _getHtml(_catalogUrl('', sitePage));
+        } on DioException catch (error) {
+          reportCatalogFailure(kind, sitePage, error, reader: reader);
+          rethrow;
+        }
         final current = RegExp(r'''<a class=["']current["']>(\d+)</a>''').firstMatch(html);
-        if (current != null && int.tryParse(current[1]!) != sitePage) {
+        if ((reader || current != null) && current?[1] != '$sitePage') {
           throw const FormatException('Unexpected HentaiASMR page');
         }
-        final items = _parseCatalogPage(html);
+        final items = _parseCatalogPage(html, reader: reader);
         if (items.isEmpty && !html.contains('data-video-uid')) {
           throw const FormatException('No HentaiASMR catalog found');
         }
@@ -65,6 +86,29 @@ class HentaiAsmrSourceAdapter
         );
       },
     );
+  }
+
+  // The catalog reader takes a page number only. Detail consent is separate.
+  Future<String> _readArchive(int page) async {
+    final url = _catalogUrl('', page);
+    final response = await _dio.fetch<String>(RequestOptions(
+      path: 'https://r.jina.ai/$url',
+      connectTimeout: _dio.options.connectTimeout,
+      receiveTimeout: _dio.options.receiveTimeout,
+      followRedirects: false,
+      responseType: ResponseType.plain,
+      headers: const {
+        'User-Agent': 'Hiraukan/3.8 UnifiedSources',
+        'Accept': 'text/html',
+        'X-Return-Format': 'html',
+      },
+    ));
+    final html = response.data ?? '';
+    final canonical = page == 1 ? baseUrl : url;
+    if (!html.contains('<link rel="canonical" href="$canonical">')) {
+      throw const FormatException('Unexpected HentaiASMR archive');
+    }
+    return html;
   }
 
   @override
@@ -204,7 +248,7 @@ class HentaiAsmrSourceAdapter
     return lastPage;
   }
 
-  List<SourceWorkCandidate> _parseCatalogPage(String html) {
+  List<SourceWorkCandidate> _parseCatalogPage(String html, {bool reader = false}) {
     final base = Uri.parse(baseUrl);
     final anchorPattern = RegExp(
       r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>''',
@@ -231,10 +275,12 @@ class HentaiAsmrSourceAdapter
       final localId = canonical.toUpperCase();
       final detailUrl =
           SourceHtmlParser.resolveUrl(rawUrl, base: base) ?? rawUrl;
+      if (reader && !detailUrl.startsWith('$baseUrl/')) continue;
       final plain = SourceHtmlParser.stripTags(body);
       final candidateTitle = _cleanCatalogTitle(plain, canonical);
       final duration = SourceHtmlParser.parseDurationSeconds(plain);
-      final cover = SourceHtmlParser.extractFirstImage(body, base: base);
+      var cover = SourceHtmlParser.extractFirstImage(body, base: base);
+      if (reader && cover != null && !cover.startsWith('$baseUrl/')) cover = null;
 
       final existing = entries[localId];
       if (existing == null) {
@@ -319,14 +365,26 @@ class HentaiAsmrSourceAdapter
   Future<(Uri, String)> _page(UnifiedSourceRef ref) async {
     final expected = ref.canonicalId ?? ref.localId;
     final base = SourceHtmlParser.publicDetailUri(ref.detailUrl, baseUrl, expected);
-    final html = await _getHtml(base.toString());
-    SourceHtmlParser.requireMatchingWork(expected, SourceHtmlParser.extractTitle(html));
+    final html = await _getHtml(base.toString(), detail: true);
+    final title = SourceHtmlParser.extractTitle(html);
+    if (RegExp(r'^(Just a moment|Attention Required|Verify you are human)', caseSensitive: false)
+            .hasMatch(title ?? '') ||
+        html.contains('/cdn-cgi/challenge-platform/')) {
+      throw HentaiAsmrChallenge();
+    }
+    SourceHtmlParser.requireMatchingWork(expected, title);
     return (base, html);
   }
 
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final (base, html) = await _page(ref);
+    final (base, html) = await _page(ref).onError<DioException>((error, _) {
+      if (error.response?.statusCode == 403 &&
+          HentaiDetailDenied._eligible(ref, error.requestOptions.uri)) {
+        throw HentaiDetailDenied._(ref, this);
+      }
+      throw error;
+    });
     final rawTitle = SourceHtmlParser.extractTitle(html) ?? ref.title ?? ref.localId;
     final canonical = ref.canonicalId ?? SourceHtmlParser.extractCanonicalId('$rawTitle $html');
     final title = _cleanDetailTitle(rawTitle, canonical);
@@ -446,7 +504,10 @@ class HentaiAsmrSourceAdapter
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
     final (base, html) = await _page(ref);
-    final files = _audioFiles(html, base, ref);
+    return trackFiles(_audioFiles(html, base, ref));
+  }
+
+  static List<dynamic> trackFiles(List<AudioFile> files) {
     return files.asMap().entries.map((entry) {
       final file = entry.value;
       final url = file.mediaDownloadUrl!;
@@ -480,17 +541,35 @@ class HentaiAsmrSourceAdapter
     }
   }
 
-  Future<String> _getHtml(String url) async {
-    final response = await _dio.get<String>(
-      url,
-      options: Options(
-        responseType: ResponseType.plain,
-        headers: {'Referer': '$baseUrl/'},
-        followRedirects: false,
-        validateStatus: (status) => status != null && status >= 200 && status < 300,
-      ),
+  Future<String> _getHtml(String url, {bool detail = false}) async {
+    try {
+      final response = await _dio.get<String>(
+        url,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {'Referer': '$baseUrl/'},
+          followRedirects: false,
+          validateStatus: (status) => status != null && status >= 200 && status < 300,
+        ),
+      );
+      if (detail) _report(response);
+      return response.data ?? '';
+    } on DioException catch (error) {
+      if (detail) _report(error.response, error.type);
+      rethrow;
+    }
+  }
+
+  void _report(Response? response, [DioExceptionType? error]) {
+    final status = response?.statusCode;
+    final mime = response?.headers['content-type']?.firstOrNull?.split(';').first.toLowerCase();
+    final type = const {'text/html', 'text/plain', 'application/json'}.contains(mime) ? mime : 'other';
+    final redirect = status != null && status >= 300 && status < 400;
+    LogService.instance.info(
+      'HentaiASMR direct detail: ${status == null ? error?.name : 'HTTP $status'} '
+      'type=$type redirect=$redirect',
+      tag: 'Source',
     );
-    return response.data ?? '';
   }
 }
 

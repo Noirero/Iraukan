@@ -1,5 +1,13 @@
 import '../sources/unified_source_models.dart';
 
+// Public MP3 hotlink check. Never derive the referer from a detail/history URL.
+Map<String, String>? hentaiAsmrMediaHeaders(Uri uri) =>
+    uri.scheme == 'https' && uri.host == 'cdn.hentaiasmr.moe' &&
+        !uri.hasPort && uri.userInfo.isEmpty &&
+        uri.path.startsWith('/mf/') && uri.path.toLowerCase().endsWith('.mp3')
+    ? const {'Referer': 'https://hentaiasmr.moe/'}
+    : null;
+
 // Probes, resolved playback and restored History must agree on media origins.
 UnifiedSourceKind? playerSourceFor(Uri? uri) {
   if (uri == null || uri.scheme != 'https' || uri.hasPort || uri.userInfo.isNotEmpty) return null;

@@ -27,6 +27,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
+    bool useHentaiReader = false,
     bool Function()? shouldRegisterResults,
   }) async {
     final result = await super.search(
@@ -35,6 +36,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
       pageSize: pageSize,
       enabledSources: enabledSources,
       asmr18Category: asmr18Category,
+      useHentaiReader: useHentaiReader,
       shouldRegisterResults: shouldRegisterResults,
     );
 
@@ -59,6 +61,7 @@ class _CatalogAwareUnifiedSourceService extends UnifiedSourceService {
       totalCount: totalCount,
       hasMore: result.hasMore,
       health: result.health,
+      catalogDenied: result.catalogDenied,
     );
   }
 }

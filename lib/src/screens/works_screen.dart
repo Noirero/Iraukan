@@ -365,6 +365,14 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     required double contentTopPadding,
   }) {
     final notifier = ref.read(worksProvider.notifier);
+    final failedNextPage = worksState.displayMode == DisplayMode.all &&
+        worksState.loadMoreError != null;
+    final denied = worksState.hentaiAccess == HentaiCatalogAccess.denied;
+    final reader = worksState.hentaiAccess == HentaiCatalogAccess.reader;
+    Widget readerButton() => TextButton(
+          onPressed: () => notifier.loadWorks(targetPage: 1, useHentaiReader: true),
+          child: const Text('Coba pembaca publik (Jina)'),
+        );
     return WorksGridView(
       works: worksState.works,
       layoutType: worksState.layoutType,
@@ -388,6 +396,27 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
             child: const HomeSourceFilterBar(),
           ),
         ),
+        if (reader && worksState.works.isNotEmpty)
+          const SliverToBoxAdapter(
+            child: Text('Katalog melalui Jina · Tarik untuk memuat langsung', textAlign: TextAlign.center),
+          ),
+        // Both the pager and overscroll return to the top after navigation.
+        if (failedNextPage)
+          SliverToBoxAdapter(
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(denied ? worksState.loadMoreError! : '${S.of(context).loadFailed}: ${S.of(context).nextPage}'),
+                TextButton.icon(
+                  onPressed: notifier.nextPage,
+                  icon: const Icon(Icons.refresh),
+                  label: Text(S.of(context).retry),
+                ),
+                if (denied) readerButton(),
+              ],
+            ),
+          ),
       ],
       unifiedSourcesEnabled: worksState.usesUnifiedBrowse,
       showUnifiedSourceFilterBar: false,
@@ -453,10 +482,17 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
               ),
           textAlign: TextAlign.center,
         ),
-        action: ElevatedButton.icon(
-          onPressed: retry,
-          icon: const Icon(Icons.refresh),
-          label: Text(S.of(context).retry),
+        action: Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            ElevatedButton.icon(
+              onPressed: reader ? () => notifier.loadWorks(targetPage: 1) : retry,
+              icon: const Icon(Icons.refresh),
+              label: Text(S.of(context).retry),
+            ),
+            if (denied) readerButton(),
+            if (reader) TextButton(onPressed: notifier.refresh, child: const Text('Muat langsung')),
+          ],
         ),
       ),
       emptyBuilder: (context) => AsyncStateView(

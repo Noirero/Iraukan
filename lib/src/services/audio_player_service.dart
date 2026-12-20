@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -10,6 +11,7 @@ import 'package:smtc_windows/smtc_windows.dart';
 
 import '../models/audio_track.dart';
 import '../models/audio_gain_settings.dart';
+import '../sources/unified_source_models.dart';
 import 'cache_service.dart';
 import 'caching_stream_audio_source.dart';
 import 'audio_stream_strategy.dart';
@@ -22,11 +24,14 @@ import 'playback_session_store.dart';
 import 'track_playback_progress_store.dart';
 import 'download_path_service.dart';
 import 'storage_service.dart';
+import 'vpn_controller.dart';
 import 'vpn_route.dart';
 import '../utils/image_blur_util.dart';
 import '../utils/local_file_url.dart';
 
 final _log = LogService.instance;
+
+enum OpusFailure implements Exception { vpn, http, timeout, renderer, playback }
 
 class AudioPlayerService {
   static AudioPlayerService? _instance;
@@ -35,7 +40,12 @@ class AudioPlayerService {
 
   static Future<void> stopForRouteChange() async {
     final service = _instance;
-    if (service != null && !service._localSource) await service.stop();
+    if (service == null || service._localSource) return;
+    final track = service.currentTrack;
+    if (track != null && AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
+      service._opusStatus('route closed');
+    }
+    await service.stop();
   }
 
   bool get _localSource {
@@ -47,11 +57,7 @@ class AudioPlayerService {
     if (Platform.isAndroid) {
       _androidLoudnessEnhancer = AndroidLoudnessEnhancer();
       _player = AudioPlayer(
-        // External sources such as ASMR Hentai require Referer on every
-        // range request, while HLS sources may need headers on manifest and
-        // segment requests. Send these through ExoPlayer directly instead of
-        // the localhost request-header proxy so Android cannot lose the
-        // source headers between the logical track and the real media request.
+        // Keep HLS manifest and segment headers on the native player.
         useProxyForRequestHeaders: false,
         audioPipeline: AudioPipeline(
           androidAudioEffects: [_androidLoudnessEnhancer!],
@@ -92,8 +98,14 @@ class AudioPlayerService {
   bool _isRestoringSession = false;
   bool _sessionCompleted = false;
   bool _handlingTrackCompletion = false;
-  bool _headerAwareRecoveryInProgress = false;
-  String? _headerAwareFallbackTrackId;
+  int _loadGeneration = 0;
+  // Match the provider's receive budget. play() itself lasts until pause/end.
+  static const _opusStartup = Duration(seconds: 24);
+  Timer? _opusWatch;
+  Object? _opusAttempt;
+  CachingStreamAudioSource? _opusRange;
+  bool _opusRetried = false;
+  void Function(OpusFailure)? onOpusFailure;
   int _pauseGeneration = 0;
   String? _sessionOwnerKey;
 
@@ -299,9 +311,21 @@ class AudioPlayerService {
   }
 
   void _setupPlayerListeners() {
+    // On Android a post-prepare ExoPlayer failure is sent on the event
+    // channel. play() can still be pending and playerStateStream omits errors.
+    _player.playbackEventStream.listen(null, onError: (Object error) {
+      final track = currentTrack;
+      if (track == null || _opusAttempt == null || !_player.playing) return;
+      unawaited(_recoverHeaderAwarePlayback(track, error));
+    });
+
     // 预加载下一首：当前剩余时长低于阈值时，后台提前缓存队列中下一首
     _player.positionStream.listen((absolutePosition) {
       final logicalPosition = _logicalPosition(absolutePosition);
+      if (_opusWatch != null && logicalPosition > Duration.zero) {
+        _cancelOpusWatch();
+        _opusStatus('position advanced');
+      }
       final logicalDuration = _logicalDuration(_player.duration);
       _maybePreloadNextTrack(logicalPosition, logicalDuration);
       _checkpointPlaybackSession(logicalPosition);
@@ -310,6 +334,9 @@ class AudioPlayerService {
 
     // Listen to player state changes
     _player.playerStateStream.listen((state) {
+      if (_opusAttempt != null) {
+        _opusStatus('state');
+      }
       if (state.playing && state.processingState == ProcessingState.completed) {
         if (Platform.isMacOS) {
           // macOS: Use dedicated handler to prevent duplicate triggers
@@ -439,6 +466,8 @@ class AudioPlayerService {
     if (tracks.isNotEmpty && _currentIndex < tracks.length) {
       try {
         await _loadTrack(tracks[_currentIndex]);
+      } on PlayerInterruptedException {
+        rethrow;
       } catch (_) {
         await clearQueue();
         rethrow;
@@ -447,6 +476,13 @@ class AudioPlayerService {
   }
 
   Future<void> clearQueue() async {
+    _loadGeneration++;
+    _opusRange?.retire();
+    _opusRange = null;
+    if (_isSwitchingTrack) {
+      _isSwitchingTrack = false;
+      _trackLoadingController.add(false);
+    }
     _queue.clear();
     _currentIndex = 0;
     _queueController.add(const []);
@@ -466,11 +502,24 @@ class AudioPlayerService {
   }) async {
     final localPath = LocalFileUrl.pathFromUrl(track.url);
     final useStreamingCache = AudioStreamStrategy.shouldUseCachingStream(track);
+    final generation = ++_loadGeneration;
+    final pauseGeneration = _pauseGeneration;
+    final opus = AudioStreamStrategy.shouldTryHeaderAwareFallback(track);
+    void checkStartup() {
+      if (generation != _loadGeneration || pauseGeneration != _pauseGeneration) {
+        throw PlayerInterruptedException('Playback interrupted');
+      }
+      VpnRoute.requireOpen();
+    }
     _log.captureOutput('[Audio] Loading index=$_currentIndex');
 
     // 换曲目后清空预加载标记，让新的"下一首"可重新触发预取
     _prefetchedNextHash = null;
-    _headerAwareFallbackTrackId = null;
+    _cancelOpusWatch();
+    _opusAttempt = null;
+    _opusRange?.retire();
+    _opusRange = null;
+    _opusRetried = false;
     _sessionCompleted = false;
     _lastSessionPositionMs = 0;
 
@@ -565,39 +614,29 @@ class AudioPlayerService {
         if (localPath == null || fallbackStreamUrl != null) {
           streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
         }
-        try {
+        if (opus) {
+          // Native redirects replay default headers. Keep every provider GET
+          // on the guarded range source, including the first read at zero.
+          checkStartup();
+          try {
+            await _prepareOpusRange(track, streamUrl);
+          } catch (error) {
+            checkStartup();
+            if (!_canRetryOpus(error)) rethrow;
+            _opusStatus('prepare failed', error);
+            await _player.stop();
+            checkStartup();
+            await _prepareOpusRange(track, streamUrl, retry: true);
+          }
+          checkStartup();
+        } else {
           VpnRoute.requireOpen();
+          final protectedSource = track.sourceKey?.trim().toLowerCase() == UnifiedSourceKind.asmrHentaiNet.id;
           await _player.setUrl(
             streamUrl,
-            headers: track.playbackHeaders.isEmpty
-                ? null
-                : track.playbackHeaders,
+            headers: protectedSource || track.playbackHeaders.isEmpty ? null : track.playbackHeaders,
           );
           _log.captureOutput('[Audio] Direct stream ready');
-        } catch (error) {
-          if (!AudioStreamStrategy.shouldTryHeaderAwareFallback(track) ||
-              track.hash == null ||
-              track.hash!.isEmpty) {
-            rethrow;
-          }
-
-          _log.captureOutput(
-            '[Audio] Native external stream failed, trying header-aware '
-            'range fallback: ${error.runtimeType}',
-          );
-          await CacheService.resetAudioCachePartial(track.hash!);
-          final source = CachingStreamAudioSource(
-            uri: Uri.parse(streamUrl),
-            hash: track.hash!,
-            headers: track.playbackHeaders,
-            contentTypeOverride: 'audio/ogg',
-          );
-          VpnRoute.requireOpen();
-          await _player.setAudioSource(source);
-          _headerAwareFallbackTrackId = track.id;
-          _log.captureOutput(
-            '[Audio] Header-aware fallback ready',
-          );
         }
         unawaited(_hapticsService.prepareForTrack(track));
       }
@@ -618,22 +657,40 @@ class AudioPlayerService {
         _log.captureOutput('[Audio] Failed to update media item: ${error.runtimeType}');
       }
     } catch (e) {
+      if (generation != _loadGeneration ||
+          (opus && (pauseGeneration != _pauseGeneration || e is PlayerInterruptedException))) {
+        throw PlayerInterruptedException('Playback interrupted');
+      }
+      if (opus) {
+        _opusStatus('load failed', e);
+        _opusRange?.retire();
+        await _player.stop();
+        if (generation != _loadGeneration) throw PlayerInterruptedException('Track replaced');
+        throw _opusFailure(e);
+      }
       _log.captureOutput('Error loading audio source: ${e.runtimeType}');
       // Upstream callers and the app zone also log failures. Never pass
       // through a backend exception containing the signed request.
       throw StateError('Audio source failed to load (${e.runtimeType})');
     } finally {
-      _isSwitchingTrack = false;
-      _trackLoadingController.add(false);
-      _updatePlaybackState();
+      if (generation == _loadGeneration) {
+        _isSwitchingTrack = false;
+        _trackLoadingController.add(false);
+        _updatePlaybackState();
+      }
     }
 
+    if (opus) checkStartup();
+    if (generation != _loadGeneration) {
+      throw PlayerInterruptedException('Track replaced');
+    }
     // Publish and persist only after the source is ready. A failed URL or a
     // missing local file must never become the app's current resumable track.
     if (emitCurrentTrack) {
       _currentTrackController.add(track);
     }
     await persistPlaybackSession();
+    if (opus) checkStartup();
   }
 
   Future<void> _seekToSegmentStart(AudioTrack track) async {
@@ -783,6 +840,8 @@ class AudioPlayerService {
         await pause();
         await _clearPlaybackSession();
       }
+    } on OpusFailure catch (failure) {
+      onOpusFailure?.call(failure);
     } catch (e) {
       _log.captureOutput('[Audio] Failed to advance playback queue: ${e.runtimeType}');
     } finally {
@@ -893,6 +952,60 @@ class AudioPlayerService {
   }
 
   // Playback controls
+  void _cancelOpusWatch() {
+    _opusWatch?.cancel();
+    _opusWatch = null;
+  }
+
+  int? _nativeCode(Object? error) => switch (error) {
+    PlatformException(:final code) => int.tryParse(code),
+    PlayerException(:final code) => code,
+    _ => null,
+  };
+
+  OpusFailure _opusFailure(Object error) {
+    if (VpnRoute.blocked) return OpusFailure.vpn;
+    if ((_opusRange?.lastStatus ?? 0) >= 400) return OpusFailure.http;
+    if (error is TimeoutException) return OpusFailure.timeout;
+    if (Platform.isAndroid && _nativeCode(error) == 1) return OpusFailure.renderer;
+    return OpusFailure.playback;
+  }
+
+  bool _canRetryOpus(Object error) =>
+      !_opusRetried && _opusRange?.rejected != true &&
+      error is! PlayerInterruptedException && _opusFailure(error) != OpusFailure.renderer;
+
+  void _opusStatus(String stage, [Object? error]) {
+    // just_audio Android reports ExoPlaybackException.type, not the
+    // underlying HTTP status or a specific decoder failure.
+    final path = _opusRetried ? 'retry' : 'initial';
+    final route = VpnRoute.blocked ? 'blocked' : VpnController.instance.phase.name;
+    final detail = error == null ? '' : ' error=${_nativeCode(error) ?? error.runtimeType}';
+    final message = 'ASMR Hentai Opus $path $stage$detail '
+        'state=${_player.processingState.name} playing=${_player.playing} '
+        'zero=${_player.position == Duration.zero} route=$route';
+    if (error == null) {
+      _log.info(message, tag: 'Audio');
+    } else {
+      _log.warning(message, tag: 'Audio');
+    }
+  }
+
+  Future<void> _prepareOpusRange(AudioTrack track, String url, {bool retry = false}) async {
+    VpnRoute.requireOpen();
+    _opusRetried = retry;
+    _opusRange?.retire();
+    final source = _opusRange = CachingStreamAudioSource(
+      uri: Uri.parse(url),
+      hash: track.hash ?? track.id,
+      headers: track.playbackHeaders,
+      contentTypeOverride: 'audio/ogg',
+    );
+    _opusStatus('prepare');
+    await _player.setAudioSource(source).timeout(_opusStartup);
+    if (identical(source, _opusRange)) _opusStatus('prepared');
+  }
+
   Future<void> play() async {
     if (VpnRoute.blocked && !_localSource) return;
     _sessionCompleted = false;
@@ -906,12 +1019,30 @@ class AudioPlayerService {
     // just_audio can fail before the position write completes. Observe it
     // immediately, without awaiting the lifetime of the playing track.
     final track = currentTrack;
+    final attempt = !_isSwitchingTrack && track != null &&
+        AudioStreamStrategy.shouldTryHeaderAwareFallback(track)
+        ? Object()
+        : null;
+    _cancelOpusWatch();
+    _opusAttempt = attempt;
+    if (attempt != null && track != null) {
+      _opusStatus('play');
+      _opusWatch = Timer(_opusStartup, () {
+        _opusWatch = null;
+        if (!identical(attempt, _opusAttempt) || VpnRoute.blocked ||
+            !_player.playing || _player.position != Duration.zero) {
+          return;
+        }
+        final state = _player.processingState;
+        if (state == ProcessingState.buffering || state == ProcessingState.loading) {
+          unawaited(_recoverHeaderAwarePlayback(track, TimeoutException('Startup')));
+        }
+      });
+    }
     unawaited(
       Future<void>.sync(_player.play).catchError((Object error) {
         _log.captureOutput('[Audio] Playback failed: ${error.runtimeType}');
-        if (track != null &&
-            identical(track, currentTrack) &&
-            AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
+        if (track != null && attempt != null && identical(attempt, _opusAttempt)) {
           unawaited(_recoverHeaderAwarePlayback(track, error));
         }
       }),
@@ -938,61 +1069,52 @@ class AudioPlayerService {
     AudioTrack track,
     Object originalError,
   ) async {
-    if (_headerAwareRecoveryInProgress ||
-        _headerAwareFallbackTrackId == track.id ||
-        currentTrack?.id != track.id) {
-      return;
-    }
-    final hash = track.hash;
-    if (hash == null || hash.isEmpty) return;
-
-    _headerAwareRecoveryInProgress = true;
+    if (!identical(track, currentTrack) || VpnRoute.blocked) return;
+    // The original play Future may fail as well. Only this attempt may
+    // resume after stopping; pause, a new load or a route stop cancels it.
+    final recovery = Object();
+    _cancelOpusWatch();
+    _opusAttempt = recovery;
+    bool current() => identical(recovery, _opusAttempt) &&
+        identical(track, currentTrack) && !VpnRoute.blocked;
+    _opusStatus('play failed', originalError);
     final resumePosition = _logicalPosition(_player.position);
     try {
-      _log.captureOutput(
-        '[Audio] Retrying protected Opus through header-aware range source '
-        'after runtime playback error: ${originalError.runtimeType}',
-      );
+      if (!_canRetryOpus(originalError)) {
+        final failure = _opusFailure(originalError);
+        final paused = pause();
+        onOpusFailure?.call(failure);
+        await paused;
+        return;
+      }
       await _player.stop();
-      await CacheService.resetAudioCachePartial(hash);
-      final source = CachingStreamAudioSource(
-        uri: Uri.parse(track.url),
-        hash: hash,
-        headers: track.playbackHeaders,
-        contentTypeOverride: 'audio/ogg',
-      );
-      VpnRoute.requireOpen();
-      await _player.setAudioSource(source);
-      _headerAwareFallbackTrackId = track.id;
+      if (!current()) return;
+      await _prepareOpusRange(track, track.url, retry: true);
+      if (!current()) return;
 
       final absolutePosition = track.isSegmented
           ? track.toAbsolutePosition(resumePosition)
           : resumePosition;
       if (absolutePosition > Duration.zero) {
         await _player.seek(absolutePosition);
+        if (!current()) return;
       }
 
       VpnRoute.requireOpen();
-      final retryPlayback = _player.play();
-      _updatePlaybackState();
-      unawaited(
-        retryPlayback.catchError((Object error, StackTrace stackTrace) {
-          _log.captureOutput(
-            '[Audio] Header-aware runtime retry failed: ${error.runtimeType}',
-          );
-        }),
-      );
+      await play();
     } catch (error) {
-      _headerAwareFallbackTrackId = null;
-      _log.captureOutput(
-        '[Audio] Header-aware runtime recovery failed: ${error.runtimeType}',
-      );
-    } finally {
-      _headerAwareRecoveryInProgress = false;
+      if (!current()) return;
+      _opusAttempt = null;
+      _opusStatus('recovery failed', error);
+      _opusRange?.retire();
+      onOpusFailure?.call(_opusFailure(error));
+      if (error is TimeoutException) await _player.stop();
     }
   }
 
   Future<void> pause() async {
+    _cancelOpusWatch();
+    _opusAttempt = null;
     _pauseGeneration++;
     await _player.pause();
     _updatePlaybackState();
@@ -1001,6 +1123,8 @@ class AudioPlayerService {
   }
 
   Future<void> stop() async {
+    _cancelOpusWatch();
+    _opusAttempt = null;
     _pauseGeneration++;
     await _player.stop();
     _updatePlaybackState();
@@ -1067,6 +1191,8 @@ class AudioPlayerService {
       await _loadTrack(_queue[_currentIndex]);
       if (pauseGeneration != _pauseGeneration) return;
       await play();
+    } on PlayerInterruptedException {
+      rethrow;
     } catch (_) {
       _currentIndex = previousIndex;
       rethrow;
@@ -1164,31 +1290,45 @@ class AudioPlayerService {
       existingIndex[_queue[i].id] = i;
     }
 
-    bool appended = false;
+    bool changed = false;
     for (final track in tracks) {
-      final existing = existingIndex[track.id];
+      var entry = track;
+      var existing = existingIndex[entry.id];
+      if (existing != null && LocalFileUrl.isLocalFileUrl(track.url) &&
+          track.workId != null && track.hash?.isNotEmpty == true) {
+        // A restored online entry must not win over the file just verified
+        // by Downloads or Favorites. Legacy native tracks lack a source key.
+        final source = track.sourceKey ?? UnifiedSourceKind.asmrOne.id;
+        final queued = _queue[existing];
+        if (queued.workId != track.workId || queued.hash != track.hash ||
+            (queued.sourceKey ?? UnifiedSourceKind.asmrOne.id) != source) {
+          // Disambiguate the queue slot only; retain the logical track ID.
+          entry = track.copyWith(
+            id: 'offline:$source:${track.workId}:${track.id}',
+            sourceTrackId: track.sourceTrackId ?? track.id,
+          );
+          existing = existingIndex[entry.id];
+        }
+        if (existing != null && _queue[existing].url != entry.url) {
+          _queue[existing] = entry;
+          changed = true;
+        }
+      }
       if (existing != null) {
         indexMap[track.id] = existing;
         continue;
       }
 
-      _queue.add(track);
+      _queue.add(entry);
       final newIndex = _queue.length - 1;
-      existingIndex[track.id] = newIndex;
+      existingIndex[entry.id] = newIndex;
       indexMap[track.id] = newIndex;
-      appended = true;
+      changed = true;
     }
 
-    if (appended) {
+    if (changed) {
       _queueController.add(List.from(_queue));
       await persistPlaybackSession();
-    }
-
-    // Ensure we still report indexes for tracks that already existed
-    for (final track in tracks) {
-      indexMap[track.id] ??=
-          existingIndex[track.id] ??
-          _queue.indexWhere((element) => element.id == track.id);
     }
 
     return indexMap;
@@ -1292,6 +1432,8 @@ class AudioPlayerService {
         '[AudioSession] Restored ${_queue.length} tracks at '
         'index=$_currentIndex position=${restoredPosition.inMilliseconds}ms',
       );
+    } on PlayerInterruptedException {
+      return;
     } catch (error) {
       _log.captureOutput('[AudioSession] Failed to restore session: ${error.runtimeType}');
       await clearQueue();
@@ -1478,6 +1620,10 @@ class AudioPlayerService {
 
   // Cleanup
   Future<void> dispose() async {
+    _loadGeneration++;
+    _opusRange?.retire();
+    _cancelOpusWatch();
+    _opusAttempt = null;
     await persistPlaybackPosition();
     _completionCheckTimer?.cancel();
     await _hapticsService.stop();

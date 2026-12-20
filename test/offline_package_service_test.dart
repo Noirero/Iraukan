@@ -19,6 +19,7 @@ import 'package:kikoeru_flutter/src/services/cache_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
 import 'package:kikoeru_flutter/src/services/log_service.dart';
+import 'package:kikoeru_flutter/src/services/offline_local_file_scanner.dart';
 import 'package:kikoeru_flutter/src/services/offline_package_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
@@ -435,6 +436,54 @@ void main() {
     expect((await settled).single.status, _failed);
   });
 
+  test('a completed ASMR.one task cannot play a truncated or in-progress file', () async {
+    final task = _task('native', _done).copyWith(totalBytes: _mp3.length);
+    final file = await File('${downloads.path}/42/${task.fileName}').create(recursive: true);
+    await file.writeAsBytes(_mp3);
+    await restore([task]);
+    expect(await service.getDownloadedFilePath(42, task.hash), file.path);
+    final temp = await File('${file.path}.downloading').create();
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+    await temp.delete();
+    await file.writeAsBytes(_mp3.take(20).toList());
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+  });
+
+  test('Downloads and saved works agree after a cold start and file truncation', () async {
+    final task = _task('native', _done).copyWith(
+      fileName: 'Disc/Track01.wav', totalBytes: 100, downloadedBytes: 100,
+    );
+    final file = await File('${downloads.path}/RJ000042/${task.fileName}').create(recursive: true);
+    await file.writeAsBytes(List.filled(100, 1));
+    await restore([task], ready: false);
+    final dir = await service.getWorkDirectory(42, metadata: service.tasks.single.workMetadata);
+    expect(dir.path, file.parent.parent.path);
+    Future<List<dynamic>> scan() async {
+      final scanner = OfflineLocalFileScanner(fileExists: service.offlineFileCheck(42, dir.path));
+      return (await scanner.scan(fileTree: const [], workDirPath: dir.path)).files;
+    }
+    final row = (await scan()).single['children'].single;
+    expect(row['localPath'], file.path);
+    expect(await service.getDownloadedFilePath(42, task.hash), row['localPath']);
+    await file.writeAsBytes([1]);
+    expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+    expect(await scan(), isEmpty);
+  });
+
+  for (final path in ['a.mp3', './a.mp3']) {
+    test('two sources claiming one local path ($path) cannot prove which track was saved', () async {
+      final native = _task('a', _done);
+      final other = _task('hentai_asmr:42:a', _done).copyWith(fileName: path);
+      final file = await File('${downloads.path}/42/${native.fileName}').create(recursive: true);
+      await file.writeAsBytes(_mp3);
+      await restore([native, other], ready: false);
+      expect(await service.getDownloadedFilePath(42, native.hash), isNull);
+      expect(await service.getDownloadedFilePath(42, other.hash), isNull);
+      expect(await service.offlineFileCheck(42, file.parent.path)(file.path), isFalse);
+      expect(await file.readAsBytes(), _mp3);
+    });
+  }
+
   test('EroVoice rechecks completed byte length before local playback', () async {
     final task = _task(
       'ero_voice:42:rain',
@@ -586,6 +635,21 @@ void main() {
     await service.reloadMetadataFromDisk();
     expect(service.tasks, isEmpty);
     expect(network.requests, isEmpty);
+  });
+
+  test('HentaiASMR MP3 download sends the public referer only to its CDN', () async {
+    network.redirect = 'https://public.test/file.mp3';
+    await restore([_task('hentai_asmr:42:a', _pending,
+        url: 'https://cdn.hentaiasmr.moe/mf/fixture/01.mp3')]);
+    await finish(1);
+    expect(network.requests, hasLength(2));
+    expect(network.requests.first.headers['Referer'], 'https://hentaiasmr.moe/');
+    expect(network.requests.last.headers['Referer'], isNull);
+    for (final request in network.requests) {
+      expect(request.followRedirects, isFalse);
+      expect(request.headers.keys.map((k) => k.toLowerCase()),
+          isNot(anyElement(isIn(['authorization', 'cookie']))));
+    }
   });
 
   test('an extension URL cannot acquire credentials on a session switch', () async {

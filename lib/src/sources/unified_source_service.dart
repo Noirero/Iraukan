@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart';
+
 import '../models/audio_track.dart';
 import '../models/work.dart';
 import '../services/audio_file_url_resolver.dart';
@@ -7,6 +9,7 @@ import '../utils/source_request_headers.dart';
 import 'source_adapter.dart';
 import 'asmr18_source_adapter.dart';
 import 'catalog_pager.dart';
+import 'hentai_asmr_source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 import 'unified_source_preferences.dart';
@@ -27,6 +30,7 @@ class UnifiedSourceService {
     required int pageSize,
     Set<UnifiedSourceKind>? enabledSources,
     Asmr18CatalogCategory asmr18Category = Asmr18CatalogCategory.all,
+    bool useHentaiReader = false,
     bool Function()? shouldRegisterResults,
   }) async {
     final enabled = enabledSources ?? UnifiedSourceKind.values.toSet();
@@ -34,12 +38,16 @@ class UnifiedSourceService {
         adapters.where((adapter) => enabled.contains(adapter.kind)).toList();
     final health = <UnifiedSourceKind, UnifiedSourceHealth>{};
     final pages = <SourceSearchPage>[];
+    final singleArchive = enabled.length == 1 && keyword.trim().isEmpty;
+    var catalogDenied = false;
 
     await Future.wait(
       selected.map((adapter) async {
         try {
           final SourceSearchPage result;
-          if (adapter is Asmr18SourceAdapter) {
+          if (singleArchive && useHentaiReader && adapter is HentaiAsmrSourceAdapter) {
+            result = await adapter.browse(page: page, pageSize: pageSize, feed: 'reader');
+          } else if (adapter is Asmr18SourceAdapter) {
             result = await adapter.searchWithCategory(
               keyword: keyword,
               page: page,
@@ -60,7 +68,8 @@ class UnifiedSourceService {
           health[adapter.kind] = result.isSnapshot || result.isPartial
               ? UnifiedSourceHealth.degraded
               : UnifiedSourceHealth.healthy;
-        } catch (_) {
+        } catch (error) {
+          catalogDenied = singleArchive && error is DioException && error.response?.statusCode == 403;
           health[adapter.kind] = UnifiedSourceHealth.broken;
         }
       }),
@@ -109,6 +118,7 @@ class UnifiedSourceService {
       totalCount: totalCount,
       hasMore: hasMore,
       health: health,
+      catalogDenied: catalogDenied,
     );
   }
 
@@ -116,7 +126,8 @@ class UnifiedSourceService {
   /// when the user actually opens/plays it.
   Future<UnifiedWorkBundle?> hydrateWork(Work work, {UnifiedSourceKind? origin}) async {
     final cached = await UnifiedSourcePreferences.loadBundle(work);
-    if (cached != null) registry.register(cached);
+    // A saved mirror must not replace a permalink from the current catalog.
+    if (cached != null) registry.register(cached, restoring: true);
 
     final reconstructed =
         registry.bundleForWork(work) ?? registry.ensureFromWork(work, origin: origin);
@@ -190,7 +201,12 @@ class UnifiedSourceService {
     bool allowFallback = true,
     String host = '',
     String token = '',
+    HentaiDetailDenied? reader,
+    UnifiedSourceKind? reportFailureFor,
   }) async {
+    if (reader != null && (allowFallback || preferredSource != UnifiedSourceKind.hentaiAsmr)) {
+      throw const FormatException('Reader requires a pinned HentaiASMR detail');
+    }
     final bundle = await hydrateWork(
       work,
       origin: allowFallback ? null : preferredSource,
@@ -216,6 +232,7 @@ class UnifiedSourceService {
     final pinned = !allowFallback ||
         (preferredSource != null && availableForPlayback(bundle, preferredSource));
     Object? lastError;
+    Object? selectedError;
     var attempted = 0;
     ResolvedSourceTracks? resources;
     for (final ref in _orderedRefs(playable, null)) {
@@ -229,7 +246,26 @@ class UnifiedSourceService {
         continue;
       }
       try {
-        final files = await adapter.loadTracks(ref);
+        // Both lists come from one HTML page. A second GET can be denied
+        // even after the provider has already supplied the playable files.
+        if (reader != null && (reader.source != ref || !reader.matches(registry.bundleForWork(work)))) {
+          throw const FormatException('Reader target changed');
+        }
+        final detail = reader != null
+            ? await reader.read()
+            : adapter is HentaiAsmrSourceAdapter ? await adapter.loadDetail(ref) : null;
+        // Explicit download anchors must bypass the MP3 playback heuristic.
+        if (reader != null && detail != null && detail.children?.firstOrNull?.type == 'download') {
+          return ResolvedSourceTracks(
+            source: ref,
+            detail: detail.copyWith(id: work.id),
+            files: [for (final file in detail.children!) file.toJson()],
+            usedFallback: false,
+          );
+        }
+        final files = detail == null
+            ? await adapter.loadTracks(ref)
+            : HentaiAsmrSourceAdapter.trackFiles(detail.children ?? const []);
         final usedFallback = attempted > 1 ||
             (preferredSource != null && ref.source != preferredSource);
         final indices = Map<Map, int>.identity();
@@ -253,6 +289,7 @@ class UnifiedSourceService {
         }
         return ResolvedSourceTracks(
           source: ref,
+          detail: detail?.copyWith(id: work.id),
           files: files,
           usedFallback: usedFallback,
           tracks: tracks,
@@ -260,12 +297,14 @@ class UnifiedSourceService {
         );
       } catch (error) {
         lastError = error;
+        // A later mirror failure must not erase the visible source's 403.
+        if (ref.source == reportFailureFor) selectedError = error;
       }
     }
     throw SourcePlaybackUnavailableException(
       sources: availableSourceKinds,
       unsupportedOnly: false,
-      lastError: lastError,
+      lastError: reportFailureFor == null ? lastError : selectedError,
       resources: resources,
     );
   }
