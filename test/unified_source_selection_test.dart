@@ -129,6 +129,7 @@ class Backend extends Fake implements AudioPlayerService {
 class _Playback extends StateNotifier<AudioPlayerState>
     implements AudioPlayerController {
   _Playback() : super(const AudioPlayerState());
+  OpusFailure? failure;
   @override
   AudioTrack? currentTrack;
   Duration? position;
@@ -142,6 +143,7 @@ class _Playback extends StateNotifier<AudioPlayerState>
   }) async {
     currentTrack = tracks[startIndex];
     mode = playlistMode;
+    if (failure case final error?) throw error;
   }
 
   @override
@@ -485,6 +487,22 @@ void main() {
       findsNothing,
     );
     expect(find.byTooltip('Unduh file'), findsNothing);
+  });
+
+  testWidgets('ASMR Hentai explains a rejected audio request and allows reselection', (t) async {
+    detailSources([netRef]);
+    final player = _Playback()..failure = OpusFailure.http;
+    await show(t, work, adapter: AsmrHentaiNetSourceAdapter(dio: netClient()), playback: player);
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('Putar Dusk'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Server menolak permintaan audio.'), findsOneWidget);
+    expect(find.textContaining('Pilih ulang trek'), findsOneWidget);
+    player.failure = null;
+    player.currentTrack = null;
+    await t.tap(find.byTooltip('Putar Dusk'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.sourceKey, 'asmr_hentai_net');
   });
 
   testWidgets('ASMR Hentai ignores catalog flags, preferences and empty transcripts', (t) async {

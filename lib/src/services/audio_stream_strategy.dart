@@ -1,4 +1,6 @@
 import '../models/audio_track.dart';
+import '../sources/unified_source_models.dart';
+import '../utils/source_request_headers.dart';
 
 /// Chooses whether a remote track is safe to expose through the byte-stream
 /// cache wrapper. Adaptive HLS and the newer external Unified Sources must be
@@ -19,7 +21,8 @@ class AudioStreamStrategy {
 
     final uri = Uri.tryParse(track.url);
     final path = uri?.path.toLowerCase() ?? '';
-    return path.endsWith('.opus') &&
+    return playerSourceFor(uri) == UnifiedSourceKind.asmrHentaiNet &&
+        path.endsWith('.opus') &&
         track.playbackHeaders.keys.any(
           (key) => key.toLowerCase() == 'referer',
         );

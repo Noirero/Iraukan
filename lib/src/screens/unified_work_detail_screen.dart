@@ -19,6 +19,7 @@ import '../providers/recommendation_provider.dart';
 import '../providers/subtitle_controller_provider.dart';
 import '../providers/work_detail_display_provider.dart';
 import '../services/audio_file_url_resolver.dart';
+import '../services/audio_player_service.dart' show OpusFailure;
 import '../services/history_database.dart';
 import '../services/source_subtitle_service.dart';
 import '../services/track_playback_progress_store.dart';
@@ -513,6 +514,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           _store.identityFor(active) == _store.identityFor(tracks[index])) {
         await player.seek(resume);
       }
+    } on OpusFailure catch (failure) {
+      if (current()) _message(opusFailureMessage(failure, _id));
     } catch (_) {
       if (current()) {
         _message(_text('Audio gagal diputar. Coba lagi.', 'Playback failed. Try again.'));

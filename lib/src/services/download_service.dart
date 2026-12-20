@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../models/download_task.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_icon_utils.dart';
+import '../utils/source_request_headers.dart';
 import 'audio_file_url_resolver.dart';
 import 'cache_service.dart';
 import 'storage_service.dart';
@@ -231,7 +232,9 @@ class DownloadService {
           uri.toString(),
           path,
           options: Options(
-            headers: uri.origin == source.origin ? headers : null,
+            headers: publicFile
+                ? (redirects == 0 ? hentaiAsmrMediaHeaders(uri) : null)
+                : (uri.origin == source.origin ? headers : null),
             followRedirects: false,
             receiveDataWhenStatusError: false,
           ),

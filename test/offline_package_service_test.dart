@@ -588,6 +588,21 @@ void main() {
     expect(network.requests, isEmpty);
   });
 
+  test('HentaiASMR MP3 download sends the public referer only to its CDN', () async {
+    network.redirect = 'https://public.test/file.mp3';
+    await restore([_task('hentai_asmr:42:a', _pending,
+        url: 'https://cdn.hentaiasmr.moe/mf/fixture/01.mp3')]);
+    await finish(1);
+    expect(network.requests, hasLength(2));
+    expect(network.requests.first.headers['Referer'], 'https://hentaiasmr.moe/');
+    expect(network.requests.last.headers['Referer'], isNull);
+    for (final request in network.requests) {
+      expect(request.followRedirects, isFalse);
+      expect(request.headers.keys.map((k) => k.toLowerCase()),
+          isNot(anyElement(isIn(['authorization', 'cookie']))));
+    }
+  });
+
   test('an extension URL cannot acquire credentials on a session switch', () async {
     await StorageService.setString('server_cookie', 'test=private-fixture');
     service.updateSession(host: 'https://cdn.test', token: 'session-fixture');

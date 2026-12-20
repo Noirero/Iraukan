@@ -18,7 +18,12 @@ class PlaybackRequest {
     uri = Uri.parse(initialUrl).removeFragment();
     _visited.add(uri);
     _checkCredentials(uri);
-    if (uri.origin == _server?.origin) {
+    final media = hentaiAsmrMediaHeaders(uri);
+    if (media != null) {
+      headers
+        ..clear()
+        ..addAll(media);
+    } else if (uri.origin == _server?.origin) {
       headers.addAll(StorageService.serverCookieHeaders);
     }
   }
@@ -72,6 +77,9 @@ class PlaybackRequest {
           !_visited.add(next) ||
           (uri.scheme == 'https' && next.scheme != 'https')) {
         throw invalid;
+      }
+      if (hentaiAsmrMediaHeaders(uri) != null && hentaiAsmrMediaHeaders(next) == null) {
+        headers.removeWhere((name, _) => name.toLowerCase() == 'referer');
       }
       if (next.origin != uri.origin) {
         final provider = playerSourceFor(uri);

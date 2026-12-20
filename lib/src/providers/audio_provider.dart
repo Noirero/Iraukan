@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/material.dart' show Localizations, SnackBar, Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -11,15 +12,35 @@ import '../models/work.dart';
 import '../services/audio_player_service.dart';
 import '../services/log_service.dart';
 import '../services/playback_history_service.dart';
+import '../utils/global_keys.dart';
 import 'settings_provider.dart';
 import 'history_provider.dart';
 import 'auth_provider.dart' show kikoeruApiServiceProvider;
 
 final _log = LogService.instance;
 
+String opusFailureMessage(OpusFailure failure, bool id) {
+  final reason = switch (failure) {
+    OpusFailure.vpn => id ? 'Rute VPN tertutup. Periksa VPN.' : 'VPN route blocked. Check the VPN.',
+    OpusFailure.http => id ? 'Server menolak permintaan audio.' : 'The server rejected the audio request.',
+    OpusFailure.timeout => id ? 'Audio terlalu lama dimuat.' : 'Audio loading timed out.',
+    OpusFailure.renderer => id ? 'Pemutar Android gagal memproses audio.' : 'Android could not render the audio.',
+    OpusFailure.playback => id ? 'Audio gagal diputar.' : 'Audio playback failed.',
+  };
+  return '$reason ${id ? 'Pilih ulang trek untuk mencoba lagi.' : 'Select the track again to retry.'}';
+}
+
 // Audio Player Service Provider
 final audioPlayerServiceProvider = Provider<AudioPlayerService>((ref) {
   final service = AudioPlayerService.instance;
+  // A post-prepare error can arrive after the detail screen has closed.
+  service.onOpusFailure = (failure) {
+    final messenger = rootScaffoldMessengerKey.currentState;
+    if (messenger == null) return;
+    final id = Localizations.localeOf(messenger.context).languageCode == 'id';
+    messenger.showSnackBar(SnackBar(content: Text(opusFailureMessage(failure, id))));
+  };
+  ref.onDispose(() => service.onOpusFailure = null);
   return service;
 });
 
