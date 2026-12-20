@@ -201,7 +201,11 @@ class UnifiedSourceService {
     bool allowFallback = true,
     String host = '',
     String token = '',
+    HentaiDetailDenied? reader,
   }) async {
+    if (reader != null && (allowFallback || preferredSource != UnifiedSourceKind.hentaiAsmr)) {
+      throw const FormatException('Reader requires a pinned HentaiASMR detail');
+    }
     final bundle = await hydrateWork(
       work,
       origin: allowFallback ? null : preferredSource,
@@ -242,9 +246,14 @@ class UnifiedSourceService {
       try {
         // Both lists come from one HTML page. A second GET can be denied
         // even after the provider has already supplied the playable files.
-        final detail = adapter is HentaiAsmrSourceAdapter
-            ? await adapter.loadDetail(ref)
-            : null;
+        if (reader != null && (reader.source != ref ||
+            SourceHtmlParser.canonicalMatchKey(bundle.canonicalKey) !=
+                SourceHtmlParser.canonicalMatchKey(ref.detailUrl))) {
+          throw const FormatException('Reader target changed');
+        }
+        final detail = reader != null
+            ? await reader.read()
+            : adapter is HentaiAsmrSourceAdapter ? await adapter.loadDetail(ref) : null;
         final files = detail == null
             ? await adapter.loadTracks(ref)
             : HentaiAsmrSourceAdapter.trackFiles(detail.children ?? const []);

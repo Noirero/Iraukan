@@ -94,6 +94,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   StreamSubscription<ConnectivityResult>? _connectivity;
   bool _localOnly = false;
   String? _directFailure;
+  HentaiDetailDenied? _reader;
   final _resources = GlobalKey();
   late final AppLifecycleListener _lifecycle;
   List<AudioTrack> get _tracks => _resolved?.tracks ?? const [];
@@ -160,6 +161,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
 
   @override
   void dispose() {
+    _reader?.cancel();
     VpnController.instance.removeListener(_checkRoute);
     _connectivity?.cancel();
     _lifecycle.dispose();
@@ -168,6 +170,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   }
 
   void _switchTo(UnifiedSourceRef? source) {
+    _reader?.cancel();
+    _reader = null;
     _offlineSubscription?.close();
     _offlineSubscription = null;
     _downloadList = null;
@@ -266,6 +270,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
 
   Future<void> _loadContent({UnifiedSourceKind? filesOnly}) async {
     if (_restoring) return _restorePreferenceAndLoad();
+    _reader?.cancel();
+    _reader = null;
     final generation = ++_generation;
     final bundle = _bundle;
     if (bundle == null || bundle.sources.isEmpty) {
@@ -378,11 +384,23 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     }
   }
 
+  Future<void> _readPublicDetail(HentaiDetailDenied offer) async {
+    if (_reader != offer || _loadingTracks || _source != offer.source) return;
+    final generation = ++_generation;
+    setState(() {
+      _trackError = false;
+      _directFailure = null;
+      _loadingTracks = _loadingDetail = true;
+    });
+    await _loadFiles(generation, offer.source, offer.source.source, reader: offer);
+  }
+
   Future<void> _loadFiles(
     int generation,
     UnifiedSourceRef target,
-    UnifiedSourceKind? manual,
-  ) async {
+    UnifiedSourceKind? manual, {
+    HentaiDetailDenied? reader,
+  }) async {
     final service = ref.read(unifiedSourceServiceProvider);
     ResolvedSourceTracks? result;
     Object? failure;
@@ -404,6 +422,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           widget.work,
           preferredSource: manual,
           allowFallback: manual == null,
+          reader: reader,
           host: auth.host ?? '',
           token: auth.token ?? '',
         );
@@ -412,7 +431,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       failure = error.lastError;
       // Keep real bonus files even if no audio URL survived validation.
       if (_resolved == null) result = error.resources;
-    } catch (_) {
+    } catch (error) {
+      if (reader != null) failure = error;
       // Keep the current source's last readable tree on a failed refresh.
     }
     if (!_active(generation)) return;
@@ -442,10 +462,14 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       }
       if (direct) {
         _loadingDetail = false;
+        _reader = null;
         if (result?.detail != null) _detail = result!.detail;
         if (_trackError && (manual != null || _bundle?.playableSources.length == 1)) {
           _resolved = null;
-          _directFailure = _directMessage(failure);
+          if (reader == null && failure is HentaiDetailDenied && failure.source == target) {
+            _reader = failure;
+          }
+          _directFailure = _directMessage(failure, reader: reader != null);
         }
       }
     });
@@ -455,12 +479,29 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     ]);
   }
 
-  String _directMessage(Object? error) {
+  String _directMessage(Object? error, {required bool reader}) {
     final status = error is DioException ? error.response?.statusCode : null;
-    final reason = switch (error) {
-      DioException() when status == 403 => _text(
-        'HentaiASMR menolak akses langsung (HTTP 403). Jina hanya untuk katalog.',
-        'HentaiASMR denied direct access (HTTP 403). Jina only reads the catalog.',
+    final reason = reader ? switch (error) {
+      DioException() when status != null => _text(
+        'Jina gagal memuat detail HentaiASMR (HTTP $status).',
+        'Jina could not load HentaiASMR details (HTTP $status).',
+      ),
+      HentaiAsmrChallenge() => _text(
+        'Jina menampilkan halaman verifikasi atau login.',
+        'Jina returned a verification or login page.',
+      ),
+      FormatException() => _text(
+        'Detail atau daftar audio dari Jina tidak dapat diverifikasi.',
+        'The details or audio list from Jina could not be verified.',
+      ),
+      _ => _text(
+        'Koneksi ke Jina gagal. Periksa jaringan dan VPN.',
+        'Could not connect to Jina. Check the network and VPN.',
+      ),
+    } : switch (error) {
+      _ when error is HentaiDetailDenied || status == 403 => _text(
+        'HentaiASMR menolak akses langsung (HTTP 403).',
+        'HentaiASMR denied direct access (HTTP 403).',
       ),
       DioException() when status != null && status >= 300 && status < 400 => _text(
         'Pengalihan detail HentaiASMR diblokir (HTTP $status).',
@@ -1018,6 +1059,16 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                           'No playable audio from ${manual.label}. Retry or choose another source.',
                         ),
                 ),
+              if (_reader case final offer? when _trackError) ...[
+                Text(_text(
+                  'Jina adalah pembaca publik pihak ketiga. Hanya alamat detail publik karya ini yang dikirim ke Jina.',
+                  'Jina is a third-party public reader. Only the public address of this work’s detail page is sent to Jina.',
+                )),
+                OutlinedButton(
+                  onPressed: () => _readPublicDetail(offer),
+                  child: Text(_text('Coba pembaca publik (Jina)', 'Try public reader (Jina)')),
+                ),
+              ],
               if (_trackError || _detailError || unreadable)
                 TextButton.icon(
                   onPressed: _refresh,

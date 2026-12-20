@@ -53,6 +53,24 @@ const second = UnifiedSourceKind.japaneseAsmr;
 const work = Work(id: 123456, title: 'Work A', sourceId: 'RJ123456');
 const other = Work(id: 654321, title: 'Work B', sourceId: 'RJ654321');
 const host = 'https://api.invalid';
+
+class _DetailHttp implements HttpClientAdapter {
+  final requests = <RequestOptions>[];
+  Future<ResponseBody> Function()? reader;
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? body, Future<void>? cancelFuture) async {
+    requests.add(options);
+    if (options.uri.host != 'r.jina.ai') return ResponseBody.fromString('Denied', 403);
+    if (reader != null) return reader!();
+    return ResponseBody.fromString(readerDetail, 200, headers: {
+      'content-type': ['text/plain; charset=utf-8'],
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
 List<dynamic> audio(String title) => [
   {
     'type': 'audio',
@@ -374,6 +392,147 @@ void main() {
     registry.register(UnifiedWorkBundle(work: work, canonicalKey: 'id:RJ123456', sources: sources));
   }
 
+  Future<_DetailHttp> deniedDetail(WidgetTester t, {bool english = false, _Playback? player}) async {
+    const target = Work(id: 1790699, title: 'Fixture', sourceId: 'RJ01790699');
+    registry.clear();
+    registry.register(const UnifiedWorkBundle(
+      work: target,
+      canonicalKey: 'id:RJ1790699',
+      sources: [
+        readerRef,
+        UnifiedSourceRef(source: second, localId: 'fixture', canonicalId: 'RJ01790699',
+          detailUrl: 'https://example.invalid/fixture'),
+      ],
+    ));
+    final http = _DetailHttp();
+    await show(t, target, adapter: HentaiAsmrSourceAdapter(dio: Dio()..httpClientAdapter = http),
+        english: english, playback: player);
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+    expect(http.requests.any((r) => r.uri.host == 'r.jina.ai'), isFalse);
+    http.requests.clear();
+    await choose(t, readerRef.source.label);
+    await t.pumpAndSettle();
+    expect(find.textContaining(english ? 'denied direct access (HTTP 403)' :
+        'HentaiASMR menolak akses langsung (HTTP 403)'), findsOneWidget);
+    expect(find.text('track JapaneseASMR'), findsNothing);
+    expect(http.requests.single.uri.origin, HentaiAsmrSourceAdapter.baseUrl);
+    expect(http.requests.single.followRedirects, isFalse);
+    expect(find.text(english ? 'Retry' : 'Coba lagi'), findsOneWidget);
+    return http;
+  }
+
+  const tryReader = 'Coba pembaca publik (Jina)';
+  testWidgets('RJ01790699 direct 403 offers a manual public detail reader', (t) async {
+    final player = _Playback();
+    final http = await deniedDetail(t, player: player);
+    expect(find.text(tryReader), findsOneWidget);
+    expect(find.textContaining('pihak ketiga'), findsOneWidget);
+    await t.tap(find.text(tryReader));
+    await t.tap(find.text(tryReader));
+    await t.pumpAndSettle();
+    expect(find.text('Putar semua (8)'), findsOneWidget);
+    expect(find.text(tryReader), findsNothing);
+    final files = t.widget<UnifiedResourceFiles>(find.byType(UnifiedResourceFiles)).files;
+    expect(files.resolved.source, readerRef);
+    expect(files.resolved.usedFallback, isFalse);
+    expect(files.downloads, hasLength(8));
+    for (var n = 1; n <= 8; n++) {
+      final track = files.resolved.tracks[n - 1];
+      expect(track.title, 'Track $n');
+      expect(track.url, readerMedia(n));
+      expect(track.hash, '${readerRef.source.id}:${readerRef.localId}:${n - 1}');
+      expect(files.downloads[track.hash]?.url, track.url);
+      expect(files.downloads[track.hash]?.path, '$n.mp3');
+    }
+    await t.tap(find.byTooltip('Putar Track 2'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.sourceKey, readerRef.source.id);
+    expect(player.currentTrack?.url, readerMedia(2));
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), readerRef.source);
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pumpAndSettle();
+    expect(find.text(tryReader), findsOneWidget);
+    expect(find.textContaining('Putar semua'), findsNothing);
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai', 'hentaiasmr.moe']);
+    expect(b.calls, 1);
+  });
+
+  testWidgets('Jina refusal stays manual and retry returns to direct', (t) async {
+    final http = await deniedDetail(t, english: true);
+    http.reader = () async => ResponseBody.fromString('private response', 401);
+    expect(find.textContaining('third-party'), findsOneWidget);
+    await t.tap(find.text('Try public reader (Jina)'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Jina'), findsOneWidget);
+    expect(find.textContaining('HTTP 401'), findsOneWidget);
+    expect(find.textContaining('private response'), findsNothing);
+    expect(find.text('track JapaneseASMR'), findsNothing);
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai', 'hentaiasmr.moe']);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), readerRef.source);
+  });
+
+  testWidgets('a late Jina detail cannot replace a newer manual source', (t) async {
+    final http = await deniedDetail(t);
+    final pending = Completer<ResponseBody>();
+    http.reader = () => pending.future;
+    await t.tap(find.text(tryReader));
+    await t.pump(Duration.zero); // Run Dio's queued request interceptor.
+    expect(http.requests.last.uri.host, 'r.jina.ai');
+    await choose(t, second.label);
+    expect(http.requests.last.cancelToken?.isCancelled, isTrue);
+    pending.complete(ResponseBody.fromString(readerDetail, 200, headers: {
+      'content-type': ['text/plain'],
+    }));
+    await t.pumpAndSettle();
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+    expect(find.text('Track 1'), findsNothing);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), second);
+  });
+
+  testWidgets('Jina times out without retrying or falling back to a mirror', (t) async {
+    final http = await deniedDetail(t);
+    final pending = Completer<ResponseBody>();
+    http.reader = () => pending.future;
+    await t.tap(find.text(tryReader));
+    await t.pump(Duration.zero);
+    await t.pump(const Duration(seconds: 31));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Koneksi ke Jina gagal'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsOneWidget);
+    expect(http.requests.last.cancelToken?.isCancelled, isTrue);
+    expect(http.requests.map((r) => r.uri.host), ['hentaiasmr.moe', 'r.jina.ai']);
+    expect(b.calls, 1);
+    pending.complete(ResponseBody.fromString('', 401));
+    await t.pumpAndSettle();
+    expect(find.textContaining('HTTP 401'), findsNothing);
+  });
+
+  testWidgets('a late direct denial cannot offer Jina for a different source', (t) async {
+    detailSources(const [
+      UnifiedSourceRef(source: UnifiedSourceKind.hentaiAsmr, localId: 'RJ123456',
+          canonicalId: 'RJ123456', detailUrl: 'https://hentaiasmr.moe/rj123456.html'),
+      japaneseRef,
+    ]);
+    final request = Completer<void>();
+    var requested = false;
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (r, h) async {
+      requested = true;
+      await request.future;
+      final denial = Response<String>(requestOptions: r, statusCode: 403);
+      h.reject(DioException.badResponse(statusCode: 403, requestOptions: r, response: denial));
+    }));
+    await show(t, work, adapter: HentaiAsmrSourceAdapter(dio: dio), history: readerRef.source);
+    expect(requested, isTrue);
+    await choose(t, second.label);
+    request.complete();
+    await t.pumpAndSettle();
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+    expect(find.textContaining('HTTP 403'), findsNothing);
+    expect(find.text(tryReader), findsNothing);
+  });
+
   testWidgets('HentaiASMR manual detail reports denial, rejects challenges and retries directly', (t) async {
     const kind = UnifiedSourceKind.hentaiAsmr;
     registry.clear();
@@ -404,11 +563,13 @@ void main() {
     await t.tap(find.text('Coba lagi'));
     await t.pumpAndSettle();
     expect(find.textContaining('HTTP 302'), findsOneWidget);
+    expect(find.text(tryReader), findsNothing);
     status = 200;
     html = '<title>Just a moment...</title><audio src="/challenge.mp3"></audio>';
     await t.tap(find.text('Coba lagi'));
     await t.pumpAndSettle();
     expect(find.textContaining('verifikasi'), findsOneWidget);
+    expect(find.text(tryReader), findsNothing);
     expect(find.textContaining('Putar semua'), findsNothing);
     html = '<h1>RJ123456</h1>${List.generate(8, (i) =>
         '<audio src="https://cdn.hentaiasmr.moe/mf/$i.mp3"></audio>').join()}';

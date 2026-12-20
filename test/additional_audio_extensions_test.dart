@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show SocketException;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -10,6 +11,7 @@ import 'package:kikoeru_flutter/src/extensions/japanese_asmr_audio_extension.dar
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
+import 'package:kikoeru_flutter/src/services/vpn_route.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
@@ -1467,6 +1469,137 @@ void main() {
           unorderedEquals(['user-agent', 'accept', 'x-return-format']));
       expect(request.headers['X-Return-Format'], 'html');
     }
+  });
+
+  group('HentaiASMR public detail', () {
+    const origin = HentaiAsmrSourceAdapter.baseUrl;
+    late _ArchiveHttp http;
+    late HentaiAsmrSourceAdapter adapter;
+    late ResponseBody reply;
+
+    ResponseBody page(String body) => ResponseBody.fromString(body, 200, headers: {
+      'content-type': ['text/plain; charset=utf-8'],
+    });
+
+    setUp(() {
+      reply = page(readerDetail);
+      http = _ArchiveHttp((uri) => uri.host == 'r.jina.ai' ? reply : ResponseBody.fromString('', 403));
+      final dio = Dio(BaseOptions(headers: {'Cookie': 'fixture', 'Authorization': 'fixture'}))
+        ..httpClientAdapter = http
+        ..interceptors.add(InterceptorsWrapper(onRequest: (r, h) {
+          r.headers['X-Provider-Only'] = 'fixture';
+          h.next(r);
+        }));
+      adapter = HentaiAsmrSourceAdapter(dio: dio);
+    });
+
+    Future<HentaiDetailDenied> offer() async {
+      try {
+        await adapter.loadDetail(readerRef);
+        fail('Expected a manual offer');
+      } on HentaiDetailDenied catch (value) {
+        return value;
+      }
+    }
+
+    test('only the denied permalink can be sent once, without account or provider headers', () async {
+      await expectLater(adapter.search(keyword: 'fixture', page: 1, pageSize: 1), throwsA(isA<DioException>()));
+      await expectLater(adapter.loadTracks(readerRef), throwsA(isA<DioException>()));
+      final denied = await offer();
+      expect(http.requests.map((r) => r.uri.origin), [origin, origin, origin]);
+      final work = await denied.read();
+      expect(work.sourceUrl, readerRef.detailUrl);
+      expect(work.sourceId, readerRef.canonicalId);
+      expect(work.images, isNull);
+      expect(work.children, hasLength(8));
+      await expectLater(denied.read(), throwsFormatException);
+      expect(http.requests, hasLength(4));
+      final request = http.requests.last;
+      expect(request.method, 'GET');
+      expect(request.uri.toString(), 'https://r.jina.ai/${readerRef.detailUrl}');
+      expect(request.followRedirects, isFalse);
+      expect(request.data, isNull);
+      expect(request.headers, {
+        'User-Agent': 'Hiraukan/3.8 UnifiedSources',
+        'Accept': 'text/plain',
+        'X-Respond-With': 'html',
+        'X-Respond-Timing': 'html',
+      });
+    });
+
+    test('no offer for private, ambiguous, login, search or non-detail links', () async {
+      for (final url in [
+        'http://hentaiasmr.moe/rj01790699.html',
+        'https://hentaiasmr.moe.invalid/rj01790699.html',
+        'https://user:password@hentaiasmr.moe/rj01790699.html',
+        '$origin/?s=RJ01790699', '$origin/wp-login.php', '$origin/account/rj01790699.html',
+        '$origin/rj01790699.html?token=private', '$origin/rj01790699.html#private',
+        '$origin/rj01790699-%3Fauth%3Dsecret.html', '$origin/rj01790699-%2Faccount.html',
+        '$origin/account/../rj01790699.html', '$origin/rj01790699%2F',
+        '$origin/rj999999.html', '$origin/rj01790699-rj999999.html', '$origin/rj01790699.mp3',
+      ]) {
+        await expectLater(adapter.loadDetail(readerRef.copyWith(detailUrl: url)),
+            throwsA(anyOf(isA<DioException>(), isA<FormatException>())));
+      }
+      expect(http.requests.every((r) => r.uri.origin == origin), isTrue);
+    });
+
+    test('VPN closed and stale offers fail before the reader transport', () async {
+      final canceled = await offer();
+      canceled.cancel();
+      await expectLater(canceled.read(), throwsFormatException);
+      final denied = await offer();
+      final previous = VpnRoute.blocked;
+      addTearDown(() => VpnRoute.blocked = previous);
+      VpnRoute.blocked = true;
+      await expectLater(denied.read(), throwsA(isA<SocketException>()));
+      expect(http.requests.map((r) => r.uri.origin), [origin, origin]);
+    });
+
+    test('rejects redirects, denial, wrong MIME and oversized streamed responses', () async {
+      for (final invalid in [
+        ResponseBody.fromString(readerDetail, 302, headers: {'location': ['https://other.invalid']}),
+        ResponseBody.fromString(readerDetail, 403),
+        ResponseBody.fromString(readerDetail, 429),
+        ResponseBody.fromString(readerDetail, 200, headers: {'content-type': ['application/json']}),
+        ResponseBody(Stream.fromIterable([Uint8List(1024 * 1024), Uint8List(1)]), 200,
+            headers: {'content-type': ['text/plain']}),
+      ]) {
+        reply = invalid;
+        await expectLater((await offer()).read(), throwsA(anyOf(isA<DioException>(), isA<FormatException>())));
+      }
+      expect(http.requests, hasLength(10));
+      expect(http.requests.every((r) => !r.followRedirects), isTrue);
+    });
+
+    test('rejects challenges, mixed identities and partial or unsafe player data', () async {
+      for (final body in [
+        '', '<title>Just a moment...</title>', '<h1>Login</h1>$readerDetail',
+        '$readerDetail<script src="/cdn-cgi/challenge-platform/check"></script>',
+        'URL Source: https://other.invalid/\n$readerDetail',
+        readerDetail.replaceFirst('<h1>Rain', '<h1><a href="/rj999999.html">Rain</a>'),
+        readerDetail.replaceFirst(readerRef.detailUrl, '$origin/rj01790699-other.html'),
+        readerDetail.replaceFirst('Rain', 'RJ999999'), readerDetail.replaceFirst('post-123456', 'post-654321'),
+        '$readerDetail<script>playlist.push({});</script>',
+        readerDetail.replaceFirst('Track 4', 'Track 5'),
+        readerDetail.replaceFirst(readerMedia(3), readerMedia(4)),
+        readerDetail.replaceFirst(readerMedia(3), ''),
+        readerDetail.replaceFirst(readerMedia(3), '${readerMedia(3)}?auth=secret'),
+        readerDetail.replaceFirst('https://cdn.', 'http://cdn.'),
+        readerDetail.replaceFirst('cdn.hentaiasmr.moe', 'other.invalid'),
+        readerDetail.replaceFirst('/mf/123456/', '/mf/765432/'),
+        readerDetail.replaceFirst('jwplayer(', 'other('),
+        readerDetail.replaceFirst('postid-123456', 'postid-123456 postid-654321'),
+        readerDetail.replaceFirst('postid-123456', 'postid-123456 login-action-login'),
+        readerDetail.replaceFirst('playlist: playlist', 'playlist: playlist.slice(1)'),
+        readerDetail.replaceFirst('playlist.push', 'playlist .push({}); playlist.push'),
+        '${'<div>' * 9000}$readerDetail',
+      ]) {
+        reply = page(body);
+        await expectLater((await offer()).read().then<void>((_) {}),
+            throwsA(anyOf(isA<FormatException>(), isA<HentaiAsmrChallenge>())));
+      }
+    });
   });
 
   test('HentaiASMR page two and search resolve the same direct RJ01790699 detail', () async {

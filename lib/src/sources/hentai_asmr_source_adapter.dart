@@ -1,12 +1,20 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:dio/dio.dart';
+import 'package:html/parser.dart' as html;
 
 import '../models/work.dart';
 import '../services/log_service.dart';
+import '../services/vpn_route.dart';
 import 'catalog_pager.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+
+part 'hentai_asmr_detail_reader.dart';
 
 class HentaiAsmrChallenge implements Exception {}
 
@@ -79,8 +87,7 @@ class HentaiAsmrSourceAdapter
     );
   }
 
-  // Only a numbered public archive can go to the reader. Never forward a
-  // search, detail URL, provider defaults, or credentials to another origin.
+  // The catalog reader takes a page number only. Detail consent is separate.
   Future<String> _readArchive(int page) async {
     final url = _catalogUrl('', page);
     final response = await _dio.fetch<String>(RequestOptions(
@@ -370,7 +377,13 @@ class HentaiAsmrSourceAdapter
 
   @override
   Future<Work> loadDetail(UnifiedSourceRef ref) async {
-    final (base, html) = await _page(ref);
+    final (base, html) = await _page(ref).onError<DioException>((error, _) {
+      if (error.response?.statusCode == 403 &&
+          HentaiDetailDenied._eligible(ref, error.requestOptions.uri)) {
+        throw HentaiDetailDenied._(ref, this);
+      }
+      throw error;
+    });
     final rawTitle = SourceHtmlParser.extractTitle(html) ?? ref.title ?? ref.localId;
     final canonical = ref.canonicalId ?? SourceHtmlParser.extractCanonicalId('$rawTitle $html');
     final title = _cleanDetailTitle(rawTitle, canonical);

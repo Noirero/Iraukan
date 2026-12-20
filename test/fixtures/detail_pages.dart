@@ -2,6 +2,32 @@ import 'package:dio/dio.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 
+const readerRef = UnifiedSourceRef(
+  source: UnifiedSourceKind.hentaiAsmr,
+  localId: 'RJ01790699',
+  canonicalId: 'RJ01790699',
+  detailUrl: 'https://hentaiasmr.moe/rj01790699-%E9%9B%A8.html',
+);
+
+// Synthetic post ID and media. The provider repeats the same RJ in both
+// document titles and embeds the player in the main article.
+String readerMedia(int n) => 'https://cdn.hentaiasmr.moe/mf/123456/$n.mp3';
+final readerDetail = '''
+<html><head><title>[RJ01790699] RJ01790699 Rain - HentaiASMR</title>
+<link rel="canonical" href="${readerRef.detailUrl}">
+<meta property="og:url" content="${readerRef.detailUrl}">
+</head><body class="single postid-123456">
+<article id="post-123456">
+<html><head><title>RJ01790699 RJ01790699 Rain</title></head><body>
+<script>
+const playlist = [];
+const trackListContainer = document.getElementById("tracks");
+${[for (var n = 1; n <= 8; n++) 'playlist.push({file: "${readerMedia(n)}", image: "https://example.invalid/cover", title: "Track $n"});'].join('\n')}
+jwplayer("player").setup({playlist: playlist});
+</script></body></html>
+<h1>Rain</h1></article><article><a href="/rj999999.html">Related</a></article>
+</body></html>''';
+
 // Synthetic pages using the same audio links and timestamp anchors as the
 // parser fixtures. Neither page is a capture of a particular provider work.
 const eroRef = UnifiedSourceRef(
