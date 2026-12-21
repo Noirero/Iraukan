@@ -589,22 +589,31 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                 if (!EroVoiceSourceAdapter.downloadPage(url)) return const SizedBox.shrink();
                 final shared = (files.pageCounts[url] ?? 0) > 1;
                 final theme = Theme.of(context);
+                final subtitle = '${_textFor("Halaman iklan", "Ad page")} · ${Uri.parse(url).host}';
+                final sharedLabel = _textFor('Tautan yang sama', 'Shared link');
+                void openHost() => Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => EroVoiceBrowser(work: origin.work, queue: origin.queue, url: url),
+                ));
                 return Card.outlined(
                   clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                      builder: (_) => EroVoiceBrowser(work: origin.work, queue: origin.queue, url: url),
-                    )),
-                    child: Padding(padding: const EdgeInsets.all(16), child: Row(children: [
-                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        Text(original, style: theme.textTheme.titleMedium),
-                        Text('${_textFor("Halaman iklan", "Ad page")} · ${Uri.parse(url).host}',
-                            style: theme.textTheme.bodySmall),
-                        if (shared) Text(_textFor('Tautan yang sama', 'Shared link'),
-                            style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary)),
+                  child: Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    onTap: openHost,
+                    label: [original, subtitle, if (shared) sharedLabel].join(', '),
+                    child: InkWell(
+                      onTap: openHost,
+                      child: Padding(padding: const EdgeInsets.all(16), child: Row(children: [
+                        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text(original, style: theme.textTheme.titleLarge),
+                          Text(subtitle, style: theme.textTheme.bodySmall),
+                          if (shared) Text(sharedLabel,
+                              style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary)),
+                        ])),
+                        const SizedBox(width: 8),
+                        Icon(Icons.arrow_outward, color: theme.colorScheme.primary),
                       ])),
-                      Icon(Icons.arrow_outward, color: theme.colorScheme.primary),
-                    ])),
+                    ),
                   ),
                 );
               }

@@ -1983,6 +1983,32 @@ void main() {
     expect(find.text('Pilih file hasil unduhan'), findsOneWidget);
   });
 
+  testWidgets('EroVoice large dark host cards announce shared links and return to the same work', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [
+      for (final label in ['MediaFire', 'Pixeldrain'])
+        {'type': 'downloadPage', 'title': label, 'pageUrl': 'https://ouo.press/shared'},
+    ];
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') return 1;
+      if (call.method == 'resize') return call.arguments;
+      return null;
+    });
+    await show(t, work, narrow: true, english: true, queue: _Queue());
+    for (final label in ['MediaFire', 'Pixeldrain']) {
+      expect(find.bySemanticsLabel('$label, Ad page · ouo.press, Shared link'), findsOneWidget);
+    }
+    expect(find.textContaining('fake download'), findsOneWidget);
+    await t.tap(find.byIcon(Icons.arrow_outward).first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Try another host'));
+    await t.pumpAndSettle();
+    expect(find.text('Pixeldrain'), findsOneWidget);
+    expect(find.text('Ad page · ouo.press'), findsNWidgets(2));
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('Only a confirmed browser event queues a file for the original work', (t) async {
     only(UnifiedSourceKind.eroVoice);
     const page = 'https://ouo.press/original';
