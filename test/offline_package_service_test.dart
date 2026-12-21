@@ -769,6 +769,39 @@ assert.deepEqual(errors,["hiraukan-script:${broken.key}:run"]);
     expect(network.requests, isEmpty);
   });
 
+  testWidgets('A script with only rejected sites can be inspected but never activated', (t) async {
+    final scripts = <UserScript>[];
+    final source = pageScript.replaceFirst('*://*.example.org/*', 'https://asmr.one/*')
+        .replaceFirst('// @grant', '// @require https://cdn.test/library.js\n// @grant');
+    await t.pumpWidget(MaterialApp(home: UserScriptsScreen(scripts: scripts, site: 'files.example.org')));
+    await t.tap(find.text('Add script'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('New script'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField), source);
+    await t.tap(find.text('Preview'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Cannot run'), findsOneWidget);
+    expect(find.textContaining('pattern too broad'), findsOneWidget);
+    expect(find.textContaining('https://asmr.one/*'), findsOneWidget);
+    expect(find.text('Allow download for review'), findsNothing);
+    expect(find.text('Add site'), findsNothing);
+    await t.tap(find.text('Install disabled'));
+    await t.pumpAndSettle();
+    expect(t.widget<Switch>(find.byType(Switch)).onChanged, isNull);
+    expect(scripts.single.enabled, isFalse);
+    expect(network.requests, isEmpty);
+    final imported = UserScript.importList(UserScript.exportList(scripts, code: true), []);
+    final restored = UserScript.restore(jsonEncode(imported)).single;
+    expect(restored.source, source);
+    expect(restored.skipped, hasLength(2));
+    restored.enabled = true;
+    restored.selected.add('files.example.org');
+    restored.libraries[restored.requires.single] = ScriptLibrary('void 0;');
+    expect(restored.hosts, isEmpty);
+    expect(restored.rules(), isEmpty);
+  });
+
   test('Script list is opt-in, settings bind to code, imports never enable or fetch dependencies', () {
     final s = UserScript.parse(broad)..enabled = true;
     s.selected.add('demo.test');

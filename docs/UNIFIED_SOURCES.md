@@ -107,9 +107,11 @@ The preview distinguishes metadata support from successful execution.
 and wildcard hosts, and path globs. Wildcards never register wildcard origins
 in WebView. Select up to 32 additional exact sites before enabling. Review
 the permission delta when updating. Account sites are always excluded.
-The preview lists omitted positive patterns. Unsupported `@exclude` or
-`@exclude-match` rules allow inspection but block activation. `@include`
-and `@exclude` accept a bounded subset of anchored URL regexes: fixed
+The preview lists omitted positive patterns. If all declared site patterns
+are rejected, the source can still be saved for inspection, with no origins
+or library downloads. Unsupported `@exclude` or `@exclude-match` rules also
+block activation. `@include` and `@exclude` accept a bounded subset of
+anchored URL regexes: fixed
 alternatives, simple subdomain prefixes, fixed negative lookahead and limited
 wildcards. Arbitrary repetitions and backreferences are unsupported.
 

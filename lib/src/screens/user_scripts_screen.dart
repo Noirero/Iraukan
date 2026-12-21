@@ -9,6 +9,7 @@ import '../services/script_source.dart';
 import '../services/user_scripts.dart';
 
 enum _Add { create, share, url, file, fork }
+enum _Review { edit, accept }
 
 class UserScriptsScreen extends StatefulWidget {
   const UserScriptsScreen({super.key, required this.scripts, this.createClient = browserClient, this.site});
@@ -118,7 +119,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
             : ScriptSource(value, old?.origin);
       }
       if (!mounted || source == null) return;
-      final script = UserScript.parse(source.text, origin: source.origin, updated: DateTime.now());
+      final script = UserScript.parse(source.text, origin: source.origin, updated: DateTime.now(), allowInspection: true);
       script.checkInstall(widget.scripts, replacing: old);
       if (old != null) {
         script.selected.addAll(old.selected.where(script.acceptsSite));
@@ -129,16 +130,20 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
         script.checkInstall(widget.scripts, replacing: old);
       }
       setState(() => _busy = false);
-      final approved = await _preview(script, old: old);
-      if (!mounted || !approved) return;
-      setState(() {
-        _search.clear();
-        if (old == null) {
-          widget.scripts.add(script);
-        } else {
-          widget.scripts[widget.scripts.indexOf(old)] = script;
-        }
-      });
+      final action = await _preview(script, old: old);
+      if (!mounted || action == null) return;
+      if (action == _Review.edit) {
+        correction = script.source;
+      } else {
+        setState(() {
+          _search.clear();
+          if (old == null) {
+            widget.scripts.add(script);
+          } else {
+            widget.scripts[widget.scripts.indexOf(old)] = script;
+          }
+        });
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() => _busy = false);
@@ -213,7 +218,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
   ].join('\n');
 
   String _rating(UserScript script) {
-    if (script.unsafeExclude || script.unsupported.isNotEmpty || script.restoreProblem != null) {
+    if (!script.canEnable) {
       return t('Tidak dapat berjalan · simpan untuk diperiksa', 'Cannot run · save for inspection');
     }
     if (!script.ready) {
@@ -228,7 +233,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
         : t('Metadata didukung penuh · fungsi belum diuji', 'Metadata fully supported · functionality untested');
   }
 
-  Future<bool> _preview(UserScript script, {UserScript? old, bool enable = false}) async {
+  Future<_Review?> _preview(UserScript script, {UserScript? old, bool enable = false}) {
     final additions = old == null || old.restoreProblem != null ? <String>{} : {
       ...script.matches.map((m) => m.raw).where((p) => !old.matches.any((m) => m.raw == p)),
       ...script.grants.where((g) => !old.grants.contains(g)),
@@ -239,7 +244,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
     };
     var fetching = false, reviewed = additions.isEmpty;
     String? error;
-    return await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, refresh) {
+    return showDialog<_Review>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, refresh) {
       Future<void> library(String url) async {
         refresh(() { fetching = true; error = null; });
         final previous = script.libraries[url];
@@ -265,7 +270,8 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
       final current = widget.site;
       return AlertDialog(
         scrollable: true,
-        title: Text(enable ? t('Aktifkan script?', 'Enable script?') : t('Periksa script', 'Review script')),
+        title: Text(enable ? t('Aktifkan script?', 'Enable script?') : script.matches.isEmpty && old == null
+            ? t('Belum dipasang', 'Not installed') : t('Periksa script', 'Review script')),
         content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           if (old != null) ...[
             Text(t('Sebelumnya', 'Before'), style: Theme.of(context).textTheme.titleMedium),
@@ -281,7 +287,11 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
               subtitle: SelectableText(additions.join('\n')),
               onChanged: (v) => refresh(() => reviewed = v == true)),
           const Divider(),
-          Text(t('Hanya izinkan situs terpilih', 'Allow selected sites only')),
+          if (script.matches.isEmpty)
+            Text(t('Tidak ada pola situs HTTPS yang didukung. Script akan tetap mati.',
+                'No supported HTTPS site pattern. This script will stay off.'))
+          else
+            Text(t('Hanya izinkan situs terpilih', 'Allow selected sites only')),
           if (script.needsSites) ...[
             Text(t('Tanda * bukan izin untuk semua situs. Tambahkan nama situs satu per satu.',
                 '* does not allow every site. Add individual site names.')),
@@ -309,7 +319,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
               value: !script.muted.contains(site), onChanged: (v) => refresh(() {
                 if (v == true) { script.muted.remove(site); } else { script.muted.add(site); }
               })),
-          if (script.requires.isNotEmpty)
+          if (script.canEnable && script.requires.isNotEmpty)
             Text(t('Unduh hanya jika Anda percaya sumbernya. Periksa kode dan SHA-256 sebelum menyimpan. '
                 'Salinan lokal dijalankan sebelum script, tanpa unduhan otomatis.',
                 'Download only from trusted sources. Check the code and SHA-256 before saving. '
@@ -321,7 +331,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
               ExpansionTile(title: Text(t('Kode pustaka', 'Library code')),
                   children: [SelectableText(lib.text, textDirection: TextDirection.ltr)]),
             ],
-            if (!script.unsupported.contains('@require'))
+            if (script.canEnable)
               TextButton(onPressed: fetching ? null : () => library(url), child: Text(script.libraries.containsKey(url)
                   ? t('Unduh ulang untuk diperiksa', 'Download again for review')
                   : t('Izinkan unduh untuk diperiksa', 'Allow download for review'))),
@@ -340,13 +350,15 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
         ]),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text(t('Batal', 'Cancel'))),
+          if (script.matches.isEmpty)
+            TextButton(onPressed: () => Navigator.pop(ctx, _Review.edit), child: Text(t('Ubah sumber', 'Edit source'))),
           FilledButton(onPressed: fetching || !reviewed || (enable && (!script.ready ||
-              script.hosts.every(script.muted.contains))) ? null : () => Navigator.pop(ctx, true), child: Text(enable
+              script.hosts.every(script.muted.contains))) ? null : () => Navigator.pop(ctx, _Review.accept), child: Text(enable
               ? t('Aktifkan', 'Enable') : old == null ? t('Pasang dalam keadaan mati', 'Install disabled')
               : t('Simpan dan matikan', 'Save and disable'))),
         ],
       );
-    })) == true;
+    }));
   }
 
   Future<void> _toggle(UserScript script, bool enabled) async {
@@ -355,7 +367,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
       return;
     }
     final draft = UserScript.restore(jsonEncode([script])).single;
-    if (!await _preview(draft, enable: true) || !mounted) return;
+    if (await _preview(draft, enable: true) != _Review.accept || !mounted) return;
     setState(() => widget.scripts[widget.scripts.indexOf(script)] = draft..enabled = true);
   }
 
@@ -421,16 +433,18 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
     final theme = Theme.of(context);
     final problem = script.restoreProblem;
     final name = problem == null ? script.name : t('Perbaiki metadata', 'Fix metadata');
-    final canEnable = problem == null && script.unsupported.isEmpty && !script.unsafeExclude;
+    final canEnable = script.canEnable;
     final enabled = script.enabled && canEnable;
     final updated = script.updated?.toLocal();
     final locale = MaterialLocalizations.of(context);
     final sites = script.hosts.toList();
     final siteLabel = sites.isNotEmpty
         ? '${sites.first}${sites.length > 1 ? " +${sites.length - 1}" : ""}'
-        : canEnable
-            ? t('Ketuk sakelar untuk memilih situs', 'Tap the switch to choose sites')
-            : t('Situs belum dipilih · periksa batasan di bawah', 'No site selected · review the limits below');
+        : script.matches.isEmpty
+            ? t('Tidak ada pola situs yang didukung', 'No supported site pattern')
+            : canEnable
+                ? t('Ketuk sakelar untuk memilih situs', 'Tap the switch to choose sites')
+                : t('Situs belum dipilih · periksa batasan di bawah', 'No site selected · review the limits below');
     return Card(
       key: ObjectKey(script),
       child: Padding(padding: const EdgeInsets.all(14), child: Column(

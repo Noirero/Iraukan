@@ -48,8 +48,8 @@ class UserScript {
   late final String key = sha256.convert(utf8.encode(source)).toString();
   int get size => libraries.values.fold(bytes, (size, lib) => size + lib.bytes);
   bool get needsSites => matches.any((p) => p.domain.contains('*'));
-  bool get ready => restoreProblem == null && unsupported.isEmpty && !unsafeExclude &&
-      requires.every(libraries.containsKey) && hosts.isNotEmpty;
+  bool get canEnable => restoreProblem == null && matches.isNotEmpty && unsupported.isEmpty && !unsafeExclude;
+  bool get ready => canEnable && requires.every(libraries.containsKey) && hosts.isNotEmpty;
   bool get limited => needsSites || skipped.isNotEmpty || grants.any((g) => !_basic.contains(g));
   static const limit = 1024 * 1024;
   static const totalLimit = 3 * limit;
@@ -75,7 +75,7 @@ class UserScript {
     }
   }
 
-  static UserScript parse(String source, {Uri? origin, DateTime? updated}) {
+  static UserScript parse(String source, {Uri? origin, DateTime? updated, bool allowInspection = false}) {
     if (source.length > limit) throw tooLarge;
     final bytes = utf8.encode(source).length;
     if (bytes > limit) throw tooLarge;
@@ -87,7 +87,7 @@ class UserScript {
     final grants = <String>{}, unsupported = <String>{}, connect = <String>{};
     final requires = <String>[];
     final skipped = <ScriptProblem>[];
-    var unsafeExclude = false, expressions = 0;
+    var unsafeExclude = false, skippedSite = false, expressions = 0;
     var started = false, ended = false, body = false, number = 0;
     final field = RegExp(r'^//\s*@(\S+)(?:\s+(.+))?$');
     for (final raw in LineSplitter.split(source)) {
@@ -138,6 +138,7 @@ class UserScript {
               number);
           if (skipped.length >= 32) throw issue;
           unsafeExclude |= exclude;
+          skippedSite |= !exclude && value.isNotEmpty;
           skipped.add(issue);
           continue;
         }
@@ -193,7 +194,7 @@ class UserScript {
     if (!ended) throw const ScriptProblem('Penutup // ==/UserScript== tidak ada.', 'Missing // ==/UserScript==.');
     if (!body) throw const ScriptProblem('Tidak ada kode setelah metadata.', 'No code after metadata.');
     if (!fields.containsKey('name')) throw const ScriptProblem('Tambahkan @name.', 'Add @name.');
-    if (matches.isEmpty) {
+    if (matches.isEmpty && !(allowInspection && skippedSite)) {
       if (skipped.isNotEmpty) throw skipped.first;
       throw const ScriptProblem('Tambahkan @match atau @include.', 'Add @match or @include.');
     }
@@ -265,7 +266,7 @@ class UserScript {
         throw const ScriptProblem('Daftar tanpa kode perlu versi script yang sama. Impor sumbernya dahulu.',
             'Settings only: import the same versions of the scripts first.');
       }
-      final script = parse(old?.source ?? row['source'], origin: old?.origin, updated: old?.updated);
+      final script = parse(old?.source ?? row['source'], origin: old?.origin, updated: old?.updated, allowInspection: true);
       if (script.key != row['sha256']) throw const FormatException();
       if (old != null) script.libraries.addAll(old.libraries);
       for (final key in ['sites', 'muted']) {
@@ -294,7 +295,7 @@ class UserScript {
       final updated = DateTime.tryParse(data['updated'] ?? '');
       UserScript script;
       try {
-        script = parse(source, origin: origin, updated: updated);
+        script = parse(source, origin: origin, updated: updated, allowInspection: true);
         script.selected.addAll((data['selected'] as List? ?? []).whereType<String>().where(script.acceptsSite).take(32));
         for (final url in script.requires) {
           final saved = data['libraries']?[url];
