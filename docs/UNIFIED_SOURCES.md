@@ -76,7 +76,10 @@ separately because the decoder can return EOF without verifying it.
 
 The isolated Android link browser has an optional **User Scripts** menu.
 Import `.user.js` manually, inspect the source, then enable. Only literal
-HTTPS `@match` hosts with exact paths or a terminal `*` are supported.
+HTTPS `@match`/`@include` hosts with exact paths or a terminal `*` are supported.
+`@exclude` and `@exclude-match` take precedence, with the same syntax.
+The indicator counts enabled matching rules once per script, not successful
+executions. The user can inspect source before granting all listed domains.
 Start/end/idle correspond to document start, DOMContentLoaded and a task
 after load. Grants: `none`, `GM_addStyle`, `GM_info`, `GM.addStyle`, `GM.info`.
 No external dependencies, auto-update or native JS bridge. Scripts run in

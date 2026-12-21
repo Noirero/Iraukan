@@ -410,7 +410,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   Widget build(BuildContext context) {
     final vpn = VpnController.instance;
     final task = _task;
-    final active = _canScript && _scripts.any((s) => s.active(_location));
+    final active = _canScript && !_unavailable && _host == _location.host
+        ? _scripts.where((s) => s.active(_location)).length : 0;
     return PopScope<void>(
       canPop: false,
       onPopInvokedWithResult: (popped, _) {
@@ -505,10 +506,13 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                             );
                           },
                         ),
-                        if (active)
+                        if (active > 0)
                           TextButton.icon(onPressed: () => _changeScripts(mute: true),
                               icon: const Icon(Icons.code_off),
-                              label: Text(_t('Script aktif · Matikan di situs ini', 'Scripts enabled · Disable on this site'))),
+                              label: Text(_t('$active script aktif · Matikan di situs ini',
+                                  'Enabled scripts: $active · Disable on this site')))
+                        else if (_canScript && !_unavailable && _scripts.isNotEmpty)
+                          Text(_t('0 script aktif', 'Enabled scripts: 0')),
                         if (task != null) ...[
                           if (task.status == DownloadStatus.downloading)
                             LinearProgressIndicator(value: task.totalBytes == null ? null : task.progress),

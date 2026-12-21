@@ -229,6 +229,8 @@ jobs:
           grep -Fx 'TLS received: download.test' "$RUNNER_TEMP/routes.log"
           kill "$sink"
           grep -r --include='*.xml' 'name="catalogUsesAppTunWhileBrowserAndFileFollowTheOutsideNetworkThenOtherVpn"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="documentStartEndAndIdleRespectLocalPageAndExclusions"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="storedRarAndNestedZipYieldRealWav"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="clearingTheTabRemovesOnlyItsProfileCookies"' build/app/outputs/androidTest-results
           adb emu kill
           wait "$emu" || true

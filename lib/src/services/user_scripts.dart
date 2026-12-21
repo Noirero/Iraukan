@@ -7,9 +7,9 @@ import 'ero_voice_file.dart';
 /// Deliberately small metadata dialect: a literal HTTPS origin and an
 /// exact path or a trailing wildcard. Never broaden an unsupported match.
 class UserScript {
-  UserScript._(this.source, this.name, this.matches, this.grants, this.when, this.unsupported);
+  UserScript._(this.source, this.name, this.matches, this.excludes, this.grants, this.when, this.unsupported);
   final String source, name, when;
-  final List<String> matches, grants, unsupported;
+  final List<String> matches, excludes, grants, unsupported;
   bool enabled = false;
   final muted = <String>{};
   static const limit = 256 * 1024;
@@ -36,22 +36,26 @@ class UserScript {
       (fields[field[1]!] ??= []).add(field[2]?.trim() ?? '');
     }
     final name = fields['name']?.singleOrNull;
-    final matches = fields['match'] ?? [];
+    final matches = {...?fields['match'], ...?fields['include']}.toList();
+    final excludes = {...?fields['exclude'], ...?fields['exclude-match']}.toList();
     final grants = fields['grant'] ?? [];
     final when = (fields['run-at'] ?? ['document-end']).singleOrNull;
     if (name == null ||
         name.isEmpty ||
         name.length > 120 ||
         matches.isEmpty ||
-        matches.length > 32 ||
+        matches.length + excludes.length > 32 ||
+        grants.length > 32 ||
+        grants.any((g) => !RegExp(r'^[a-zA-Z0-9_.$-]{1,96}$').hasMatch(g)) ||
         when == null ||
         !_timings.contains(when) ||
         RegExp(r'[\x00-\x1f\u202a-\u202e\u2066-\u2069]').hasMatch(name)) {
       throw const FormatException();
     }
-    for (final match in matches) {
+    for (final match in [...matches, ...excludes]) {
       final uri = Uri.tryParse(match);
       if (uri == null ||
+          match.length > 1024 ||
           !RegExp(r'^https://(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+/[^*?#\\\s]*\*?$').hasMatch(match) ||
           uri.host.endsWith('.local') ||
           uri.host.endsWith('.localhost') ||
@@ -68,31 +72,30 @@ class UserScript {
           'require',
           'resource',
           'connect',
-          'include',
-          'exclude',
-          'exclude-match',
           'inject-into',
         }.contains(key))
           '@$key',
     ];
-    return UserScript._(source, name, matches, grants, when, unsupported);
+    return UserScript._(source, name, matches, excludes, grants, when, unsupported);
   }
 
   Iterable<String> get hosts => matches.map((m) => Uri.parse(m).host).toSet();
 
-  bool active(Uri page) =>
-      enabled &&
-      unsupported.isEmpty &&
-      !muted.contains(page.host) &&
-      matches.any((match) {
-        final url = '${page.origin}${page.path}';
-        return match.endsWith('*') ? url.startsWith(match.substring(0, match.length - 1)) : url == match;
-      });
+  bool active(Uri page) {
+    if (!enabled || unsupported.isNotEmpty || muted.contains(page.host) ||
+        page.scheme != 'https' || page.userInfo.isNotEmpty || !hosts.contains(page.host)) {
+      return false;
+    }
+    final url = '${page.origin}${page.path}';
+    bool covers(String match) =>
+        match.endsWith('*') ? url.startsWith(match.substring(0, match.length - 1)) : url == match;
+    return matches.any(covers) && !excludes.any(covers);
+  }
 
   Iterable<Map<String, String>> rules() sync* {
     if (!enabled || unsupported.isNotEmpty) return;
     for (final host in hosts.where((host) => !muted.contains(host))) {
-      final paths = matches
+      List<String> paths(List<String> patterns) => patterns
           .where((m) => Uri.parse(m).host == host)
           .map((m) => Uri.parse(m).path)
           .toList();
@@ -103,16 +106,23 @@ class UserScript {
         'code':
             '''
 (() => {
-  if (window !== top || location.origin !== "https://$host") return;
-  const path = location.pathname;
-  if (!${jsonEncode(paths)}.some(p => p.endsWith("*") ? path.startsWith(p.slice(0,-1)) : path === p)) return;
+  const allowed = () => {
+    if (window !== top || location.origin !== "https://$host") return false;
+    const path = location.pathname;
+    const covers = p => p.endsWith("*") ? path.startsWith(p.slice(0,-1)) : path === p;
+    return ${jsonEncode(paths(matches))}.some(covers) && !${jsonEncode(paths(excludes))}.some(covers);
+  };
+  if (!allowed()) return;
   const compile = Function;
   const run = () => {
     try {
+      if (!allowed()) return;
       const style = css => {
         const node = document.createElement("style");
         node.textContent = css;
-        (document.head || document.documentElement).appendChild(node);
+        const add = () => (document.head || document.documentElement).appendChild(node);
+        if (document.documentElement) add();
+        else document.addEventListener("DOMContentLoaded",add,{once:true});
         return node;
       };
       const info = Object.freeze({script:{name:${jsonEncode(name)}}});

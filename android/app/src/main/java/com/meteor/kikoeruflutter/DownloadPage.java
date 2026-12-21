@@ -23,6 +23,7 @@ import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
 import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebStorageCompat;
+import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -179,7 +180,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 .removeImplicitRules().build();
     }
 
-    private void install(List<Map<String, String>> rules) {
+    void install(List<Map<String, String>> rules) {
         for (ScriptHandler script : scripts) script.remove();
         scripts.clear();
         if (rules == null || rules.isEmpty()) return;
@@ -203,6 +204,9 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
         if (Build.VERSION.SDK_INT >= 26)
             tab.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         WebSettings settings = tab.getSettings();
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION))
+            WebSettingsCompat.setWebAuthenticationSupport(settings, WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_NONE);
+        WebViewCompat.getProfile(tab).getCookieManager().setAcceptThirdPartyCookies(tab, false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);

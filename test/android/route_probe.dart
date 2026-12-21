@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:kikoeru_flutter/src/services/browser_transfer.dart';
 import 'package:kikoeru_flutter/src/services/proxy_config.dart';
+import 'package:kikoeru_flutter/src/services/user_scripts.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
 import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
@@ -49,7 +50,19 @@ void main() {
       )));
     }
   });
-  unawaited(probe.invokeMethod<void>('ready'));
+  unawaited(probe.invokeMethod<void>('ready', [
+    for (final phase in ['start', 'end', 'idle'])
+      ...(UserScript.parse('''
+// ==UserScript==
+// @name Test $phase
+// @include https://timing.test/*
+// @exclude https://timing.test/private/*
+// @run-at document-$phase
+// @grant none
+// ==/UserScript==
+(window.events ??= []).push("$phase:" + document.readyState);
+''')..enabled = true).rules(),
+  ]));
 }
 
 Future<void> _send(Future<dynamic> request) async {

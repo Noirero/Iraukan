@@ -38,8 +38,8 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
         SnackBar(
           content: Text(
             t(
-              'Impor gagal. Periksa duplikat, metadata, @match HTTPS tanpa wildcard domain, dan ukuran (maks. 256 KiB, 12 script).',
-              'Import failed. Check duplicates, metadata, exact HTTPS @match domains and size (max 256 KiB, 12 scripts).',
+              'Impor gagal. Periksa duplikat, metadata, domain HTTPS persis untuk @match/@include dan @exclude, serta ukuran (maks. 256 KiB, 12 script).',
+              'Import failed. Check duplicates, metadata, exact HTTPS @match/@include and @exclude domains and size (max 256 KiB, 12 scripts).',
             ),
           ),
         ),
@@ -50,6 +50,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
   String _summary(UserScript script) => [
     script.name,
     ...script.matches,
+    for (final exclude in script.excludes) '${t("Kecuali", "Except")}: $exclude',
     script.when,
     'API: ${script.grants.isEmpty ? "none" : script.grants.join(", ")}',
     '${t("Tidak didukung", "Unsupported")}: ${script.unsupported.isEmpty ? "—" : script.unsupported.join(", ")}',
@@ -62,9 +63,14 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
       builder: (ctx) => AlertDialog(
         scrollable: true,
         title: Text(t('Aktifkan script?', 'Enable script?')),
-        content: Text(
-          '${_summary(script)}\n\n${t("Script dapat membaca, mengubah, atau mengirim isi halaman situs ini. Jangan masukkan kredensial. Hanya aktifkan sumber tepercaya.", "Scripts can read, change or transmit page content on these sites. Do not enter credentials. Enable only trusted code.")}',
-        ),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(_summary(script), textDirection: TextDirection.ltr),
+          const SizedBox(height: 12),
+          Text(t('Script dapat membaca, mengubah, atau mengirim isi halaman situs ini. Jangan masukkan kredensial. Hanya aktifkan sumber tepercaya.',
+              'Scripts can read, change or transmit page content on these sites. Do not enter credentials. Enable only trusted code.')),
+          ExpansionTile(title: Text(t('Lihat sumber', 'View source')),
+              children: [SelectableText(script.source, textDirection: TextDirection.ltr)]),
+        ]),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text(t('Batal', 'Cancel'))),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(t('Aktifkan', 'Enable'))),

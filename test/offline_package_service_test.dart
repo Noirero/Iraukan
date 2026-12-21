@@ -16,6 +16,7 @@ import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/screens/downloads_screen.dart';
+import 'package:kikoeru_flutter/src/screens/user_scripts_screen.dart';
 import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/cache_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
@@ -408,6 +409,40 @@ void main() {
     expect(network.requests, isEmpty);
   });
 
+  testWidgets('Script consent shows scope, exclusions and source; unsupported grants stay disabled', (t) async {
+    const source = '''
+// ==UserScript==
+// @name Local test
+// @include https://host.test/*
+// @exclude https://host.test/account/*
+// @grant GM_info
+// @run-at document-idle
+// ==/UserScript==
+document.title = "test";
+''';
+    final scripts = [UserScript.parse(source), UserScript.parse(source.replaceFirst('GM_info', 'GM_download'))];
+    await t.pumpWidget(MaterialApp(home: UserScriptsScreen(scripts: scripts)));
+    expect(t.widget<Switch>(find.byType(Switch).last).onChanged, isNull);
+    expect(find.textContaining('Unsupported: GM_download'), findsOneWidget);
+    await t.tap(find.byType(Switch).first);
+    await t.pumpAndSettle();
+    expect(scripts.first.enabled, isFalse);
+    final dialog = find.byType(AlertDialog);
+    expect(find.descendant(of: dialog, matching: find.textContaining('Except: https://host.test/account/*')), findsOneWidget);
+    await t.tap(find.descendant(of: dialog, matching: find.text('View source')));
+    await t.pumpAndSettle();
+    expect(find.byType(SelectableText), findsOneWidget);
+    await t.tap(find.text('Enable'));
+    await t.pumpAndSettle();
+    expect(scripts.first.enabled, isTrue);
+    await t.tap(find.byType(Switch).first);
+    await t.pumpAndSettle();
+    expect(scripts.first.enabled, isFalse);
+    await t.tap(find.byTooltip('Delete').first);
+    await t.pumpAndSettle();
+    expect(scripts.single.unsupported, ['GM_download']);
+  });
+
   test('Manual scripts default off, scope timing, disable per site and reject unsupported APIs', () async {
     String source(String match, String grant, String timing) => '''
 // ==UserScript==
@@ -424,6 +459,26 @@ document.title = "changed";
     }
     expect(() => UserScript.parse('broken'), throwsFormatException);
     const match = 'https://host.test/album/*';
+    final mixed = source(match, 'none', 'document-end')
+        .replaceFirst('@match', '@include')
+        .replaceFirst('// @grant', '// @exclude https://host.test/album/account/*\n// @grant');
+    final scoped = UserScript.parse(mixed)..enabled = true;
+    expect(scoped.active(Uri.parse('https://host.test/album/page')), isTrue);
+    expect(scoped.active(Uri.parse('https://host.test/album/account/private')), isFalse);
+    expect(scoped.active(Uri.parse('https://host.test:444/album/page')), isFalse);
+    expect(() => UserScript.parse(mixed.replaceFirst('host.test', 'asmr.one')), throwsFormatException);
+    expect(() => UserScript.parse(mixed.replaceFirst('account/*', '*/private')), throwsFormatException);
+    final moved = await Process.run('node', ['-e', '''
+global.window = global.top = global;
+global.location = {origin: "https://host.test", pathname: "/album/page"};
+let end;
+global.document = {title: "original", addEventListener: (k,f) => end=f};
+${scoped.rules().single['code']}
+global.location.pathname = "/album/account/private";
+end();
+if (document.title !== "original") process.exit(1);
+'''], environment: {'LD_LIBRARY_PATH': ''});
+    expect(moved.exitCode, 0, reason: moved.stderr.toString());
     final blocked = UserScript.parse(source(match, 'GM_xmlhttpRequest', 'document-end'))..enabled = true;
     expect(blocked.unsupported, ['GM_xmlhttpRequest']);
     expect(blocked.rules(), isEmpty);
