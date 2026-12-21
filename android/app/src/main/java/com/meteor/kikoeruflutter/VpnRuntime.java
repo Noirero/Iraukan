@@ -163,6 +163,11 @@ final class VpnRuntime {
         });
     }
 
+    void startService() throws Exception {
+        IraukanVpnService.start(app);
+        owner = IraukanVpnService.current();
+    }
+
     void connect() {
         try {
             if (!store.required() || VpnService.prepare(app) != null) {
@@ -174,8 +179,7 @@ final class VpnRuntime {
             // transport must be created without the previous (dead) binding.
             if (!cm.bindProcessToNetwork(null)) throw new VpnProfile.Invalid("service");
             if (backend == null) backend = new GoBackend(app);
-            IraukanVpnService.start(app);
-            owner = IraukanVpnService.current();
+            startService();
             Session next = new Session(config);
             cm.registerDefaultNetworkCallback(next);
             session = next;

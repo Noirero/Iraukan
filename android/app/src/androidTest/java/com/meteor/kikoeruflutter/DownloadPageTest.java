@@ -23,7 +23,7 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 
 public class DownloadPageTest {
-    private static final BinaryMessenger MESSENGER = new BinaryMessenger() {
+    static final BinaryMessenger MESSENGER = new BinaryMessenger() {
         public void send(String name, ByteBuffer data) {}
         public void send(String name, ByteBuffer data, BinaryReply reply) {}
         public void setMessageHandler(String name, BinaryMessageHandler handler) {}

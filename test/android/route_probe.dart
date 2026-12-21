@@ -1,0 +1,62 @@
+// Debug entry point for the disposable API 36 emulator only. All destinations
+// are synthetic. The test observes routing before a TLS session is established.
+import 'dart:async';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:kikoeru_flutter/src/services/browser_transfer.dart';
+import 'package:kikoeru_flutter/src/services/proxy_config.dart';
+import 'package:kikoeru_flutter/src/services/vpn_route.dart';
+import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = KikoFluHttpOverrides();
+  ProxyConfig.mode = ProxyMode.direct;
+  VpnRoute.blocked = false;
+  const probe = MethodChannel('test/routes');
+  probe.setMethodCallHandler((call) async {
+    if (call.method == 'catalog') {
+      final dio = Dio();
+      dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+        final feed = options.uri.path.startsWith('/feeds/');
+        options.path = 'https://192.0.2.${feed ? 11 : 12}/';
+        handler.next(options);
+      }));
+      final adapter = EroVoiceSourceAdapter(dio: dio);
+      unawaited(_send(adapter.search(keyword: '', page: 1, pageSize: 1)));
+      unawaited(_send(adapter.loadDetail(const UnifiedSourceRef(
+        source: UnifiedSourceKind.eroVoice,
+        localId: 'fixture',
+        detailUrl: 'https://e.erovoice.us/fixture',
+      ))));
+    } else {
+      final file = await File('${Directory.systemTemp.path}/${call.method}.part').create(exclusive: true);
+      unawaited(_send(transferBrowserFile(
+        client: Dio(),
+        source: Uri.https(call.method == 'outside' ? 'download.test' : '192.0.2.14', '/audio.wav'),
+        file: file,
+        name: 'audio.wav',
+        expected: null,
+        validator: null,
+        allowed: (_) => false,
+        saveValidator: (_) {},
+        cancel: CancelToken(),
+        progress: (_, _) {},
+      )));
+    }
+  });
+  unawaited(probe.invokeMethod<void>('ready'));
+}
+
+Future<void> _send(Future<dynamic> request) async {
+  try {
+    await request;
+  } catch (_) {
+    // Neither the packet sink nor the ClientHello listener serves content.
+    // RouteTest asserts receipt independently for every client.
+  }
+}

@@ -19,6 +19,10 @@ on:
         description: 'Full head SHA of the open browser PR targeting beta'
         type: string
         required: false
+      emulator_only:
+        description: 'Stop after Android instrumentation without building or uploading a candidate'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -103,6 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           candidates=(
+            test/vpn_test.dart
             test/local_collection_service_test.dart
             test/local_work_mark_service_test.dart
             test/listening_moment_service_test.dart
@@ -173,7 +178,7 @@ jobs:
           flutter-version: '3.44.7'
           channel: stable
           cache: true
-      - name: Exercise WebView isolation and popup policy on a disposable Android 16 device
+      - name: Exercise WebView, VPN routes and extraction on a disposable Android 16 device
         run: |
           set -euo pipefail
           flutter pub get
@@ -201,22 +206,36 @@ jobs:
           adb shell wm dismiss-keyguard
           adb shell dumpsys webviewupdate | grep 'Current WebView'
           trap - ERR
+          # Only the AVD's special host gateway can reach this loopback sink.
+          # Each client must reach the runner with its own synthetic TLS SNI.
+          python3 test/android/route_sink.py > "$RUNNER_TEMP/routes.log" 2>&1 &
+          sink=$!
+          trap 'kill "$sink" || true; adb emu kill || true' EXIT
           # WireGuard uses records. AGP 8.9 defaults global synthetics off
           # for debuggable Java 11 apps, unlike the release variant.
           android/gradlew -p android --no-daemon --max-workers=2 -Ptarget-platform=android-x64 \
+            -Ptarget=test/android/route_probe.dart -Pandroid.testInstrumentationRunnerArguments.disposable=routes \
             -Pandroid.enableApiModelingAndGlobalSynthetics=true :app:connectedBetaDebugAndroidTest \
             > "$RUNNER_TEMP/browser-test.log" 2>&1 || {
+              cat "$RUNNER_TEMP/routes.log"
+              grep -rh -A10 '<failure' build/app/outputs/androidTest-results --include='*.xml' | head -40 || true
               grep -E 'FAILED|error:|FAILURE|Exception|Could not|Caused by|AssertionError' "$RUNNER_TEMP/browser-test.log" | tail -30 || true
               tail -40 "$RUNNER_TEMP/browser-test.log"
               exit 1
             }
           tail -15 "$RUNNER_TEMP/browser-test.log"
+          cat "$RUNNER_TEMP/routes.log"
+          grep -Fx 'TLS received: browser.test' "$RUNNER_TEMP/routes.log"
+          grep -Fx 'TLS received: download.test' "$RUNNER_TEMP/routes.log"
+          kill "$sink"
+          grep -r --include='*.xml' 'name="catalogUsesAppTunWhileBrowserAndFileFollowTheOutsideNetworkThenOtherVpn"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="clearingTheTabRemovesOnlyItsProfileCookies"' build/app/outputs/androidTest-results
           adb emu kill
           wait "$emu" || true
           trap - EXIT ERR
           rm -rf -- "$RUNNER_TEMP/browser-avd"
       - name: Build and verify the test-signed ARM64 candidate
+        if: ${{ !inputs.emulator_only }}
         env:
           PR: ${{ inputs.browser_pr }}
           HIRAUAKAN_ONLINE_ASR_ENDPOINT: ${{ vars.HIRAUAKAN_ONLINE_ASR_ENDPOINT }}
@@ -245,6 +264,7 @@ jobs:
         if: always()
         run: rm -f android/hiraukan-beta-key.jks
       - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.emulator_only }}
         with:
           name: browser-acceptance-${{ github.sha }}
           path: Hiraukan-PR*-arm64.apk

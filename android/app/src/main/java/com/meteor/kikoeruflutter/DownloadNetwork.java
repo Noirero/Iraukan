@@ -23,7 +23,7 @@ import java.util.concurrent.Semaphore;
 
 /** The app stays pinned to WireGuard. Only the download WebView and its file
  * client use this local CONNECT endpoint. TLS terminates at the real site. */
-final class DownloadNetwork {
+class DownloadNetwork implements AutoCloseable {
     private static DownloadNetwork instance;
     private final IraukanVpnService owner;
     private final ConnectivityManager cm;
@@ -45,18 +45,24 @@ final class DownloadNetwork {
         }
         if (instance == null) instance = new DownloadNetwork(vpn, cm);
         if (instance.owner != vpn || instance.listener.isClosed()) throw new IOException();
-        return instance.listener.getLocalPort();
+        return instance.localPort();
     }
 
     static synchronized void closeRoute() {
         if (instance == null) return;
-        try { instance.listener.close(); } catch (IOException ignored) {}
-        for (Socket socket : instance.sockets) close(socket);
-        instance.workers.shutdownNow();
+        instance.close();
         instance = null;
     }
 
-    private DownloadNetwork(IraukanVpnService vpn, ConnectivityManager cm) throws IOException {
+    @Override public void close() {
+        try { listener.close(); } catch (IOException ignored) {}
+        for (Socket socket : sockets) close(socket);
+        workers.shutdownNow();
+    }
+
+    int localPort() { return listener.getLocalPort(); }
+
+    DownloadNetwork(IraukanVpnService vpn, ConnectivityManager cm) throws IOException {
         this.owner = vpn;
         this.cm = cm;
         listener = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
@@ -116,28 +122,35 @@ final class DownloadNetwork {
         throw new IOException();
     }
 
-    private Socket dial(String host) throws IOException {
+    Socket dial(String host) throws IOException {
         Network network = outside();
         for (InetAddress ip : network.getAllByName(host)) {
             if (ip.isAnyLocalAddress() || ip.isLoopbackAddress() || ip.isSiteLocalAddress()
                     || ip.isLinkLocalAddress() || ip.isMulticastAddress()
                     || (ip.getAddress().length == 16 && (ip.getAddress()[0] & 0xfe) == 0xfc)) continue;
-            Socket upstream = new Socket();
-            sockets.add(upstream);
             try {
-                // Android's Socket constructs its file descriptor lazily.
-                upstream.getReuseAddress();
-                if (listener.isClosed() || owner != IraukanVpnService.current()
-                        || !owner.protect(upstream)) throw new IOException();
-                network.bindSocket(upstream);
-                upstream.connect(new InetSocketAddress(ip, 443), 10000);
-                return upstream;
-            } catch (IOException | RuntimeException e) {
-                sockets.remove(upstream);
-                close(upstream);
-            }
+                return connectOutside(network, new InetSocketAddress(ip, 443));
+            } catch (IOException ignored) { /* Try the next address on this network. */ }
         }
         throw new IOException();
+    }
+
+    final Socket connectOutside(Network network, InetSocketAddress address) throws IOException {
+        Socket upstream = new Socket();
+        sockets.add(upstream);
+        try {
+            // Android's Socket constructs its file descriptor lazily.
+            upstream.getReuseAddress();
+            if (listener.isClosed() || owner != IraukanVpnService.current()
+                    || !owner.protect(upstream)) throw new IOException();
+            network.bindSocket(upstream);
+            upstream.connect(address, 10000);
+            return upstream;
+        } catch (IOException | RuntimeException e) {
+            sockets.remove(upstream);
+            close(upstream);
+            throw e;
+        }
     }
 
     private void connect(Socket client) {
