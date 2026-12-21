@@ -232,7 +232,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     if (mounted && phase == _phase && !ok) setState(() => _unavailable = true);
   }
 
-  List<Map<String, Object>> get _rules => _scripts.expand((s) => s.rules()).toList();
+  List<Map<String, Object>> get _rules => _scripts.expand((s) =>
+      s.rules(indonesian: Localizations.localeOf(context).languageCode == 'id')).toList();
 
   Future<void> _created(int id) async {
     if (!mounted) return;
@@ -260,7 +261,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
       }
     } else {
       await Navigator.push(context, MaterialPageRoute<void>(
-        builder: (_) => UserScriptsScreen(scripts: _scripts),
+        builder: (_) => UserScriptsScreen(scripts: _scripts, site: _host),
       ));
     }
     if (!mounted) return;
@@ -319,6 +320,27 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
       case 'unsupportedScripts':
         setState(() => _canScript = false);
         _message(_t('WebView ini tidak mendukung User Scripts.', 'This WebView does not support User Scripts.'));
+      case 'scriptError':
+      case 'scriptHang':
+        final hang = event.method == 'scriptHang';
+        final data = event.arguments;
+        var changed = false;
+        for (final script in _scripts) {
+          if (hang ? script.enabled && script.hosts.contains(data) : script.key == data[0]) {
+            if (!hang && script.lastError == data[1]) continue;
+            if (hang) script.muted.add(data as String);
+            script.lastError = hang ? 'hang' : data[1] as String;
+            changed = true;
+          }
+        }
+        if (changed) {
+          setState(() {});
+          try {
+            await UserScript.save(_scripts);
+          } catch (_) {
+            if (mounted) _message(_t('Status script gagal disimpan.', 'Could not save script status.'));
+          }
+        }
       case 'host':
         if (event.arguments is String) setState(() => _host = event.arguments as String);
       case 'blocked':
@@ -527,7 +549,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                 itemBuilder: (_) => [
                   PopupMenuItem(value: 'copy', child: Text(_t('Salin tautan', 'Copy link'))),
                   PopupMenuItem(value: 'forward', child: Text(_t('Maju', 'Forward'))),
-                  const PopupMenuItem(value: 'scripts', child: Text('User Scripts')),
+                  PopupMenuItem(value: 'scripts', child: Text(_t('Script pengguna', 'User Scripts'))),
                   PopupMenuItem(
                     value: 'clear',
                     child: Text(_t('Hapus sesi browser', 'Clear browser session')),
@@ -576,11 +598,12 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                             );
                           },
                         ),
-                        if (active > 0)
+                        if (!_unavailable && _canScript && _scripts.any((s) =>
+                            s.enabled && s.hosts.contains(_host) && !s.muted.contains(_host)))
                           TextButton.icon(onPressed: () => _changeScripts(mute: true),
                               icon: const Icon(Icons.code_off),
-                              label: Text(_t('$active script aktif · Matikan di situs ini',
-                                  'Enabled scripts: $active · Disable on this site')))
+                              label: Text(_t('$active script aktif · Mode aman di situs ini',
+                                  'Enabled scripts: $active · Safe mode on this site')))
                         else if (_canScript && !_unavailable && _scripts.isNotEmpty)
                           Text(_t('0 script aktif', 'Enabled scripts: 0')),
                         if (task != null) ...[

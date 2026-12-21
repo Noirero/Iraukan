@@ -81,6 +81,7 @@ public final class ScriptTimingTest {
             });
             assertEquals("\"start:loading,inline,end:interactive,load,idle:complete\"", visit("https://timing.test/open"));
             assertEquals("\"inline,load\"", visit("https://timing.test/private/closed"));
+            assertEquals("\"inline,load\"", visit("https://timing.test/hidden"));
             assertEquals("\"inline,load\"", visit("https://other.test/open"));
             runner.runOnMainSync(() -> page.install(null));
             assertEquals("\"inline,load\"", visit("https://timing.test/muted"));

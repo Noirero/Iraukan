@@ -587,13 +587,19 @@ void main() {
     expect(script.updateUrl, 'https://other.test/code.meta.js');
     expect(script.downloadUrl, 'https://other.test/code.user.js');
     expect(script.hosts, ['files.test', 'cdn.test']);
-    expect(script.unsupported, ['GM_xmlhttpRequest', '@require']);
+    expect(script.unsupported, isEmpty);
+    expect(script.requires, ['https://cdn.test/lib.js']);
+    expect(script.ready, isFalse);
     expect(script.rules(), isEmpty);
-    expect(script.skipped.single.explain(true), contains('Baris 7: @match "*://*.example.org/*"'));
+    expect(script.needsSites, isTrue);
+    expect(script.active(Uri.parse('https://a.example.org/')), isFalse);
+    final omitted = UserScript.parse(text.replaceFirst('*://*.example.org', 'http://example.org'));
+    expect(omitted.skipped.single.explain(true), contains('Baris 7: @match "http://example.org/*"'));
     expect(() => UserScript.parse(_script).checkInstall([script]), throwsA(isA<ScriptProblem>()));
     expect(() => UserScript.parse('$_script${'文' * 360000}'), throwsA(UserScript.tooLarge));
-    expect(() => UserScript.parse(text.replaceFirst('@match *', '@exclude *')),
-        throwsA(isA<ScriptProblem>().having((e) => e.explain(false), 'issue', contains('Line 7: @exclude'))));
+    final excluded = UserScript.parse(text.replaceFirst('@match *', '@exclude *bad'))..enabled = true;
+    expect(excluded.skipped.single.explain(false), contains('Line 7: @exclude'));
+    expect(excluded.rules(), isEmpty);
     expect(() => UserScript.parse(_script.replaceFirst('@version', '@name')),
         throwsA(isA<ScriptProblem>().having((e) => e.line, 'duplicate name', 5)));
     final multi = UserScript.parse(text.replaceAll(RegExp(r'// @(grant GM_xmlhttpRequest|require .*)\n'), ''))
@@ -601,6 +607,180 @@ void main() {
     expect(multi.rules().single['hosts'], ['files.test', 'cdn.test']);
     multi.muted.add('files.test');
     expect(UserScript.restore(jsonEncode([multi])).single.rules().single['hosts'], ['cdn.test']);
+  });
+
+  const broad = r'''// ==UserScript==
+// @name Fixture tools
+// @match *://*/*
+// @exclude /^https?:\/\/assets\.test\//
+// @exclude /^https?:\/\/([a-z0-9]+\.)*(demo|video)\.test\/(?!(public\/|watch\/)).*/
+// @exclude /^(https?:\/\/)([^\/]+\.)?((pay|shop).test|(private).*|(.*).edu)(\/.*)/
+// @require https://cdn.test/tool.js
+// @connect data.test
+// @grant GM_setValue
+// @grant GM_getValue
+// @grant GM_addStyle
+// @grant GM_openInTab
+// @grant GM_setClipboard
+// @grant GM_registerMenuCommand
+// @grant GM_xmlhttpRequest
+// @grant window.onurlchange
+// @run-at document-start
+// ==/UserScript==
+GM_setValue("color",palette);
+window.color = GM_getValue("color");
+window.menu = GM_registerMenuCommand("Show",() => window.clicked=true);
+GM_setClipboard("copy");
+GM_openInTab("file:///not-allowed");
+for (let i=0; i<5; i++) GM_openInTab("https://files.test/next");
+GM_xmlhttpRequest({url:"https://data.test/value",onload:r=>window.response=r.responseText});
+GM_xmlhttpRequest({url:"https://else.test/value",onerror:()=>window.denied=true});
+GM_xmlhttpRequest({url:"https://data.test/big",onerror:()=>window.oversize=true});
+GM_xmlhttpRequest({url:"https://me:pass@data.test/a",onerror:()=>window.credentialsDenied=true});
+window.onurlchange = () => window.changed=true;
+''';
+
+  test('Broad metadata needs selected origins and approved local libraries; exclusions survive import', () {
+    final s = UserScript.parse(broad)..enabled = true;
+    expect(s.skipped, isEmpty);
+    expect(s.excludes, hasLength(3));
+    expect(s.rules(), isEmpty);
+    s.selected.addAll(['demo.test', 'static.pay.test', 'assets.test', 'asmr.one', 'api.asmr-200.com', 'localhost']);
+    expect(s.rules(), isEmpty);
+    s.libraries[s.requires.single] = ScriptLibrary('const palette="red";');
+    expect(s.rules().single['hosts'], ['demo.test', 'static.pay.test', 'assets.test']);
+    for (final url in ['https://demo.test/login', 'https://assets.test/image', 'https://static.pay.test/',
+      'https://asmr.one/public/', 'https://api.asmr-200.com/', 'https://x.demo.test/watch/',
+      'https://demo.test:444/public/', 'http://demo.test/public/', 'https://user@demo.test/public/']) {
+      expect(s.active(Uri.parse(url)), isFalse, reason: url);
+    }
+    expect(s.active(Uri.parse('https://demo.test/public/a')), isTrue);
+    final json = jsonEncode([s]);
+    expect(UserScript.restore(json).single.active(Uri.parse('https://demo.test/watch/a')), isTrue);
+    expect(UserScript.restore(json.replaceFirst('palette=', 'tampered=')).single.rules(), isEmpty);
+    for (final bad in [r'/^https?:\/\/(.*)+$/', r'/^https:\/\/(a|aa)*$/', r'/^https:\/\/(?!a+).*/', '/']) {
+      final blocked = UserScript.parse(_script.replaceFirst('// @grant', '// @exclude $bad\n// @grant'))..enabled = true;
+      expect(blocked.rules(), isEmpty);
+      expect(blocked.skipped.single.explain(true), contains('Baris 7: @exclude'));
+    }
+    final wildcard = UserScript.parse(_script.replaceFirst('https://files.test/*', '*://*.example.org/*/view/*'))
+      ..enabled = true;
+    expect(wildcard.rules(), isEmpty);
+    wildcard.selected.addAll(['img.example.org', 'badexample.org', 'example.org']);
+    expect(wildcard.rules().single['hosts'], ['img.example.org', 'example.org']);
+    expect(wildcard.active(Uri.parse('https://img.example.org/a/view/b')), isTrue);
+    expect(wildcard.active(Uri.parse('https://img.example.org/a/other/b')), isFalse);
+    final old = UserScript.restore(jsonEncode([{
+      'source': _script.replaceFirst('// @grant', '// @match *://*/*\n// @grant'),
+      'enabled': true, 'muted': [],
+    }])).single;
+    expect(old.enabled, isFalse);
+  });
+
+  test('Script list is opt-in, settings bind to code, imports never enable or fetch dependencies', () {
+    final s = UserScript.parse(broad)..enabled = true;
+    s.selected.add('demo.test');
+    s.muted.add('demo.test');
+    s.libraries[s.requires.single] = ScriptLibrary('const privateLibrary=123;');
+    final settings = UserScript.exportList([s], code: false);
+    expect(settings, isNot(contains('GM_setValue')));
+    expect(settings, isNot(contains('privateLibrary')));
+    expect(() => UserScript.importList(settings, []), throwsFormatException);
+    final restored = UserScript.importList(settings, [UserScript.parse(broad)]).single;
+    expect(restored.enabled, isFalse);
+    expect(restored.muted, {'demo.test'});
+    expect(restored.hosts, {'demo.test'});
+    final exported = UserScript.exportList([s], code: true);
+    expect(exported, isNot(contains('privateLibrary')));
+    expect(UserScript.importList(exported, []).single.source, broad);
+    expect(() => UserScript.importList(exported.replaceAll('demo.test', 'asmr.one'), [s]), throwsFormatException);
+    expect(() => UserScript.importList(exported.replaceAll('palette', 'changed'), []), throwsFormatException);
+    expect(s.enabled, isTrue);
+    expect(network.requests, isEmpty);
+  });
+
+  test('Page grants use scoped storage, anonymous bounded CORS, trusted menu clicks and fixed errors', () async {
+    final s = UserScript.parse(broad)..enabled = true;
+    s.selected.add('demo.test');
+    s.libraries[s.requires.single] = ScriptLibrary('const palette="red";');
+    final code = s.rules().single['code'];
+    final result = await Process.run('node', ['-e', '''
+const assert = require("node:assert/strict");
+global.window = global.top = global;
+global.location = new URL("https://demo.test/login");
+global.localStorage = {getItem:k=>localStorage[k],setItem:(k,v)=>localStorage[k]=v};
+const buttons=[], failures=[], calls=[];
+global.document = {documentElement:{appendChild(){}},getElementById:()=>null,createElement:tag=>({
+  style:{},appendChild:b=>{if(b.type==="button") buttons.push(b)},
+  addEventListener(_,f){this.click=f}
+})};
+global.addEventListener=global.dispatchEvent=()=>{};
+global.history={pushState:()=>location.pathname="/watch/a",replaceState(){}};
+global.fetch=async (url,opts)=>{
+  calls.push([url,opts]);
+  return new Response(url.endsWith("/big") ? "x".repeat(262145) : "yes");
+};
+console.info=s=>failures.push(s);
+$code
+assert.equal(window.color,undefined);
+location.pathname="/public/a";
+$code
+assert.equal(color,"red");
+assert.equal(buttons.length,4);
+buttons[0].click({isTrusted:false});
+assert.equal(window.clicked,undefined);
+buttons[0].click({isTrusted:true});
+assert.equal(window.clicked,true);
+history.pushState();
+setTimeout(()=>{
+  assert.equal(window.changed,true);
+  assert.equal(window.denied,true);
+  assert.equal(window.oversize,true);
+  assert.equal(window.credentialsDenied,true);
+  assert.equal(window.response,"yes");
+  assert.equal(calls.length,2);
+  assert.equal(calls[0][0],"https://data.test/value");
+  assert.equal(calls[0][1].credentials,"omit");
+  assert.equal(calls[0][1].redirect,"error");
+  assert.equal(calls[0][1].referrerPolicy,"no-referrer");
+  assert(failures.some(f=>f.endsWith(":limit")));
+  assert(failures.every(f=>/^hiraukan-script:[a-f0-9]{64}:(limit|api)\$/.test(f)));
+},0);
+'''], environment: {'LD_LIBRARY_PATH': ''});
+    expect(result.exitCode, 0, reason: result.stderr.toString());
+  });
+
+  testWidgets('A broad script is previewed before library fetch and site selection; reload uses local bytes', (t) async {
+    final scripts = <UserScript>[];
+    network.serve = (_) => ResponseBody.fromString('const palette="red";', 200);
+    await t.pumpWidget(MaterialApp(home: UserScriptsScreen(scripts: scripts, site: 'demo.test',
+        createClient: () async => Dio()..httpClientAdapter = network)));
+    Future<void> tap(String label) async {
+      final finder = find.text(label);
+      await t.ensureVisible(finder);
+      await t.pumpAndSettle();
+      await t.tap(finder);
+      await t.pumpAndSettle();
+    }
+    await tap('Add script');
+    await tap('Add from user sharing');
+    await t.enterText(find.byType(TextField), broad);
+    await tap('Preview');
+    expect(network.requests, isEmpty);
+    await tap('Add this site: demo.test');
+    await tap('Allow download for review');
+    expect(network.requests.single.uri.toString(), 'https://cdn.test/tool.js');
+    expect(network.requests.single.followRedirects, isFalse);
+    expect(find.textContaining('SHA-256: '), findsOneWidget);
+    await tap('Install disabled');
+    expect(scripts.single.enabled, isFalse);
+    await t.ensureVisible(find.byType(Switch));
+    await t.tap(find.byType(Switch));
+    await t.pumpAndSettle();
+    await tap('Enable');
+    expect(scripts.single.active(Uri.parse('https://demo.test/public/a')), isTrue);
+    expect(scripts.single.active(Uri.parse('https://else.test/')), isFalse);
+    expect(network.requests, hasLength(1));
   });
 
   testWidgets('An older script with duplicate version metadata stays editable without blocking other scripts', (t) async {
@@ -697,10 +877,14 @@ void main() {
         await tap(find.byTooltip('Update'));
         expect(t.widget<TextField>(find.byType(TextField)).controller!.text, url);
         await tap(find.text('Preview'));
-        for (final change in ['Example · 1', 'Example · 2', 'https://next.test/*', 'Unsupported: GM_download']) {
+        for (final change in ['Example · 1', 'Example · 2', 'Unsupported: GM_download']) {
           expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining(change)), findsOneWidget);
         }
+        expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining('https://next.test/*')),
+            findsNWidgets(2)); // Both the new metadata and the consent delta.
         expect(scripts.single.version, '1');
+        expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, 'Save and disable')).onPressed, isNull);
+        await tap(find.text('I approve the new permissions'));
         await tap(find.text('Save and disable'));
         final copy = UserScript.restore(jsonEncode(scripts)).single;
         expect(copy.origin.toString(), url);
@@ -737,6 +921,23 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Script baru'), findsOneWidget);
     expect(t.takeException(), isNull);
+  });
+
+  testWidgets('Indonesian installation errors show the affected line and a local recovery action', (t) async {
+    await t.pumpWidget(const MaterialApp(locale: Locale('id'), supportedLocales: S.supportedLocales,
+        localizationsDelegates: S.localizationsDelegates, home: UserScriptsScreen(scripts: [])));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Tambah script'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Script baru'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField), _script.replaceFirst('https://files.test', 'https://asmr.one'));
+    await t.tap(find.text('Pratinjau'));
+    await t.pumpAndSettle();
+    expect(find.text('Belum dipasang'), findsOneWidget);
+    expect(find.textContaining('Baris 6: @match'), findsOneWidget);
+    expect(find.text('Ubah sumber'), findsOneWidget);
+    expect(find.text('Not installed'), findsNothing);
   });
 
   testWidgets('Script consent shows scope, exclusions and source; unsupported grants stay disabled', (t) async {
@@ -797,7 +998,9 @@ document.title = "changed";
     expect(scoped.active(Uri.parse('https://host.test/album/account/private')), isFalse);
     expect(scoped.active(Uri.parse('https://host.test:444/album/page')), isFalse);
     expect(() => UserScript.parse(mixed.replaceFirst('host.test', 'asmr.one')), throwsFormatException);
-    expect(() => UserScript.parse(mixed.replaceFirst('account/*', '*/private')), throwsFormatException);
+    final wildcard = UserScript.parse(mixed.replaceFirst('account/*', '*/private'))..enabled = true;
+    expect(wildcard.active(Uri.parse('https://host.test/album/a/private')), isFalse);
+    expect(wildcard.active(Uri.parse('https://host.test/album/a/public')), isTrue);
     final moved = await Process.run('node', ['-e', '''
 global.window = global.top = global;
 global.location = {origin: "https://host.test", pathname: "/album/page"};
@@ -809,8 +1012,8 @@ end();
 if (document.title !== "original") process.exit(1);
 '''], environment: {'LD_LIBRARY_PATH': ''});
     expect(moved.exitCode, 0, reason: moved.stderr.toString());
-    final blocked = UserScript.parse(source(match, 'GM_xmlhttpRequest', 'document-end'))..enabled = true;
-    expect(blocked.unsupported, ['GM_xmlhttpRequest']);
+    final blocked = UserScript.parse(source(match, 'GM_cookie', 'document-end'))..enabled = true;
+    expect(blocked.unsupported, ['GM_cookie']);
     expect(blocked.rules(), isEmpty);
     for (final when in ['document-start', 'document-end', 'document-idle']) {
       final script = UserScript.parse(source(match, 'GM_addStyle', when));

@@ -27,10 +27,13 @@ import androidx.webkit.WebStorageCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
+import androidx.webkit.WebViewRenderProcess;
+import androidx.webkit.WebViewRenderProcessClient;
 
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.Set;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +64,9 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
     private WebView tab;
     private String downloadTarget;
     private final List<ScriptHandler> scripts = new ArrayList<>();
+    private final Map<String, Set<String>> scriptOrigins = new HashMap<>();
+    private final Set<String> reported = new HashSet<>();
+    private boolean popupReported;
     private int generation;
     private static boolean overridingProxy;
     private static boolean clearing;
@@ -225,11 +231,30 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
     void install(List<Map<String, Object>> rules) {
         for (ScriptHandler script : scripts) script.remove();
         scripts.clear();
+        scriptOrigins.clear();
+        reported.clear();
         if (rules == null || rules.isEmpty()) return;
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROCESS)
+                || !WebViewCompat.isMultiProcessEnabled()
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE)
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_VIEW_RENDERER_TERMINATE)) {
             channel.invokeMethod("unsupportedScripts", null);
             return;
         }
+        // Scripts can block the JS thread, including its timers. Let Android
+        // detect an unresponsive renderer outside that process.
+        WebViewCompat.setWebViewRenderProcessClient(tab, new WebViewRenderProcessClient() {
+            @Override public void onRenderProcessUnresponsive(WebView view, WebViewRenderProcess process) {
+                if (view != tab || scripts.isEmpty() || process == null) return;
+                String host = DownloadOrigin.host(view.getUrl());
+                if (host == null || !scriptOrigins.values().stream().anyMatch(s -> s.contains("https://" + host))) return;
+                channel.invokeMethod("scriptHang", host);
+                process.terminate();
+            }
+
+            @Override public void onRenderProcessResponsive(WebView view, WebViewRenderProcess process) {}
+        });
         for (Map<String, Object> rule : rules) {
             Set<String> origins = new HashSet<>();
             for (Object host : (List<?>) rule.get("hosts")) {
@@ -237,6 +262,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 if (host instanceof String && host.equals(DownloadOrigin.host(origin))) origins.add(origin);
             }
             if (!origins.isEmpty()) {
+                scriptOrigins.put((String) rule.get("key"), origins);
                 scripts.add(WebViewCompat.addDocumentStartJavaScript(tab, (String) rule.get("code"), origins));
             }
         }
@@ -265,11 +291,23 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
         settings.setJavaScriptEnabled(true);
         tab.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onCreateWindow(WebView view, boolean dialog, boolean gesture, Message msg) {
-                channel.invokeMethod("blocked", null);
+                if (!popupReported) channel.invokeMethod("blocked", null);
+                popupReported = true;
                 return false;
             }
             @Override public void onPermissionRequest(PermissionRequest request) { request.deny(); }
-            @Override public boolean onConsoleMessage(ConsoleMessage message) { return true; }
+            @Override public boolean onConsoleMessage(ConsoleMessage message) {
+                // Page-controlled, diagnostic only. Never forward source,
+                // exception text, page URLs or arbitrary console messages.
+                String text = message.message();
+                if (tab == null || text == null || text.length() > 96 || !text.startsWith("hiraukan-script:")) return true;
+                String[] parts = text.split(":", -1);
+                if (parts.length != 3 || !parts[2].matches("run|api|limit")) return true;
+                Set<String> sites = scriptOrigins.get(parts[1]);
+                if (sites != null && sites.contains("https://" + DownloadOrigin.host(tab.getUrl())) && reported.add(text))
+                    channel.invokeMethod("scriptError", Arrays.asList(parts[1], parts[2]));
+                return true;
+            }
         });
         tab.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -286,6 +324,8 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
                 if (view != tab) return;
                 downloadTarget = null;
+                popupReported = false;
+                reported.clear();
                 if (DownloadOrigin.host(url) == null) {
                     view.stopLoading();
                     channel.invokeMethod("blocked", null);
@@ -338,6 +378,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
         generation++;
         downloadTarget = null;
         scripts.clear();
+        scriptOrigins.clear();
         WebView old = tab;
         tab = null;
         if (old == null) return;

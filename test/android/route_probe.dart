@@ -55,13 +55,20 @@ void main() {
       ...(UserScript.parse('''
 // ==UserScript==
 // @name Test $phase
-// @include https://timing.test/*
+// @match *://*/*
 // @exclude https://timing.test/private/*
+// @exclude /^https:\\/\\/timing\\.test\\/(?!open|muted|private\\/).*/
 // @run-at document-$phase
-// @grant none
+// @require https://cdn.test/phase.js
+// @grant GM_setValue
+// @grant GM_getValue
 // ==/UserScript==
-(window.events ??= []).push("$phase:" + document.readyState);
-''')..enabled = true).rules(),
+GM_setValue("phase",phase);
+(window.events ??= []).push(GM_getValue("phase") + ":" + document.readyState);
+''')
+        ..selected.add('timing.test')
+        ..libraries['https://cdn.test/phase.js'] = ScriptLibrary('const phase="$phase";')
+        ..enabled = true).rules(),
   ]));
 }
 

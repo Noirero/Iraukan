@@ -102,22 +102,55 @@ first; local scripts may suggest a direct `@downloadURL` or `@updateURL`.
 The user must submit the URL. Source and site preferences live in private
 no-backup storage, outside portable exports, since code can include secrets.
 
-Only literal
-HTTPS `@match`/`@include` hosts with exact paths or a terminal `*` are supported.
-The preview lists omitted positive patterns. Invalid `@exclude` and
-`@exclude-match` rules block installation rather than broadening access.
-Limits bound parsing and WebView injection: 1 MiB per script, 3 MiB and 12
-scripts total, 128 accepted patterns, 32 omitted patterns and 64 grants per
-script. Each enabled script crosses the platform channel once for all its sites.
+The preview distinguishes metadata support from successful execution.
+`@match` and `@include` support HTTPS, wildcard schemes (HTTPS only), exact
+and wildcard hosts, and path globs. Wildcards never register wildcard origins
+in WebView. Select up to 32 additional exact sites before enabling. Review
+the permission delta when updating. Account sites are always excluded.
+The preview lists omitted positive patterns. Unsupported `@exclude` or
+`@exclude-match` rules allow inspection but block activation. `@include`
+and `@exclude` accept a bounded subset of anchored URL regexes: fixed
+alternatives, simple subdomain prefixes, fixed negative lookahead and limited
+wildcards. Arbitrary repetitions and backreferences are unsupported.
+
+Review each HTTPS `@require` before use. Downloading needs a separate tap;
+the preview shows the URL, size, SHA-256 and code. No redirects or arbitrary
+queries (only numeric version parameters). Saved copies are checked on restore,
+run in declaration order and are never silently refreshed. Budgets: 1 MiB per
+source, 8 libraries per script, 3 MiB total including libraries, 12 scripts,
+128 accepted patterns, 8 regexes, 32 omitted rules and 64 grants per script.
+URLs over 4096 characters do not run scripts. Each enabled script crosses
+the platform channel once for all its sites.
 The indicator counts enabled matching rules once per script, not successful
 executions. The user can inspect source before granting all listed domains.
 Start/end/idle correspond to document start, DOMContentLoaded and a task
-after load. Grants: `none`, `GM_addStyle`, `GM_info`, `GM.addStyle`, `GM.info`.
-No external dependencies, auto-update or native JS bridge. Scripts run in
-the site's own JS environment, not a security sandbox: they can alter or
-transmit page content, and CSP may block execution. Use trusted scripts only.
-Disable for a site in the browser or turn off/delete in the menu. Clearing
-browser data clears the site's storage, not imported scripts. See
+after load. Supported grants include `none`, `GM_addStyle`, `GM_info`,
+`GM.addStyle`, `GM.info` and limited legacy and modern helpers:
+
+- `getValue`, `setValue`, `deleteValue` and `listValues` use JSON in site
+  storage, keyed by namespace and name (32,768 characters). Site-visible,
+  not a secret store. Clearing browser data removes values, not scripts.
+- `registerMenuCommand` and `unregisterMenuCommand` use an in-page menu.
+  `setClipboard` and `openInTab` queue visible actions (three each per
+  script per document). Each requires a trusted tap. Copy uses the web
+  clipboard if available. HTTPS links use the **current** tab, not popups.
+- `window.onurlchange` observes history and hash events. URL changes do not
+  unload already running page code. Safe mode mutes the site and reloads.
+- `GM_xmlhttpRequest` / `GM.xmlHttpRequest` use browser CORS, anonymous HTTPS
+  GET, no custom headers or redirects, text/JSON only. Current host plus
+  up to 16 declared exact `@connect` sites; wildcard access is denied.
+  Limits: 12 requests per script/document, 10 seconds, 256 KiB per response.
+
+No auto-update or privileged JS bridge. Scripts run in the site's JS
+environment, not a security sandbox. They can alter or transmit page content;
+the helper limits do not restrict ordinary page JS. CSP may block execution.
+Use trusted scripts only. The last issue is a category, never raw exceptions
+or URLs. Page reports are untrusted. A supported multiprocess WebView is
+required: if Android reports a hung script-bearing page, the browser mutes
+its scripts and requests renderer termination. This is not a CPU quota.
+Manual list export includes site preferences. Include code only by explicit
+choice. Libraries and site storage are excluded. Imports stay off and require
+matching source hashes for settings-only rows. See
 [VPN routing](ANDROID_VPN.md#erovoice-download-browser).
 
 Automatic mode tries playable mirrors until one produces a usable audio track. An available manual choice stays selected even when it fails or returns no audio. If a work lacks that choice, automatic resolution applies only to that work; only an explicit selection changes the saved preference. History resumes its recorded source. The existing player, queue, speed controls, sleep timer and background playback are reused instead of introducing a second player.
