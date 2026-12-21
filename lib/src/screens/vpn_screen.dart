@@ -12,11 +12,11 @@ String _text(BuildContext context, String id, String en) =>
 
 String vpnProxyNotice(BuildContext context) => _text(
   context,
-  'Matikan VPN Iraukan sebelum mengganti proxy.',
-  'Turn off Iraukan VPN before changing the proxy.',
+  'Matikan VPN Hiraukan sebelum mengganti proxy.',
+  'Turn off Hiraukan VPN before changing the proxy.',
 );
 
-String _title(BuildContext context) => _text(context, 'VPN Iraukan', 'Iraukan VPN');
+String _title(BuildContext context) => _text(context, 'VPN Hiraukan', 'Hiraukan VPN');
 
 String _status(BuildContext context, VpnController vpn) {
   final name = vpn.profiles[vpn.selected] ?? '';
@@ -215,8 +215,8 @@ class VpnScreen extends ConsumerWidget {
               children: [
                 Text(
                   t(
-                    'Jika jaringan memblokir sumber ASMR, gunakan config WireGuard milikmu. Iraukan tidak memiliki server VPN sendiri.',
-                    'If your network blocks ASMR sources, use your own WireGuard config. Iraukan has no VPN servers.',
+                    'Jika jaringan memblokir sumber ASMR, gunakan config WireGuard milikmu. Hiraukan tidak memiliki server VPN sendiri.',
+                    'If your network blocks ASMR sources, use your own WireGuard config. Hiraukan has no VPN servers.',
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -237,8 +237,8 @@ class VpnScreen extends ConsumerWidget {
                             Semantics(
                               label: _title(context),
                               child: Switch(
-                                value: vpn.wanted,
-                                onChanged: ready && (vpn.wanted || canConnect)
+                                value: vpn.phase == VpnPhase.connected,
+                                onChanged: ready && (vpn.phase == VpnPhase.connected || canConnect)
                                     ? (on) => on ? vpn.run('connect', id: vpn.selected) : vpn.run('off')
                                     : null,
                               ),
@@ -250,8 +250,8 @@ class VpnScreen extends ConsumerWidget {
                         if (failed) ...[
                           Text(
                             t(
-                              'Koneksi Iraukan diblokir. Coba lagi, pilih config lain atau matikan VPN.',
-                              'Iraukan traffic is blocked. Retry, choose another config or turn off the VPN.',
+                              'Tunnel tidak tersambung. Koneksi aplikasi tetap diblokir. Coba lagi atau matikan perlindungan VPN.',
+                              'Tunnel disconnected. App traffic remains blocked. Retry or turn off VPN protection.',
                             ),
                           ),
                           FilledButton(
@@ -414,8 +414,8 @@ class VpnScreen extends ConsumerWidget {
                 ),
                 Text(
                   t(
-                    'Android hanya mengizinkan satu VPN aktif. VPN Iraukan dan VPN lain dapat saling memutus. Hanya Iraukan yang memakai tunnel ini. Saat rute berubah, pemutaran online dan unduhan berhenti. Lanjutkan secara manual.',
-                    'Android allows one active VPN. Iraukan and another VPN can disconnect each other. Only Iraukan uses this tunnel. Route changes stop streaming and pause downloads. Resume manually.',
+                    'VPN lain dapat menggantikan VPN Hiraukan. Browser tautan dan unduhan dari browser memakai jaringan di luar tunnel Hiraukan. Saat rute berubah, lanjutkan pemutaran online dan unduhan secara manual.',
+                    'Another VPN can replace Hiraukan VPN. The link browser and its downloads use a network outside the Hiraukan tunnel. Resume streaming and downloads manually after a route change.',
                   ),
                 ),
               ],

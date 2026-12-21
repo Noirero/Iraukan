@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
@@ -42,6 +44,33 @@ const eroRef = UnifiedSourceRef(
   canonicalId: 'RJ123456',
   detailUrl: 'https://e.erovoice.us/2026/09/garden.html',
 );
+
+// Reduced Blogger entries from the Dec 19 feed. Keep the alternate permalinks,
+// nested rows, spacing and shared href, but replace the short-link codes.
+String eroFeed({String code = 'RJ01697569', String? links, String? path}) {
+  final primary = code == 'RJ01697569';
+  final slug = path ?? (primary ? '75694-atarimasu' : '83517-niyaniya');
+  final mirrors = links ?? '''
+    <div>Download link</div><div><div><a href="https://ouo.io/a">TeraBox </a>| <a href="https://ouo.io/b">MEGA </a>| <a href="https://ouo.io/c">Pixeldrain&nbsp;</a></div>
+    <div><br /></div><div><a href="https://ouo.io/${primary ? 'c' : 'd'}">MediaFire </a>| <a href="https://ouo.io/e">ReSharer</a></div></div>''';
+  return jsonEncode({
+    'feed': {
+      'entry': [
+        {
+          'title': {r'$t': '$code Fixture'},
+          'content': {
+            'type': 'html',
+            r'$t': '<div class="separator" style="clear: both;">File Size : ${primary ? 346 : 330} MB</div>$mirrors',
+          },
+          'link': [
+            {'rel': 'alternate', 'href': 'http://e.erovoice.us/2026/11/$slug.html'},
+          ],
+        },
+      ],
+    },
+  });
+}
+
 const eroPage = '''
   <h1 class="post-title">[RJ123456] Evening garden</h1>
   <article class="post-body">

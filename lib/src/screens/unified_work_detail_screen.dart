@@ -44,6 +44,7 @@ import '../widgets/global_audio_player_wrapper.dart';
 import '../widgets/review_progress_dialog.dart';
 import '../widgets/unified_resource_files.dart';
 import '../widgets/unified_work_library_actions.dart';
+import 'ero_voice_browser.dart';
 import 'work_detail_screen.dart';
 
 final sourceSubtitleServiceProvider = Provider((ref) => SourceSubtitleService.instance);
@@ -290,6 +291,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         : bundle.sources.where((s) => s.source == manual).firstOrNull;
     setState(() {
       if (_source != target) _switchTo(target);
+      if (target?.source == UnifiedSourceKind.eroVoice && _downloadList != null) {
+        _downloadList = null;
+        _updateLocalFiles();
+      }
       _directFailure = null;
       _detailError = _trackError = false;
       _loadingTracks = _loadingDetail = target != null;
@@ -921,7 +926,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         ? [Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)]
         : children;
     final downloadOnly = _text('Khusus unduhan', 'Download only');
-    final unreadable = only && !_loadingTracks && (_trackError || files?.downloads.isEmpty == true);
+    final unreadable = only && !_loadingTracks &&
+        (_trackError || (files?.downloads.isEmpty == true && files?.hasPages != true));
     final manual = bundle == null ? null : _manualSource(bundle);
     final auto = _text('Otomatis', 'Automatic');
     final download = _text('Unduh file', 'Download files');
@@ -1113,6 +1119,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                 )
               else
                 Text(resourceHeading(context, only), style: style.titleMedium),
+              if (only)
+                EroVoicePicker(
+                  key: ValueKey(widget.work.id),
+                  work: widget.work,
+                  queue: ref.read(unifiedDownloadsProvider),
+                ),
               if (_loadingTracks || (_restoring && !_trackError))
                 const Center(child: CircularProgressIndicator()),
               if (_trackError || unreadable)

@@ -13,12 +13,23 @@ class DownloadTask extends Equatable {
   final int workId;
   final String workTitle;
   final String fileName;
+  // For display only. Archive/provider names never select a filesystem path.
+  final String? resourcePath;
   final String downloadUrl;
+  bool get fromBrowser => hash?.startsWith('ero_voice:browser:') == true;
+  bool get canExtract => status == DownloadStatus.completed &&
+      hash?.startsWith('ero_voice:') == true &&
+      RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(fileName);
+  bool get needsBrowser =>
+      fromBrowser && downloadUrl.isEmpty && status != DownloadStatus.completed;
   final String? hash;
   final int? totalBytes;
   final int downloadedBytes;
+  final int? bytesPerSecond; // Current transfer only. Never restore a stale rate.
   final DownloadStatus status;
   final String? error;
+  // Digest only: a raw ETag can identify a browser session.
+  final String? partialValidator;
   final DateTime createdAt;
   final DateTime? completedAt;
   final Map<String, dynamic>? workMetadata; // 作品详情元数据，用于离线预览
@@ -28,12 +39,15 @@ class DownloadTask extends Equatable {
     required this.workId,
     required this.workTitle,
     required this.fileName,
+    this.resourcePath,
     required this.downloadUrl,
     this.hash,
     this.totalBytes,
     this.downloadedBytes = 0,
+    this.bytesPerSecond,
     this.status = DownloadStatus.pending,
     this.error,
+    this.partialValidator,
     required this.createdAt,
     this.completedAt,
     this.workMetadata,
@@ -61,12 +75,15 @@ class DownloadTask extends Equatable {
     int? workId,
     String? workTitle,
     String? fileName,
+    String? resourcePath,
     String? downloadUrl,
     String? hash,
     int? totalBytes,
     int? downloadedBytes,
+    int? bytesPerSecond,
     DownloadStatus? status,
     String? error,
+    String? partialValidator,
     DateTime? createdAt,
     DateTime? completedAt,
     Map<String, dynamic>? workMetadata,
@@ -76,12 +93,16 @@ class DownloadTask extends Equatable {
       workId: workId ?? this.workId,
       workTitle: workTitle ?? this.workTitle,
       fileName: fileName ?? this.fileName,
+      resourcePath: resourcePath ?? this.resourcePath,
       downloadUrl: downloadUrl ?? this.downloadUrl,
       hash: hash ?? this.hash,
       totalBytes: totalBytes ?? this.totalBytes,
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+      bytesPerSecond: (status ?? this.status) == DownloadStatus.downloading
+          ? bytesPerSecond ?? this.bytesPerSecond : null,
       status: status ?? this.status,
       error: status == DownloadStatus.pending ? null : error ?? this.error,
+      partialValidator: status == DownloadStatus.completed ? null : partialValidator ?? this.partialValidator,
       createdAt: createdAt ?? this.createdAt,
       completedAt: completedAt ?? this.completedAt,
       workMetadata: workMetadata ?? this.workMetadata,
@@ -94,12 +115,15 @@ class DownloadTask extends Equatable {
       'workId': workId,
       'workTitle': workTitle,
       'fileName': fileName,
-      'downloadUrl': downloadUrl,
+      if (resourcePath != null) 'resourcePath': resourcePath,
+      // Host links may grant access via the path as well as the query.
+      'downloadUrl': fromBrowser ? '' : downloadUrl,
       'hash': hash,
       'totalBytes': totalBytes,
       'downloadedBytes': downloadedBytes,
       'status': status.name,
       'error': error,
+      if (fromBrowser && partialValidator != null) 'partialValidator': partialValidator,
       'createdAt': createdAt.toIso8601String(),
       'completedAt': completedAt?.toIso8601String(),
       // workMetadata 不序列化到 SharedPreferences，会从硬盘的 work_metadata.json 加载
@@ -115,7 +139,8 @@ class DownloadTask extends Equatable {
       workId: workId,
       workTitle: json['workTitle'] as String,
       fileName: fileName,
-      downloadUrl: json['downloadUrl'] as String,
+      resourcePath: json['resourcePath'] is String ? json['resourcePath'] : null,
+      downloadUrl: hash?.startsWith('ero_voice:browser:') == true ? '' : json['downloadUrl'] as String,
       hash: hash,
       totalBytes: json['totalBytes'] as int?,
       downloadedBytes: json['downloadedBytes'] as int? ?? 0,
@@ -124,6 +149,7 @@ class DownloadTask extends Equatable {
         orElse: () => DownloadStatus.pending,
       ),
       error: json['error'] as String?,
+      partialValidator: json['partialValidator'] as String?,
       createdAt: DateTime.parse(json['createdAt'] as String),
       completedAt: json['completedAt'] != null
           ? DateTime.parse(json['completedAt'] as String)
@@ -139,12 +165,15 @@ class DownloadTask extends Equatable {
         workId,
         workTitle,
         fileName,
+        resourcePath,
         downloadUrl,
         hash,
         totalBytes,
         downloadedBytes,
+        bytesPerSecond,
         status,
         error,
+        partialValidator,
         createdAt,
         completedAt,
         workMetadata,

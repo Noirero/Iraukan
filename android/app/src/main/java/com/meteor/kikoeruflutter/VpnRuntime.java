@@ -49,6 +49,9 @@ final class VpnRuntime {
     private Session session;
     private ScheduledFuture<?> heartbeat;
     private String failure = "interrupted";
+    private boolean revoked;
+    private volatile IraukanVpnService owner;
+    private volatile HttpsURLConnection verification;
     private String ip, country;
     private long checked, verifiedAt;
 
@@ -111,6 +114,7 @@ final class VpnRuntime {
     /** Keep the process pinned to the lost Network until an explicit route
      * change. Android fails new sockets and DNS on a disconnected binding. */
     private void stop() throws Exception {
+        DownloadNetwork.closeRoute();
         ip = country = null;
         if (heartbeat != null) heartbeat.cancel(false);
         Session old = session;
@@ -129,6 +133,8 @@ final class VpnRuntime {
     }
 
     void arm(String id) throws Exception {
+        revoked = false;
+        owner = null;
         if (!store.required()) throw new VpnProfile.Invalid("storage");
         failure = "permission";
         stop();
@@ -136,10 +142,36 @@ final class VpnRuntime {
     }
 
     void off() throws Exception {
+        owner = null;
         stop();
         if (!cm.bindProcessToNetwork(null)) throw new VpnProfile.Invalid("service");
         store.require(false);
         failure = "interrupted";
+    }
+
+    // Android revokes this service when another VPN takes over. Do not turn
+    // ordinary network loss, failed verification or permission denial into Off.
+    void revoked(IraukanVpnService service) {
+        // Don't wait for the heartbeat's read timeout on a dead route.
+        HttpsURLConnection pending = verification;
+        worker.execute(() -> {
+            if (owner != service) return;
+            try {
+                off();
+                revoked = true;
+                publish();
+            } catch (Exception | LinkageError e) {
+                fail("service");
+            }
+        });
+        if (owner == service && pending != null) {
+            try { pending.disconnect(); } catch (RuntimeException ignored) { /* teardown already queued */ }
+        }
+    }
+
+    void startService() throws Exception {
+        IraukanVpnService.start(app);
+        owner = IraukanVpnService.current();
     }
 
     void connect() {
@@ -153,7 +185,7 @@ final class VpnRuntime {
             // transport must be created without the previous (dead) binding.
             if (!cm.bindProcessToNetwork(null)) throw new VpnProfile.Invalid("service");
             if (backend == null) backend = new GoBackend(app);
-            IraukanVpnService.start(app);
+            startService();
             Session next = new Session(config);
             cm.registerDefaultNetworkCallback(next);
             session = next;
@@ -163,6 +195,7 @@ final class VpnRuntime {
                 throw new VpnProfile.Invalid("route");
             check();
             if (session == next) {
+                owner.verified();
                 heartbeat = worker.scheduleWithFixedDelay(() -> {
                     if (session == next) {
                         check();
@@ -190,6 +223,7 @@ final class VpnRuntime {
             long before = required ? backend.getStatistics(session).totalRx() : 0;
             URL url = new URL("https://www.cloudflare.com/cdn-cgi/trace");
             connection = (HttpsURLConnection) network.openConnection(url, Proxy.NO_PROXY);
+            if (required) verification = connection;
             connection.setUseCaches(false);
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(8000);
@@ -216,6 +250,7 @@ final class VpnRuntime {
             if (store.required()) fail("check");
             else failure = "check";
         } finally {
+            verification = null;
             if (connection != null) connection.disconnect();
         }
     }
@@ -226,6 +261,7 @@ final class VpnRuntime {
         boolean connected = required && session != null && session.valid()
                 && ip != null && SystemClock.elapsedRealtime() - verifiedAt < 90000;
         state.put("state", !required ? "off" : connected ? "connected" : "failed");
+        if (revoked && !required) state.put("revoked", true);
         if (!connected && required) state.put("reason", session == null ? failure : "interrupted");
         if (ip != null && (connected || !required)) {
             state.put("ip", ip);

@@ -1,0 +1,13 @@
+libarchive-android 1.1.6
+Copyright 2023 Google LLC
+Apache-2.0 (see ../wireguard/COPYING)
+https://github.com/zhanghai/libarchive-android/tree/v1.1.6
+
+Native dependencies of this build:
+libarchive 3.8.1 (libarchive-LICENSE)
+bzip2 (bzip2-LICENSE)
+LZ4 (lz4-LICENSE)
+Zstandard (zstd-LICENSE)
+XZ liblzma (0BSD)
+Mbed TLS (Apache-2.0, see ../wireguard/COPYING)
+Android platform zlib

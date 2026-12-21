@@ -13,12 +13,15 @@ import '../models/audio_track.dart';
 import '../models/download_task.dart';
 import '../models/work.dart';
 import '../providers/audio_provider.dart';
+import '../screens/ero_voice_browser.dart';
 import '../services/download_file_path_service.dart';
 import '../services/download_service.dart';
+import 'archive_action.dart';
 import '../services/ero_voice_file.dart';
 import '../services/file_name_translation_service.dart';
 import '../services/track_playback_progress_store.dart';
 import '../services/translation_service.dart';
+import '../sources/ero_voice_source_adapter.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_tree_utils.dart';
 import '../utils/local_file_url.dart';
@@ -99,8 +102,17 @@ class UnifiedFiles {
     // Index matching tasks once, without renaming existing files.
     final savedKeys = <String, String>{};
     if (ero) {
+      for (final file in resolved.files.whereType<Map>()) {
+        if (file['type'] == 'downloadPage' && file['pageUrl'] is String) {
+          final url = file['pageUrl'] as String;
+          pageCounts[url] = (pageCounts[url] ?? 0) + 1;
+        }
+      }
       for (final task in queue.tasks) {
-        if (task.workId != work.id || task.hash?.startsWith('ero_voice:') != true) continue;
+        if (task.workId != work.id || task.fromBrowser ||
+            task.hash?.startsWith('ero_voice:') != true) {
+          continue;
+        }
         final saved = Uri.tryParse(task.downloadUrl);
         if (saved == null || !saved.hasAuthority) continue;
         final key = EroVoiceFile.key(saved);
@@ -193,6 +205,8 @@ class UnifiedFiles {
   final String? host;
   final Map<String, String> offline;
   final downloads = <String, _Download>{};
+  final pageCounts = <String, int>{};
+  bool get hasPages => pageCounts.isNotEmpty;
   String? taskHash(String? hash) =>
       resolved.source.source == UnifiedSourceKind.asmrOne ? hash : downloads[hash]?.taskHash;
   bool hasSubtitle = false;
@@ -205,6 +219,8 @@ class UnifiedFiles {
     final native = source.source == UnifiedSourceKind.asmrOne;
     final keys = {for (final item in downloads.values) item.hash: item.taskHash};
     final listed = keys.values.toSet();
+    final folders = <String, List<dynamic>>{};
+    final leaves = rows.whereType<Map>().toList();
     for (final task in queue.tasks) {
       final key = task.hash;
       if (task.workId != work.id ||
@@ -213,21 +229,42 @@ class UnifiedFiles {
           listed.contains(key)) {
         continue;
       }
-      final name = native
+      final resource = task.resourcePath;
+      final parts = source.source == UnifiedSourceKind.eroVoice && key.startsWith('ero_voice:import:') &&
+          resource != null && EroVoiceFile.resource(resource) ? resource.split('/') : null;
+      final name = parts != null ? parts.last : task.fromBrowser || key.startsWith('ero_voice:import:')
+          ? task.fileName.split('/').last.replaceFirst(RegExp(r'^[0-9a-f]{16}-'), '')
+          : native
           ? task.fileName
           : Uri.tryParse(task.downloadUrl)?.pathSegments.lastOrNull ?? task.fileName.split('/').last;
       if (native && !FileTreeUtils.isAudio({'title': name})) continue;
-      rows.add({
+      var parent = rows;
+      if (parts != null) {
+        var prefix = '';
+        for (final segment in parts.take(parts.length - 1)) {
+          prefix = '$prefix/$segment';
+          parent = folders.putIfAbsent(prefix, () {
+            final children = <dynamic>[];
+            parent.add({'title': segment, 'type': 'folder', 'children': children, 'localOnly': true});
+            return children;
+          });
+        }
+      }
+      final ext = EroVoiceFile.extension(name);
+      final leaf = {
         'title': name,
         'hash': key,
-        'type': native || EroVoiceFile.audio.contains(EroVoiceFile.extension(name)) ? 'audio' : 'archive',
+        'type': native || EroVoiceFile.audio.contains(ext) ? 'audio'
+            : EroVoiceFile.images.contains(ext) ? 'image' : EroVoiceFile.texts.contains(ext) ? 'text' : 'archive',
         'localOnly': true,
-      });
+      };
+      parent.add(leaf);
+      leaves.add(leaf);
       keys[key] = key;
     }
     final tracks = <AudioTrack>[];
     final indices = Map<Map, int>.identity();
-    for (final file in rows.whereType<Map>()) {
+    for (final file in leaves) {
       final key = keys[file['hash']];
       final path = offline[key];
       if (key == null ||
@@ -512,7 +549,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(resourceHeading(context, only), style: Theme.of(context).textTheme.titleMedium),
-            if (resolved.files.isNotEmpty)
+            if (resolved.files.whereType<Map>().any((f) => f['type'] != 'downloadPage'))
               Tooltip(
                 message: translate,
                 child: TextButton.icon(
@@ -530,6 +567,11 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
           ],
         ),
         if (_translating) const LinearProgressIndicator(),
+        if (only && files.hasPages)
+          Text(_textFor(
+            'Waspadai tombol unduh palsu.',
+            'Watch for fake download buttons.',
+          )),
         if (_failed)
           Text(_textFor('Nama belum dapat diterjemahkan.', 'Names could not be translated.')),
         if (!only && tracks.isNotEmpty)
@@ -562,11 +604,46 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
               final children = file['children'];
               final index = resolved.trackIndices[file];
               final original = _name(file);
+              if (only && file['type'] == 'downloadPage') {
+                final origin = files;
+                final url = file['pageUrl']?.toString() ?? '';
+                if (!EroVoiceSourceAdapter.downloadPage(url)) return const SizedBox.shrink();
+                final shared = (files.pageCounts[url] ?? 0) > 1;
+                final theme = Theme.of(context);
+                final subtitle = '${_textFor("Halaman iklan", "Ad page")} · ${Uri.parse(url).host}';
+                final sharedLabel = _textFor('Tautan yang sama', 'Shared link');
+                void openHost() => Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => EroVoiceBrowser(work: origin.work, queue: origin.queue, url: url),
+                ));
+                return Card.outlined(
+                  clipBehavior: Clip.antiAlias,
+                  child: Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    onTap: openHost,
+                    label: [original, subtitle, if (shared) sharedLabel].join(', '),
+                    child: InkWell(
+                      onTap: openHost,
+                      child: Padding(padding: const EdgeInsets.all(16), child: Row(children: [
+                        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text(original, style: theme.textTheme.titleLarge),
+                          Text(subtitle, style: theme.textTheme.bodySmall),
+                          if (shared) Text(sharedLabel,
+                              style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary)),
+                        ])),
+                        const SizedBox(width: 8),
+                        Icon(Icons.arrow_outward, color: theme.colorScheme.primary),
+                      ])),
+                    ),
+                  ),
+                );
+              }
               final name = _showTranslation ? _translated[original] ?? original : original;
               if (children is List || _type(file) == 'folder') {
                 return ExpansionTile(
                   key: ObjectKey(file),
                   tilePadding: EdgeInsets.zero,
+                  childrenPadding: file['localOnly'] == true ? const EdgeInsetsDirectional.only(start: 4) : null,
                   leading: const Icon(Icons.folder_outlined),
                   title: Text(
                     name.isEmpty ? _textFor('Folder tanpa nama', 'Unnamed folder') : name,
@@ -644,7 +721,11 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                               formatBytes(task!.totalBytes!),
                           ].join(' · '),
                         ),
-                        if (_type(file) == 'archive')
+                        if (task != null && task.canExtract)
+                          ArchiveAction(files.queue, task)
+                        else if (RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(original))
+                          Text(archiveNotice(context))
+                        else if (_type(file) == 'archive')
                           Text(
                             _textFor(
                               'Arsip perlu diekstrak sebelum diputar.',
@@ -794,10 +875,13 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
         bytes.add(block);
       }
       if (!mounted || bytes.isEmpty) throw const FormatException();
+      final picture = image ? MemoryImage(bytes.takeBytes()) : null;
       final content = image
           ? InteractiveViewer(
-              child: Image.memory(
-                bytes.takeBytes(),
+              child: Image(
+                image: file['localOnly'] == true
+                    ? ResizeImage(picture!, width: 1600, height: 1600, policy: ResizeImagePolicy.fit)
+                    : picture!,
                 fit: BoxFit.contain,
                 errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined),
               ),

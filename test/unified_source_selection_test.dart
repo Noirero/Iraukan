@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dio/dio.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,6 +23,7 @@ import 'package:kikoeru_flutter/src/providers/recommendation_provider.dart';
 import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
+import 'package:kikoeru_flutter/src/screens/user_scripts_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_file_url_resolver.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
@@ -32,7 +34,9 @@ import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/subtitle_language_settings.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
+import 'package:kikoeru_flutter/src/services/user_scripts.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
+import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/asmr_hentai_net_source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/ero_voice_source_adapter.dart';
@@ -174,13 +178,41 @@ class _Playback extends StateNotifier<AudioPlayerState>
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _CancelPicker extends FilePicker {
+  int calls = 0;
+  @override
+  Future<FilePickerResult?> pickFiles({
+    FileType type = FileType.any, List<String>? allowedExtensions, String? dialogTitle,
+    String? initialDirectory, Function(FilePickerStatus)? onFileLoading,
+    bool? allowCompression, bool? allowMultiple, bool? withData,
+    int? compressionQuality, bool? withReadStream, bool? lockParentWindow,
+    bool? readSequential,
+  }) async {
+    calls++;
+    return null;
+  }
+}
+
 class _Queue extends Fake implements DownloadService {
+  @override
+  ValueNotifier<ArchiveProgress>? archiveProgress(DownloadTask task) => null;
   final changes = StreamController<List<DownloadTask>>.broadcast();
   @override
   List<DownloadTask> tasks = [];
   final paths = <String, String>{};
   final queued = <String>[];
   final urls = <String>[];
+  final confirmed = <(int, String, String, int?)>[];
+  MethodChannel? approved;
+  @override
+  Future<EnqueueResult> addBrowserDownload({
+    required int workId, required String workTitle, required String name, required String url, int? size, String? page,
+    MethodChannel? approvedTab,
+  }) async {
+    approved = approvedTab;
+    confirmed.add((workId, name, url, size));
+    return EnqueueResult.added;
+  }
   final files = <String, (String, String)>{};
   final keys = <String, String>{};
   @override
@@ -1895,6 +1927,260 @@ void main() {
     },
   );
 
+  testWidgets('RJ01697569 feed mirrors reach Resource Files when the permalink has no links', (t) async {
+    final dio = Dio();
+    var feed = eroFeed();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (r, h) {
+      final body = r.uri.path == '/feeds/posts/default'
+          ? feed
+          : '<html><title>Content Warning</title><body>Blogger</body></html>';
+      h.resolve(Response<String>(requestOptions: r, statusCode: 200, data: body));
+    }));
+    final adapter = EroVoiceSourceAdapter(dio: dio);
+    registry.clear();
+    final sources = Sources(adapters: [adapter], registry: registry);
+    final result = await t.runAsync(() => sources.search(keyword: 'RJ01697569', page: 1, pageSize: 40));
+    final queue = _Queue();
+    await show(t, result!.works.single, adapter: adapter, queue: queue);
+    await t.pumpAndSettle();
+    for (final label in ['TeraBox', 'MEGA', 'Pixeldrain', 'MediaFire', 'ReSharer']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.textContaining('Tautan yang sama'), findsNWidgets(2));
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsNothing);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
+    feed = eroFeed(links: '');
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Halaman iklan'), findsNothing);
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsOneWidget);
+    expect(queue.tasks, isEmpty);
+  });
+
+  testWidgets('EroVoice does not keep ad links during refresh, failure or picker cancellation', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    final picker = _CancelPicker();
+    FilePicker.platform = picker;
+    final queue = _Queue();
+    a.tracks = () async => [
+      for (final label in ['MediaFire', 'Pixeldrain'])
+        {'type': 'downloadPage', 'title': label, 'pageUrl': 'https://ouo.io/same'},
+    ];
+    await show(t, work, queue: queue);
+    expect(find.text('Halaman iklan · ouo.io'), findsNWidgets(2));
+    expect(find.byIcon(Icons.arrow_outward), findsNWidgets(2));
+    expect(find.textContaining('Tautan yang sama'), findsNWidgets(2));
+    expect(find.textContaining('tombol unduh palsu'), findsOneWidget);
+    expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsNothing);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    expect(find.byIcon(Icons.download_outlined), findsNothing);
+    await t.tap(find.text('Pilih file hasil unduhan'));
+    await t.pumpAndSettle();
+    expect(picker.calls, 1);
+    expect(queue.tasks, isEmpty);
+    final response = Completer<List<dynamic>>();
+    a.tracks = () => response.future;
+    await t.tap(find.byTooltip('Refresh semua sumber'));
+    await t.pump();
+    expect(find.textContaining('Halaman iklan'), findsNothing);
+    response.completeError(const FormatException());
+    await t.pumpAndSettle();
+    expect(find.textContaining('Halaman iklan'), findsNothing);
+    expect(find.text('Pilih file hasil unduhan'), findsOneWidget);
+  });
+
+  testWidgets('EroVoice large dark host cards announce shared links and return to the same work', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [
+      for (final label in ['MediaFire', 'Pixeldrain'])
+        {'type': 'downloadPage', 'title': label, 'pageUrl': 'https://ouo.press/shared'},
+    ];
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') return 1;
+      if (call.method == 'resize') return call.arguments;
+      return null;
+    });
+    await show(t, work, narrow: true, english: true, queue: _Queue());
+    for (final label in ['MediaFire', 'Pixeldrain']) {
+      expect(find.bySemanticsLabel('$label, Ad page · ouo.press, Shared link'), findsOneWidget);
+    }
+    expect(find.textContaining('fake download'), findsOneWidget);
+    await t.tap(find.byIcon(Icons.arrow_outward).first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Try another host'));
+    await t.pumpAndSettle();
+    expect(find.text('Pixeldrain'), findsOneWidget);
+    expect(find.text('Ad page · ouo.press'), findsNWidgets(2));
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('Safe mode revokes page access for this site only and keeps errors per script', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [
+      {'type': 'downloadPage', 'title': 'MEGA', 'pageUrl': 'https://ouo.press/fixture'},
+    ];
+    final messenger = t.binding.defaultBinaryMessenger;
+    late MethodChannel channel;
+    final updates = <List>[];
+    // Even if the private store is unavailable, the live tab must lose access.
+    messenger.setMockMethodCallHandler(const MethodChannel('hiraukan/download-tools'), (_) async => null);
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') {
+        channel = MethodChannel('hiraukan/download-page/${call.arguments['id']}');
+        messenger.setMockMethodCallHandler(channel, (method) async {
+          if (method.method == 'scripts') updates.add(method.arguments['scripts']);
+          return true;
+        });
+        return 1;
+      }
+      return call.method == 'resize' ? call.arguments : null;
+    });
+    await show(t, work, queue: _Queue());
+    await t.tap(find.text('MEGA'));
+    await t.pumpAndSettle();
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Script pengguna'));
+    await t.pumpAndSettle();
+    final scripts = t.widget<UserScriptsScreen>(find.byType(UserScriptsScreen)).scripts;
+    for (final name in ['First', 'Second']) {
+      scripts.add(UserScript.parse('''// ==UserScript==
+// @name $name
+// @match *://*/*
+// @grant unsafeWindow
+// ==/UserScript==
+void unsafeWindow;
+''')
+        ..selected.addAll(['ouo.press', 'files.test'])
+        ..enabled = true);
+    }
+    Navigator.of(t.element(find.byType(UserScriptsScreen))).pop();
+    await t.pumpAndSettle();
+    expect(find.byType(UserScriptsScreen), findsNothing);
+    expect(updates.single, hasLength(2));
+    await messenger.handlePlatformMessage(channel.name,
+        channel.codec.encodeMethodCall(MethodCall('scriptError', [scripts.first.key, 'run'])), null);
+    await t.pumpAndSettle();
+    expect(scripts.map((s) => s.lastError), ['run', null]);
+    await t.tap(find.text('2 script aktif · Mode aman di situs ini'));
+    await t.pumpAndSettle();
+    expect(find.text('0 script aktif'), findsOneWidget);
+    expect(updates.last.map((rule) => rule['hosts']), [['files.test'], ['files.test']]);
+    final restored = UserScript.restore(jsonEncode(scripts));
+    expect(restored.map((s) => s.lastError), ['run', null]);
+    expect(restored.every((s) => s.enabled && s.muted.contains('ouo.press')), isTrue);
+  });
+
+  testWidgets('Only a confirmed browser event queues a file for the original work', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    const page = 'https://ouo.press/original';
+    const url = 'https://files.test/get?sig=private';
+    final queue = _Queue();
+    a.tracks = () async => [
+      {'type': 'downloadPage', 'title': 'MEGA', 'pageUrl': page},
+    ];
+    final messenger = t.binding.defaultBinaryMessenger;
+    late MethodChannel channel;
+    final actions = <MethodCall>[];
+    var current = 'https://pixeldrain.com/u/demo?session=private#token';
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') {
+        channel = MethodChannel('hiraukan/download-page/${call.arguments['id']}');
+        messenger.setMockMethodCallHandler(channel, (method) async {
+          actions.add(method);
+          if (method.method == 'current') return current;
+          return true;
+        });
+        return 1;
+      }
+      if (call.method == 'resize') return call.arguments;
+      return null;
+    });
+    void fire(String event, Object? args) {
+      unawaited(messenger.handlePlatformMessage(channel.name,
+          channel.codec.encodeMethodCall(MethodCall(event, args)), null));
+    }
+    final vpn = VpnController.instance;
+    final prior = vpn.phase;
+    addTearDown(() => vpn.phase = prior);
+    vpn.phase = VpnPhase.connected;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t, work, queue: queue, narrow: true);
+    await t.tap(find.text('MEGA'));
+    await t.pumpAndSettle();
+    expect(actions.single.arguments, {'url': page, 'scripts': isEmpty});
+    expect(find.textContaining('rute belum dikonfirmasi'), findsOneWidget);
+    fire('network', 'outside');
+    await t.pump();
+    expect(find.textContaining('Browser: jaringan biasa'), findsOneWidget);
+    expect(find.textContaining('VPN Hiraukan: tersambung'), findsOneWidget);
+    expect(find.text('Buka di browser lain'), findsOneWidget);
+    fire('host', 'files.test');
+    fire('blocked', null);
+    await t.pumpAndSettle();
+    expect(find.text('files.test'), findsOneWidget);
+    expect(find.textContaining('diblokir'), findsOneWidget);
+    fire('download', [url, 'Album.zip', 1024]);
+    fire('download', [url, 'Unwanted.zip', 1024]);
+    await t.pumpAndSettle();
+    expect(find.textContaining('Album.zip'), findsOneWidget);
+    expect(find.textContaining('Unwanted.zip'), findsNothing);
+    expect(find.textContaining('sig='), findsNothing);
+    await t.tap(find.text('Batal'));
+    await t.pumpAndSettle();
+    expect(queue.confirmed, isEmpty);
+    const pixeldrain = 'https://pixeldrain.com/api/file/example?download';
+    fire('download', [pixeldrain, 'RJ01746673.rar', 337 * 1024 * 1024, true]);
+    await t.pumpAndSettle();
+    expect(find.textContaining('pixeldrain.com'), findsNWidgets(2));
+    expect(t.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value, isFalse);
+    await t.ensureVisible(find.byType(CheckboxListTile));
+    await t.tap(find.byType(CheckboxListTile));
+    await t.pumpAndSettle();
+    expect(find.textContaining('RJ01746673.rar'), findsOneWidget);
+    expect(find.textContaining('337'), findsOneWidget);
+    await t.ensureVisible(find.text('Unduh'));
+    await t.tap(find.text('Unduh'));
+    await t.pumpAndSettle();
+    expect(queue.confirmed, [(work.id, 'RJ01746673.rar', pixeldrain, 337 * 1024 * 1024)]);
+    expect(queue.approved?.name, channel.name);
+    await t.tap(find.byTooltip('Muat ulang'));
+    await t.pump();
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'] as String;
+      return null;
+    });
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Salin tautan'));
+    await t.pumpAndSettle();
+    expect(copied, isNull);
+    await t.tap(find.text('Salin'));
+    await t.pumpAndSettle();
+    expect(copied, 'https://pixeldrain.com/u/demo');
+    current = 'https://files.test/token/secret';
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Salin tautan'));
+    await t.pumpAndSettle();
+    expect(copied, 'https://pixeldrain.com/u/demo');
+    expect(find.textContaining('tidak dapat disalin'), findsOneWidget);
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Maju'));
+    await t.pumpAndSettle();
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Hapus sesi browser'));
+    await t.pumpAndSettle();
+    expect(actions.map((m) => m.method), ['open', 'reload', 'current', 'current', 'forward', 'clear']);
+    expect(find.byType(AndroidView), findsNothing);
+    expect(vpn.phase, VpnPhase.connected);
+  });
+
   testWidgets('EroVoice remains download-only when files are unreadable and on retry', (t) async {
     only(UnifiedSourceKind.eroVoice);
     a.tracks = () async => [];
@@ -2029,7 +2315,13 @@ void main() {
     expect(find.text('Tersedia offline'), findsNWidgets(2));
     expect(find.byTooltip('Unduh file'), findsNothing);
     expect(find.byIcon(Icons.download_outlined), findsNothing);
-    expect(find.textContaining('Arsip perlu diekstrak'), findsOneWidget);
+    await t.ensureVisible(find.text('Ekstrak audio'));
+    await t.tap(find.text('Ekstrak audio'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Arsip tetap disimpan'), findsOneWidget);
+    await t.tap(find.text('Nanti'));
+    await t.pumpAndSettle();
+    expect(find.text('Tersedia offline'), findsNWidgets(2));
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
     await t.tap(find.byTooltip('Putar file lokal Rain.mp3'));
@@ -2061,6 +2353,61 @@ void main() {
     expect(find.byIcon(Icons.play_arrow), findsNothing);
     expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
     expect(find.text('Tersedia offline'), findsOneWidget);
+  });
+
+  testWidgets('EroVoice Resource Files expands offline tracks and separate image and text bonuses', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [];
+    final queue = _Queue();
+    final player = _Playback();
+    final routes = _PreviewRoutes();
+    final text = File('${dir.path}/scenario.txt');
+    final image = File('${dir.path}/art.png');
+    await t.runAsync(() async {
+      await text.writeAsString('Scene one');
+      await image.writeAsBytes(base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='));
+    });
+    for (final entry in {'Main/01.mp3': '/disk/01.mp3', 'Bonus/scenario.txt': text.path, 'Bonus/art.png': image.path}.entries) {
+      final hash = 'ero_voice:import:${queue.tasks.length}';
+      queue.paths[hash] = entry.value;
+      queue.tasks.add(DownloadTask(
+        id: hash, workId: work.id, workTitle: work.title, fileName: 'EroVoice/${entry.key.split('/').last}',
+        hash: hash, downloadUrl: '', resourcePath: 'Album/${entry.key}', createdAt: DateTime(2026),
+        status: DownloadStatus.completed,
+      ));
+    }
+    await show(t, work, playback: player, queue: queue, routes: routes, history: UnifiedSourceKind.eroVoice);
+    expect(find.text('Pilih folder hasil ekstraksi'), findsOneWidget);
+    expect(find.text('Main'), findsNothing);
+    for (final folder in ['Album', 'Main']) {
+      await t.tap(find.text(folder));
+      await t.pumpAndSettle();
+    }
+    expect(find.text('scenario.txt'), findsNothing);
+    await t.tap(find.byTooltip('Putar file lokal 01.mp3'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.url, 'file:///disk/01.mp3');
+    expect(player.currentTrack?.hash, 'ero_voice:import:0');
+    expect(player.currentTrack?.workId, work.id);
+    await t.tap(find.text('Main'));
+    await t.pumpAndSettle();
+    expect(find.text('01.mp3'), findsNothing);
+    await t.tap(find.text('Bonus'));
+    await t.pumpAndSettle();
+    for (final name in ['art.png', 'scenario.txt']) {
+      final button = find.descendant(of: find.widgetWithText(Card, name), matching: find.byType(IconButton));
+      final open = t.widget<IconButton>(button).onPressed!;
+      await t.runAsync(() async {
+        routes.nextDialog = Completer<void>();
+        open();
+        await routes.nextDialog!.future.timeout(const Duration(seconds: 5));
+      });
+      await t.pumpAndSettle();
+      expect(name == 'art.png' ? find.byType(InteractiveViewer) : find.text('Scene one'), findsOneWidget);
+      await t.tap(find.byType(CloseButton));
+      await t.pumpAndSettle();
+    }
   });
 
   testWidgets('EroVoice manual view keeps local Mark and ignores late files after Automatic', (

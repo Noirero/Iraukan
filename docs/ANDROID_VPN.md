@@ -1,7 +1,7 @@
-# Iraukan VPN on Android
+# Hiraukan VPN on Android
 
-Open **Preferences → Iraukan VPN** next to Proxy, or open advanced login settings.
-Iraukan does not operate VPN servers. Import a WireGuard `.conf` from your
+Open **Preferences → Hiraukan VPN** next to Proxy, or open advanced login settings.
+Hiraukan does not operate VPN servers. Import a WireGuard `.conf` from your
 provider or copy its contents and choose **Paste config manually**. For Proton,
 see the [official download instructions](https://protonvpn.com/support/wireguard-configurations).
 The label is yours to edit; the country code shown next to the IP is an exit
@@ -19,8 +19,8 @@ location reported by Cloudflare, not a guarantee about the server.
   peers and app lists are rejected. The Android allowlist contains only the
   installed flavor's package. Android can replace another VPN in this profile.
 - The app uses the [WireGuard Android tunnel library](https://repo.maven.apache.org/maven2/com/wireguard/android/tunnel/1.0.20260102/)
-  (Apache-2.0), its userspace Go backend and Android `VpnService`. Only the
-  WireGuard transport sockets are protected from the VPN. No root tools are
+  (Apache-2.0), its userspace Go backend and Android `VpnService`. The
+  transport and the scoped download connections below use protected sockets. No root tools are
   required. The service runs in the foreground with a notification; Android
   always-on mode is not supported.
 - Changing routes closes the Dart HTTP pools used for sources, covers,
@@ -28,17 +28,53 @@ location reported by Cloudflare, not a guarantee about the server.
   including HLS, and pauses pending and active downloads. Resume manually.
   Existing origin, redirect and credential rules still apply.
 - The Android process is bound to the VPN network. Before enabling app traffic,
-  Iraukan requires the matching VPN network, a successful HTTPS request to
+  Hiraukan requires the matching VPN network, a successful HTTPS request to
   `www.cloudflare.com/cdn-cgi/trace` on that network and an increase in the
   current tunnel's received bytes. Cloudflare sees the public IP. No account
   headers or config are supplied. Checks run on connection, about once a
   minute while active, and on request. Failure of this endpoint can also
   block a working tunnel. There is no automatic direct retry.
-- Loss of the bound network leaves the process pinned to the disconnected
+- Android `onRevoke` (including takeover by another VPN) releases the binding,
+  clears the intent marker, stops the foreground service and reports Off.
+  Ordinary loss of the bound network leaves the process pinned to the disconnected
   network. An on-device intent marker keeps the app gate closed after process
   death until retry, a new selection, or an explicit **Turn off VPN**.
+  The switch shows On only for a verified connection. Failure is distinct
+  from Off: the guard is still closed. The foreground notification keeps the
+  name **VPN Iraukan** and changes from Connecting to Connected after proof.
   This is an app-level guard, not Android's system-wide lockdown. External
   browser links and the original document provider are outside the app.
+
+## EroVoice download browser
+
+Search and work details keep the app route. With the internal VPN connected,
+the link WebView and confirmed file requests use HTTPS CONNECT on loopback.
+The listener checks the caller UID (Android 10+), accepts only public host
+names on port 443, and uses DNS and protected sockets on a validated non-VPN
+network. TLS is still between the client and the site. The WebView proxy
+override affects all WebViews in the process; this is currently the only
+one. Do not add an account WebView to this process under that assumption.
+Devices without the required APIs offer the external browser instead.
+With the internal VPN off, Android chooses the default network, including
+an external VPN if its policy covers the app. This does not assert the route
+of WebRTC, speculative requests or every WebView subsystem.
+
+Confirmed downloads start without cookies. If the user opts in for this
+file and the original URL returns 401/403, the open tab can supply one
+Secure, host-only, nonpersistent `download_session` (or `__Host-` variant)
+matching the URL. This requires WebView cookie attributes and the same
+top-level host. No generic login cookies, parent-domain cookies, account
+keys, redirects or default profile. No assumption that a particular provider
+uses this cookie. A denied link may instead require reopening the host.
+
+During a GET, the proxy bounds upstream inactivity, not the time since the
+last client write. On a mid-body socket close with verified identity the
+client tries once to resume at the saved offset. Automatic and manual resume
+both require a matching 206, range, length, final resource and strong ETag.
+A changed or unsupported response requires an explicit restart. Reopen the same link after process death;
+session URLs and raw validators are not saved. Progress actions use the
+existing optional notification setting. Tap to open Downloads; actions pause
+or cancel an active job. No signed link or cookie is placed in a notification.
 
 ## Secrets
 
@@ -70,6 +106,8 @@ authorization headers or raw captures to a report.
    Verify no duplicate tunnel, truncated completion or unexpected resume.
 8. Rotate, background, turn the screen off, switch Wi-Fi/mobile, kill the
    process and reopen. Check the notification and actual egress at each step.
-9. Revoke or replace the VPN with another app. Confirm blocking until the user
-   retries or turns it off, and check the existing proxy modes afterwards.
+9. Compare observed egress for catalog, link WebView and final file. Replace
+   the VPN with another app. Confirm Off in settings and browser, dismissal of
+   the VPN notification and default-network egress after reload and resume.
+   Test ordinary network loss separately; it must not clear VPN intent.
 10. Inspect backup/restore and logs for a synthetic canary, never a real key.

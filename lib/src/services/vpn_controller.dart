@@ -22,6 +22,7 @@ class VpnController extends ChangeNotifier {
   String? ip, country, reason, problem;
   DateTime? checked;
   bool busy = false, checking = false;
+  // Failed keeps the user's network guard, but is not a live tunnel.
   bool get wanted => phase != VpnPhase.off;
   bool get direct => ProxyConfig.mode == ProxyMode.direct;
   int _revision = 0;
@@ -30,7 +31,8 @@ class VpnController extends ChangeNotifier {
 
   Future<void> initialize() async {
     channel.setMethodCallHandler((call) async {
-      if (call.method == 'changed' && (phase != VpnPhase.connecting || call.arguments['state'] == 'failed')) {
+      if (call.method == 'changed' && (phase != VpnPhase.connecting ||
+          call.arguments['state'] == 'failed' || call.arguments['revoked'] == true)) {
         _revision++;
         await _apply(call.arguments as Map);
       }
@@ -83,6 +85,25 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> _apply(Map state, {bool allowOff = false, bool connecting = false, String? requested}) async {
+    if (state['state'] == 'off' && state['revoked'] == true) {
+      if (wanted) {
+        final revision = _revision;
+        final closing = _close();
+        phase = VpnPhase.off;
+        checking = false;
+        reason = null;
+        notifyListeners();
+        try {
+          await closing;
+        } catch (_) {
+          problem = 'service';
+          notifyListeners();
+          return;
+        }
+        if (_revision != revision) return;
+      }
+      allowOff = true;
+    }
     final expected = requested ?? (connecting ? null : selected);
     if (state['profiles'] is Map) {
       profiles = Map<String, String>.from(state['profiles'] as Map);
@@ -133,7 +154,7 @@ class VpnController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    _revision++;
+    final revision = ++_revision;
     busy = true;
     problem = null;
     checking = action == 'check' || action == 'connect';
@@ -146,10 +167,13 @@ class VpnController extends ChangeNotifier {
       final closing = change ? _close(requireVpn: action == 'connect') : null;
       notifyListeners();
       if (closing != null) await closing;
+      if (action == 'connect' && _revision != revision) return;
       final state = await channel.invokeMapMethod(action, {
         if (id != null) 'id': id,
         if (name != null) 'name': name,
       });
+      // A revocation or loss callback can arrive while a probe is in flight.
+      if (_revision != revision && (change || action == 'check')) return;
       await _apply(
         state!,
         allowOff: action == 'off' || !wanted,
@@ -157,6 +181,7 @@ class VpnController extends ChangeNotifier {
         requested: action == 'connect' ? id : null,
       );
     } catch (error) {
+      if (_revision != revision && (change || action == 'check')) return;
       final code = error is PlatformException ? error.code : 'service';
       if (change || (checking && wanted)) {
         await _fail(code);

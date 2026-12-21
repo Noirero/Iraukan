@@ -13,7 +13,7 @@ import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 
 class _Post {
-  _Post(String raw, this.base) : document = html.parse(raw) {
+  _Post(String raw, this.base, {this.cached = false}) : document = html.parse(raw) {
     LabeledAudioMetadata.removeNonContent(document.documentElement!);
     body =
         document.querySelector('.post-body, .entry-content') ??
@@ -22,6 +22,7 @@ class _Post {
   }
 
   final Uri base;
+  final bool cached;
   final dom.Document document;
   late final dom.Element body;
 
@@ -81,6 +82,7 @@ class _Post {
       final path = Uri.tryParse(link.attributes['href'] ?? '')?.path ?? '';
       final ext = EroVoiceFile.extension(path);
       if (link.localName == 'audio' ||
+          _shortener(Uri.tryParse(link.attributes['href'] ?? '')?.host) ||
           link.attributes.containsKey('download') ||
           EroVoiceFile.audio.contains(ext) ||
           EroVoiceFile.archives.contains(ext)) {
@@ -102,12 +104,29 @@ class _Post {
     );
   }
 
-  List<Map<String, dynamic>> files() {
+  static bool _shortener(String? host) => host == 'ouo.io' || host == 'ouo.press';
+
+  List<Map<String, dynamic>> files({bool includePages = false}) {
     final files = <String, Map<String, dynamic>>{};
+    final pages = <Map<String, dynamic>>[];
     for (final link in body.querySelectorAll('a[href], audio[src], audio source[src]')) {
       final raw = (link.attributes['href'] ?? link.attributes['src'])!.trim();
       if (raw.isEmpty || raw.startsWith('#') || raw.contains(r'\')) continue;
       final uri = base.tryResolve(raw)?.removeFragment();
+      // A short URL is never media, even with an audio-looking suffix. Keep
+      // the original href and every label; two mirrors can share one href.
+      if (_shortener(uri?.host)) {
+        if (includePages && link.localName == 'a' &&
+            EroVoiceSourceAdapter.downloadPage(raw)) {
+          final label = link.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+          pages.add({
+            'type': 'downloadPage',
+            'title': label.isEmpty || label.contains('://') ? uri!.host : label,
+            'pageUrl': raw,
+          });
+        }
+        continue;
+      }
       if (uri == null || AudioFileUrlResolver.httpUri(uri.toString()) == null || uri.path.isEmpty) {
         continue;
       }
@@ -143,7 +162,7 @@ class _Post {
         },
       );
     }
-    return files.values.toList(growable: false);
+    return [...files.values, ...pages];
   }
 }
 
@@ -155,13 +174,22 @@ extension on Uri {
 }
 
 class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
+  static bool downloadPage(String raw) {
+    final uri = AudioFileUrlResolver.httpUri(raw);
+    return uri != null &&
+        RegExp(r'^https://ouo\.(io|press)/[^\s/]').hasMatch(raw) &&
+        !RegExp(r'[\x00-\x20\x7f]').hasMatch(raw) &&
+        uri.path.length > 1 && _Post._shortener(uri.host);
+  }
+
   static const List<String> _baseCandidates = [
     'https://e.erovoice.us',
     'http://e.erovoice.us',
   ];
 
   final Dio _dio;
-  final Map<String, String> _entryContentByUrl = <String, String>{};
+  // A feed result belongs to that specific search, not every visit to its URL.
+  final _entries = Expando<({String content, DateTime? freshUntil})>();
   String? _healthyBase;
 
   EroVoiceSourceAdapter({Dio? dio}) : _dio = dio ?? Dio() {
@@ -248,10 +276,6 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
       final post = _Post(content, Uri.parse(detailUrl));
       final canonical = SourceHtmlParser.extractCanonicalId('$title ${post.body.text}');
 
-      if (content.isNotEmpty) {
-        _entryContentByUrl[detailUrl] = content;
-      }
-
       final localId = canonical ?? detailUrl;
       final mediaThumbnail = raw[r'media$thumbnail'];
       final thumbnail = mediaThumbnail is Map
@@ -274,6 +298,12 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
         title: effectiveTitle,
         circle: circle,
       );
+      if (content.isNotEmpty) {
+        _entries[ref] = (
+          content: content,
+          freshUntil: DateTime.now().add(const Duration(minutes: 5)),
+        );
+      }
       final work = Work(
         id: SourceHtmlParser.stableNegativeId('erovoice:$localId'),
         title: effectiveTitle,
@@ -325,12 +355,57 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
-    return (await _post(ref, files: true)).files();
+    // Reserve the search result before awaiting the permalink. A concurrent
+    // refresh must not inherit the same links if the detail request fails.
+    final entry = _entries[ref];
+    if (entry?.freshUntil != null) _entries[ref] = (content: entry!.content, freshUntil: null);
+    _Post? post;
+    try {
+      post = await _post(ref, files: true);
+    } on StateError {
+      // A restored work can have a blocked permalink and no in-memory entry.
+    }
+    final fresh = entry?.freshUntil?.isAfter(DateTime.now()) == true;
+    if (post != null && (!post.cached || fresh)) {
+      final files = post.files(includePages: true);
+      if (files.isNotEmpty || post.cached) return files;
+    }
+
+    // Blogger may return an interstitial instead of the post. Only use
+    // mirrors from this search or a fresh feed match, never old metadata.
+    final page = publicPage(ref.detailUrl)!;
+    final id = ref.canonicalId ?? ref.localId;
+    final content = fresh ? entry!.content : await _refreshEntry(id, page);
+    if (content == null) return const [];
+    final fallback = _Post(content, page);
+    SourceHtmlParser.requireMatchingWork(id, fallback.title);
+    final files = fallback.files(includePages: true);
+    if (post?.cached == true) return files;
+    return files.where((file) => file['type'] == 'downloadPage').toList();
   }
 
-  // Only pair the detail and file requests. A repeat of either is a new
-  // refresh and must not join the request it is superseding.
-  final _loading = <UnifiedSourceRef, ({bool files, Future<_Post> result})>{};
+  Future<String?> _refreshEntry(String id, Uri page) async {
+    final code = SourceHtmlParser.rjQuery(id);
+    if (code == null) return null;
+    final SourceSearchPage result;
+    try {
+      result = await search(keyword: code, page: 1, pageSize: 40);
+    } on StateError {
+      return null;
+    }
+    for (final item in result.items) {
+      final other = publicPage(item.ref.detailUrl);
+      if (other?.host == page.host && other?.path == page.path &&
+          SourceHtmlParser.rjQuery(item.ref.canonicalId ?? '') == code) {
+        return _entries[item.ref]?.content;
+      }
+    }
+    return null;
+  }
+
+  // Pair only the detail and files from the same search result. Equal refs
+  // from two searches may have different feed content.
+  final _loading = Map<UnifiedSourceRef, ({bool files, Future<_Post> result})>.identity();
 
   Future<_Post> _post(UnifiedSourceRef ref, {bool files = false}) async {
     final previous = _loading.remove(ref);
@@ -347,7 +422,7 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
   Future<_Post> _readPost(UnifiedSourceRef ref) async {
     final page = publicPage(ref.detailUrl);
     if (page == null) throw const FormatException('Invalid EroVoice URL');
-    final post = _Post(await _loadPageOrCachedContent(ref), page);
+    final post = await _loadPageOrCachedContent(ref, page);
     final expected = SourceHtmlParser.canonicalMatchKey(ref.canonicalId ?? ref.localId);
     final actual = SourceHtmlParser.canonicalMatchKey(post.title);
     if (expected != null && actual != null && expected != actual) {
@@ -392,12 +467,12 @@ class EroVoiceSourceAdapter implements UnifiedSourceAdapter {
     }
   }
 
-  Future<String> _loadPageOrCachedContent(UnifiedSourceRef ref) async {
+  Future<_Post> _loadPageOrCachedContent(UnifiedSourceRef ref, Uri page) async {
     try {
-      return await _getHtml(ref.detailUrl);
+      return _Post(await _getHtml(ref.detailUrl), page);
     } catch (_) {
-      final cached = _entryContentByUrl[ref.detailUrl];
-      if (cached != null && cached.isNotEmpty) return cached;
+      final cached = _entries[ref]?.content;
+      if (cached != null && cached.isNotEmpty) return _Post(cached, page, cached: true);
       rethrow;
     }
   }

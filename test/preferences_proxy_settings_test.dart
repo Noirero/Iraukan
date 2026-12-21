@@ -41,14 +41,14 @@ void main() {
     ProxyConfig.address = '127.0.0.1:7890';
   });
 
-  testWidgets('Android network preferences open Iraukan VPN next to Proxy', (tester) async {
+  testWidgets('Android network preferences open Hiraukan VPN next to Proxy', (tester) async {
     await tester.pumpWidget(_testApp());
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
-      find.text('Iraukan VPN'), 300, scrollable: find.byType(Scrollable).first,
+      find.text('Hiraukan VPN'), 300, scrollable: find.byType(Scrollable).first,
     );
     expect(find.text('Proxy'), findsOneWidget);
-    await tester.tap(find.text('Iraukan VPN'));
+    await tester.tap(find.text('Hiraukan VPN'));
     await tester.pumpAndSettle();
     expect(find.text('Import config file (.conf)'), findsOneWidget);
     expect(find.text('Switch proxy to Direct'), findsOneWidget);

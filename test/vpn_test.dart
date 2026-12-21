@@ -88,6 +88,25 @@ void main() {
     expect(VpnRoute.blocked, isFalse);
   });
 
+  test('Android revocation clears the switch, IP and old route without a settings visit', () async {
+    phase = 'connected';
+    await vpn.run('connect', id: 'a');
+    expect(vpn.wanted, isTrue);
+    phase = 'off';
+    await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(
+      MethodCall('changed', {...state(), 'revoked': true}),
+    ), null);
+    expect(vpn.phase, VpnPhase.off);
+    expect(vpn.wanted, isFalse);
+    expect(vpn.ip, isNull);
+    expect(VpnRoute.blocked, isFalse);
+    expect(calls, isNot(contains('off')));
+    await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(
+      MethodCall('changed', {...state(), 'revoked': true}),
+    ), null);
+    expect(vpn.phase, VpnPhase.off);
+  });
+
   test('no connection before IP proof, no stale IP on loss, one switch at a time', () async {
     phase = 'connected';
     permission = Completer<void>();
@@ -110,6 +129,25 @@ void main() {
     expect(vpn.ip, isNull);
     expect(vpn.checked, isNull);
     expect(VpnRoute.blocked, isTrue);
+  });
+
+  test('a late check cannot restore the old tunnel after Android revocation', () async {
+    phase = 'connected';
+    await vpn.run('connect', id: 'a');
+    final old = state();
+    final probe = Completer<Map<String, Object>>();
+    messenger.setMockMethodCallHandler(channel, (call) => probe.future);
+    final checking = vpn.run('check');
+    phase = 'off';
+    await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(
+      MethodCall('changed', {...state(), 'revoked': true}),
+    ), null);
+    expect(vpn.checking, isFalse);
+    probe.complete(old);
+    await checking;
+    expect(vpn.phase, VpnPhase.off);
+    expect(vpn.ip, isNull);
+    expect(VpnRoute.blocked, isFalse);
   });
 
   test('a claimed connection without a fresh check is rejected', () async {
@@ -245,6 +283,20 @@ void main() {
     await t.tap(guide);
     await t.pumpAndSettle();
     expect(find.textContaining('account.protonvpn.com'), findsOneWidget);
+  });
+
+  testWidgets('interrupted startup shows a failed, off switch and retains the guard', (t) async {
+    phase = 'failed';
+    await vpn.initialize();
+    await t.pumpWidget(screen('id'));
+    expect(find.text('VPN Gagal'), findsOneWidget);
+    expect(t.widget<Switch>(find.byType(Switch)).value, isFalse);
+    expect(VpnRoute.blocked, isTrue);
+    await t.ensureVisible(find.text('Matikan VPN'));
+    await t.tap(find.text('Matikan VPN'));
+    await t.pumpAndSettle();
+    expect(find.text('VPN Mati'), findsOneWidget);
+    expect(VpnRoute.blocked, isFalse);
   });
 
   testWidgets('large text, rename and confirmed active deletion stop before removing', (t) async {

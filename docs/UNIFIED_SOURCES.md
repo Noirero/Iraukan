@@ -57,7 +57,114 @@ Source priority in Auto mode:
 4. ASMR+18
 5. ASMR Hentai
 
-EroVoice is download-only and never participates in audio resolution.
+EroVoice is download-only for remote resources. Confirmed browser downloads
+and manually picked files belong to the original work. Local audio is
+playable offline. Android queues ZIP/RAR audio extraction automatically after
+a new download or import. Progress, cancellation, retry and optional removal
+of the archive are in Downloads and Resource Files. Jobs run sequentially
+in the app process, not in the browser. After process death, use **Extract
+audio** on the retained archive. Extraction streams with libarchive-android into generated scratch
+names, checks audio tracks and file signatures, and publishes by content
+identity. Limits per operation: 3 nested archives below the root, 4,096
+entries, 512 audio files, 4 GiB expanded, 256 MiB free reserve. Encrypted
+members, links, traversal and invalid audio fail the operation. Only after
+success can the user remove the Downloads copy; the picked source stays put.
+
+Single-volume fixtures cover stored RAR4/5, compressed RAR4 with Windows
+Unicode names, and compressed solid RAR5. The RAR4 reader requests UTF-8
+and decodes the returned bytes strictly. Otherwise conversion from UTF-16BE
+can fail on the first header, before any audio is read. Retry a completed
+download with **Extract audio** after updating, without reopening the link.
+
+RAR5 fixtures also cover Quick Open and recovery records. libarchive 3.8.1
+fails on the recovery service record after decoding all files. Only a
+recognized trailing RR (optionally preceded by QO) and end marker with
+verified header CRCs can terminate the read early. Recovery data is not
+used for repair. Published RAR4 and RAR5 members require independent data CRC
+checks, including stored entries where the decoder can return EOF without
+checking. Multi-volume archives, solid RAR4, RAR5 dictionaries above
+64 MiB and audio with only a BLAKE2sp checksum are not supported.
+
+Alternatively, **Choose extracted folder** reads a selected Android
+document tree once. No write or persistent grant is requested. Both paths
+keep relative folder names for display in Resource Files, separate from
+generated disk names. Existing imported tracks regain their folder on
+re-extraction without changing their content key or playback progress.
+The tree previews local JPEG/PNG/WebP/GIF/BMP (up to 16 MiB) and UTF-8
+TXT/MD/SRT/VTT/LRC (up to 2 MiB). Unsupported bonuses, system icons and
+`desktop.ini` are skipped. Original files stay in place.
+
+The isolated Android link browser has an optional **User Scripts** menu.
+Create a script, paste shared code or a link, pick a `.user.js` file, or
+preview a direct HTTPS `.user.js` URL or GreasyFork script page. A page
+resolves via the public JSON API to the same ID on `update.greasyfork.org`.
+Requests use the download route without account headers, cookies or redirects.
+Install and edits start disabled. Updates require a manual preview of both
+versions, including origins, domains and grants. If older metadata no longer
+parses, only that script is disabled. Its source remains available to edit,
+and enabling it requires another review. The original URL is offered
+first; local scripts may suggest a direct `@downloadURL` or `@updateURL`.
+The user must submit the URL. Source and site preferences live in private
+no-backup storage, outside portable exports, since code can include secrets.
+
+The preview distinguishes metadata support from successful execution.
+`@match` and `@include` support HTTPS, wildcard schemes (HTTPS only), exact
+and wildcard hosts, and path globs. Wildcards never register wildcard origins
+in WebView. Select up to 32 additional exact sites before enabling. Review
+the permission delta when updating. Account sites are always excluded.
+The preview lists omitted positive patterns. If all declared site patterns
+are rejected, the source can still be saved for inspection, with no origins
+or library downloads. Unsupported `@exclude` or `@exclude-match` rules also
+block activation. `@include` and `@exclude` accept a bounded subset of
+anchored URL regexes: fixed
+alternatives, simple subdomain prefixes, fixed negative lookahead and limited
+wildcards. Arbitrary repetitions and backreferences are unsupported.
+
+Review each HTTPS `@require` before use. Downloading needs a separate tap;
+the preview shows the URL, size, SHA-256 and code. No redirects or arbitrary
+queries (only numeric version parameters). Saved copies are checked on restore,
+run in declaration order and are never silently refreshed. Budgets: 1 MiB per
+source, 8 libraries per script, 3 MiB total including libraries, 12 scripts,
+128 accepted patterns, 8 regexes, 32 omitted rules and 64 grants per script.
+URLs over 4096 characters do not run scripts. Each enabled script crosses
+the platform channel once for all its sites.
+The indicator counts enabled matching rules once per script, not successful
+executions. The user can inspect source before granting all listed domains.
+Start/end/idle correspond to document start, DOMContentLoaded and a task
+after load. Supported grants include `none`, `GM_addStyle`, `GM_info`,
+`GM.addStyle`, `GM.info` and limited legacy and modern helpers:
+
+- `getValue`, `setValue`, `deleteValue` and `listValues` use JSON in site
+  storage, keyed by namespace and name (32,768 characters). Site-visible,
+  not a secret store. Clearing browser data removes values, not scripts.
+- `registerMenuCommand` and `unregisterMenuCommand` use an in-page menu.
+  `setClipboard` and `openInTab` queue visible actions (three each per
+  script per document). Each requires a trusted tap. Copy uses the web
+  clipboard if available. HTTPS links use the **current** tab, not popups.
+- `window.onurlchange` observes history and hash events. URL changes do not
+  unload already running page code. Safe mode mutes the site and reloads.
+- `@grant unsafeWindow` supplies the current page's `window` as a local
+  argument to the script and its reviewed libraries. The link browser checks
+  the top frame, approved HTTPS origin and URL rules again at injection.
+  No global alias, sandbox escape API, native bridge or extra network access
+  is installed. The script can read and change page data and functions;
+  avoid entering secrets. This is not full userscript-manager emulation.
+- `GM_xmlhttpRequest` / `GM.xmlHttpRequest` use browser CORS, anonymous HTTPS
+  GET, no custom headers or redirects, text/JSON only. Current host plus
+  up to 16 declared exact `@connect` sites; wildcard access is denied.
+  Limits: 12 requests per script/document, 10 seconds, 256 KiB per response.
+
+No auto-update or privileged JS bridge. Scripts run in the site's JS
+environment, not a security sandbox. They can alter or transmit page content;
+the helper limits do not restrict ordinary page JS. CSP may block execution.
+Use trusted scripts only. The last issue is a category, never raw exceptions
+or URLs. Page reports are untrusted. A supported multiprocess WebView is
+required: if Android reports a hung script-bearing page, the browser mutes
+its scripts and requests renderer termination. This is not a CPU quota.
+Manual list export includes site preferences. Include code only by explicit
+choice. Libraries and site storage are excluded. Imports stay off and require
+matching source hashes for settings-only rows. See
+[VPN routing](ANDROID_VPN.md#erovoice-download-browser).
 
 Automatic mode tries playable mirrors until one produces a usable audio track. An available manual choice stays selected even when it fails or returns no audio. If a work lacks that choice, automatic resolution applies only to that work; only an explicit selection changes the saved preference. History resumes its recorded source. The existing player, queue, speed controls, sleep timer and background playback are reused instead of introducing a second player.
 
