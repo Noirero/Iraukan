@@ -136,6 +136,12 @@ after load. Supported grants include `none`, `GM_addStyle`, `GM_info`,
   clipboard if available. HTTPS links use the **current** tab, not popups.
 - `window.onurlchange` observes history and hash events. URL changes do not
   unload already running page code. Safe mode mutes the site and reloads.
+- `@grant unsafeWindow` supplies the current page's `window` as a local
+  argument to the script and its reviewed libraries. The link browser checks
+  the top frame, approved HTTPS origin and URL rules again at injection.
+  No global alias, sandbox escape API, native bridge or extra network access
+  is installed. The script can read and change page data and functions;
+  avoid entering secrets. This is not full userscript-manager emulation.
 - `GM_xmlhttpRequest` / `GM.xmlHttpRequest` use browser CORS, anonymous HTTPS
   GET, no custom headers or redirects, text/JSON only. Current host plus
   up to 16 declared exact `@connect` sites; wildcard access is denied.

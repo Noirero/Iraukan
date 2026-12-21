@@ -34,7 +34,8 @@ public final class ScriptTimingTest {
         runner.runOnMainSync(() -> {
             tab.setWebViewClient(new WebViewClient() {
                 @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                    String html = "<!doctype html><script>(window.events ??= []).push('inline');"
+                    String html = "<!doctype html><script>window.pageValue=()=>42;"
+                            + "(window.events ??= []).push('unsafeWindow' in window ? 'leaked' : 'inline');"
                             + "window.addEventListener('load',()=>events.push('load'));</script><body>fixture</body>";
                     return new WebResourceResponse("text/html", "UTF-8",
                             new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8)));

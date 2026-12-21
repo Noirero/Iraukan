@@ -62,9 +62,11 @@ void main() {
 // @require https://cdn.test/phase.js
 // @grant GM_setValue
 // @grant GM_getValue
+// @grant unsafeWindow
 // ==/UserScript==
+if (unsafeWindow !== window || (phase !== "start" && unsafeWindow.pageValue() !== 42)) throw Error();
 GM_setValue("phase",phase);
-(window.events ??= []).push(GM_getValue("phase") + ":" + document.readyState);
+(unsafeWindow.events ??= []).push(GM_getValue("phase") + ":" + document.readyState);
 ''')
         ..selected.add('timing.test')
         ..libraries['https://cdn.test/phase.js'] = ScriptLibrary('const phase="$phase";')

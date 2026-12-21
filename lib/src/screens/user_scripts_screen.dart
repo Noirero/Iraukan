@@ -185,6 +185,11 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
     if (script.namespace.isNotEmpty) '@namespace: ${script.namespace}',
     if (script.description.isNotEmpty) script.description,
     '${t("Sumber", "Source")}: ${script.origin ?? t("Lokal", "Local")} · ${script.bytes} byte',
+    if (script.grants.contains('unsafeWindow'))
+      t('unsafeWindow: script dapat membaca dan mengubah data serta fungsi halaman asli di situs yang Anda izinkan. '
+          'Hanya di halaman utama browser tautan. Jangan masukkan kata sandi.',
+        'unsafeWindow: the script can read and change data and functions on the original page on sites you approve. '
+          'Only in the link browser’s main page. Do not enter passwords.'),
     for (final match in script.matches) '${t("Pola", "Pattern")}: ${match.raw}',
     for (final exclude in script.excludes) '${t("Kecuali", "Except")}: ${exclude.raw}',
     for (final issue in script.skipped) '${t("Diabaikan", "Ignored")}: ${issue.explain(_id)}',
@@ -212,8 +217,11 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
       return t('Tidak dapat berjalan · simpan untuk diperiksa', 'Cannot run · save for inspection');
     }
     if (!script.ready) {
-      return t('Dukungan sebagian · pilih situs dan periksa pustaka sebelum mengaktifkan',
-          'Partial support · choose sites and review libraries before enabling');
+      return [
+        t('Dukungan sebagian', 'Partial support'),
+        if (script.hosts.isEmpty) t('pilih situs', 'choose sites'),
+        if (!script.requires.every(script.libraries.containsKey)) t('periksa pustaka', 'review libraries'),
+      ].join(' · ');
     }
     return script.limited
         ? t('Dukungan sebagian · lihat batas di bawah', 'Partial support · see limits below')
@@ -418,6 +426,11 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
     final updated = script.updated?.toLocal();
     final locale = MaterialLocalizations.of(context);
     final sites = script.hosts.toList();
+    final siteLabel = sites.isNotEmpty
+        ? '${sites.first}${sites.length > 1 ? " +${sites.length - 1}" : ""}'
+        : canEnable
+            ? t('Ketuk sakelar untuk memilih situs', 'Tap the switch to choose sites')
+            : t('Situs belum dipilih · periksa batasan di bawah', 'No site selected · review the limits below');
     return Card(
       key: ObjectKey(script),
       child: Padding(padding: const EdgeInsets.all(14), child: Column(
@@ -427,8 +440,8 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
           if (problem != null)
             Text(problem.explain(_id), style: TextStyle(color: theme.colorScheme.error))
           else
-            Text('${script.version.isEmpty ? "—" : "v${script.version}"} · ${sites.firstOrNull ?? t("Belum ada situs", "No sites yet")}'
-              '${sites.length > 1 ? " +${sites.length - 1}" : ""}', style: TextStyle(color: theme.colorScheme.primary)),
+            Text('${script.version.isEmpty ? "—" : "v${script.version}"} · $siteLabel',
+                style: TextStyle(color: theme.colorScheme.primary)),
           if (script.description.isNotEmpty) Text(script.description, maxLines: 3, overflow: TextOverflow.ellipsis),
           if (updated != null) Text('${t("Diperbarui", "Updated")} ${locale.formatShortDate(updated)} '
               '${locale.formatTimeOfDay(TimeOfDay.fromDateTime(updated))}', style: theme.textTheme.bodySmall),

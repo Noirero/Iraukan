@@ -59,7 +59,7 @@ class UserScript {
   static const _apis = {..._basic, 'GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_listValues',
     'GM.getValue', 'GM.setValue', 'GM.deleteValue', 'GM.listValues', 'GM_openInTab', 'GM.openInTab',
     'GM_setClipboard', 'GM.setClipboard', 'GM_registerMenuCommand', 'GM.registerMenuCommand',
-    'GM_unregisterMenuCommand', 'GM.unregisterMenuCommand', 'window.onurlchange',
+    'GM_unregisterMenuCommand', 'GM.unregisterMenuCommand', 'window.onurlchange', 'unsafeWindow',
     'GM_xmlhttpRequest', 'GM.xmlHttpRequest'};
   static const _timings = {'document-start', 'document-end', 'document-idle'};
 
@@ -127,10 +127,13 @@ class UserScript {
         if (rule == null || (rule.expression != null && ++expressions > 8)) {
           final label = value.length > 1024 ? '${value.substring(0, 120)}…' : value;
           final regex = value.startsWith('/');
+          final suffixOnly = RegExp(r'^(?:https|\*)://\*\.[a-zA-Z0-9-]+/').hasMatch(value);
           final issue = ScriptProblem(
-              '@$key "$label": ${regex ? "aturan rumit atau lebih dari 8 regex" : "gunakan situs HTTPS publik selain akun"}. '
+              '@$key "$label": ${regex ? "aturan rumit atau lebih dari 8 regex" : suffixOnly
+                  ? "pola terlalu luas, perlu nama situs seperti *.example.org" : "gunakan situs HTTPS publik selain akun"}. '
               '${exclude ? "Batas halaman tidak dapat dijamin. Script tetap mati." : "Halaman ini tidak memberi izin."}',
-              '@$key "$label": ${regex ? "complex expression or more than 8 regexes" : "use a public non-account HTTPS site"}. '
+              '@$key "$label": ${regex ? "complex expression or more than 8 regexes" : suffixOnly
+                  ? "pattern too broad, use a site name such as *.example.org" : "use a public non-account HTTPS site"}. '
               '${exclude ? "Cannot enforce this exception. Script stays disabled." : "This rule grants no access."}',
               number);
           if (skipped.length >= 32) throw issue;

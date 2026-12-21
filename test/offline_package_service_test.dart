@@ -677,6 +677,98 @@ window.onurlchange = () => window.changed=true;
     expect(old.enabled, isFalse);
   });
 
+  const pageScript = '''// ==UserScript==
+// @name Page fixture
+// @match *://*.example.org/*
+// @match *://*.org/*
+// @exclude https://files.example.org/private/*
+// @run-at document-start
+// @grant unsafeWindow
+// ==/UserScript==
+unsafeWindow.answer = unsafeWindow.pageFunction(21);
+''';
+
+  test('unsafeWindow stays local to approved top pages and errors identify only the failing script', () async {
+    final s = UserScript.parse(pageScript);
+    expect(s.enabled, isFalse);
+    expect(s.limited, isTrue);
+    expect(s.unsupported, isEmpty);
+    expect(s.skipped.single.explain(false), contains('pattern too broad'));
+    s.enabled = true;
+    expect(s.rules(), isEmpty);
+    s.selected.addAll(['files.example.org', 'other.org', 'asmr.one']);
+    expect(s.rules().single['hosts'], ['files.example.org']);
+    final broken = UserScript.parse(pageScript.replaceFirst('Page fixture', 'Broken')
+        .replaceFirst('pageFunction(21)', 'missingFunction("private-value")'))
+      ..selected.add('files.example.org')
+      ..enabled = true;
+    final plain = UserScript.parse(pageScript.replaceFirst('unsafeWindow', 'none')
+        .replaceFirst('unsafeWindow.answer = unsafeWindow.pageFunction(21);', 'window.alias = typeof unsafeWindow;'))
+      ..selected.add('files.example.org')
+      ..enabled = true;
+    final result = await Process.run('node', ['-e', '''
+const assert = require("node:assert/strict");
+global.window = global.top = global;
+global.pageFunction = n => n * 2;
+const errors = [];
+console.info = text => errors.push(text);
+function inject() {
+  ${broken.rules().single['code']}
+  ${s.rules().single['code']}
+  ${plain.rules().single['code']}
+}
+for (const url of ["https://other.example.org/", "https://files.example.org/private/a",
+                   "https://asmr.one/login", "file:///local", "content://local/data"]) {
+  global.location = new URL(url);
+  inject();
+}
+global.location = new URL("https://files.example.org/home");
+global.top = {};
+inject();
+assert.equal(window.answer,undefined);
+assert.deepEqual(errors,[]);
+global.top = window;
+inject();
+assert.equal(window.answer,42);
+assert.equal(window.alias,"undefined");
+assert.equal("unsafeWindow" in window,false);
+assert.deepEqual(errors,["hiraukan-script:${broken.key}:run"]);
+'''], environment: {'LD_LIBRARY_PATH': ''});
+    expect(result.exitCode, 0, reason: result.stderr.toString());
+    s.muted.add('files.example.org');
+    expect(UserScript.restore(jsonEncode([s])).single.rules(), isEmpty);
+    final blocked = UserScript.parse(pageScript.replaceFirst('// ==/UserScript==', '// @grant GM_cookie\n// ==/UserScript=='))
+      ..selected.add('files.example.org')
+      ..enabled = true;
+    expect(blocked.unsupported, ['GM_cookie']);
+    expect(blocked.rules(), isEmpty);
+  });
+
+  testWidgets('Saved unsafeWindow scripts explain how to choose a site and stay off until approved', (t) async {
+    final scripts = UserScript.restore(jsonEncode([UserScript.parse(pageScript)]));
+    await t.pumpWidget(MaterialApp(home: UserScriptsScreen(scripts: scripts, site: 'files.example.org')));
+    Future<void> tap(Finder f) async {
+      await t.ensureVisible(f);
+      await t.pumpAndSettle();
+      await t.tap(f);
+      await t.pumpAndSettle();
+    }
+    expect(find.textContaining('Tap the switch to choose sites'), findsOneWidget);
+    await tap(find.byType(Switch));
+    expect(find.textContaining('original page'), findsOneWidget);
+    expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, 'Enable')).onPressed, isNull);
+    await tap(find.text('Add this site: files.example.org'));
+    await tap(find.text('Cancel'));
+    expect(scripts.single.hosts, isEmpty);
+    expect(scripts.single.enabled, isFalse);
+    await tap(find.byType(Switch));
+    await tap(find.text('Add this site: files.example.org'));
+    await tap(find.text('Enable'));
+    expect(scripts.single.active(Uri.parse('https://files.example.org/')), isTrue);
+    expect(scripts.single.active(Uri.parse('https://other.example.org/')), isFalse);
+    expect(network.requests, isEmpty);
+  });
+
   test('Script list is opt-in, settings bind to code, imports never enable or fetch dependencies', () {
     final s = UserScript.parse(broad)..enabled = true;
     s.selected.add('demo.test');
@@ -873,7 +965,8 @@ setTimeout(()=>{
         expect(scripts.single.muted, {'files.test'});
         scripts.single.enabled = true;
         network.serve = (_) => ResponseBody.fromString(_script.replaceFirst('@version 1', '@version 2')
-            .replaceFirst('@match', '@match https://next.test/*\n// @match').replaceFirst('GM_info', 'GM_download'), 200);
+            .replaceFirst('@match', '@match https://next.test/*\n// @match')
+            .replaceFirst('GM_info', 'GM_download\n// @grant unsafeWindow'), 200);
         await tap(find.byTooltip('Update'));
         expect(t.widget<TextField>(find.byType(TextField)).controller!.text, url);
         await tap(find.text('Preview'));
@@ -882,6 +975,8 @@ setTimeout(()=>{
         }
         expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining('https://next.test/*')),
             findsNWidgets(2)); // Both the new metadata and the consent delta.
+        expect(find.descendant(of: find.byType(CheckboxListTile),
+            matching: find.textContaining('unsafeWindow')), findsOneWidget);
         expect(scripts.single.version, '1');
         expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, 'Save and disable')).onPressed, isNull);
         await tap(find.text('I approve the new permissions'));

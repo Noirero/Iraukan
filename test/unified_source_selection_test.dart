@@ -23,6 +23,7 @@ import 'package:kikoeru_flutter/src/providers/recommendation_provider.dart';
 import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
+import 'package:kikoeru_flutter/src/screens/user_scripts_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_file_url_resolver.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
@@ -33,6 +34,7 @@ import 'package:kikoeru_flutter/src/services/source_subtitle_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/subtitle_language_settings.dart';
 import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
+import 'package:kikoeru_flutter/src/services/user_scripts.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
 import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/sources/asmr18_source_adapter.dart';
@@ -2012,6 +2014,63 @@ void main() {
     expect(find.text('Pixeldrain'), findsOneWidget);
     expect(find.text('Ad page · ouo.press'), findsNWidgets(2));
     expect(t.takeException(), isNull);
+  });
+
+  testWidgets('Safe mode revokes page access for this site only and keeps errors per script', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [
+      {'type': 'downloadPage', 'title': 'MEGA', 'pageUrl': 'https://ouo.press/fixture'},
+    ];
+    final messenger = t.binding.defaultBinaryMessenger;
+    late MethodChannel channel;
+    final updates = <List>[];
+    // Even if the private store is unavailable, the live tab must lose access.
+    messenger.setMockMethodCallHandler(const MethodChannel('hiraukan/download-tools'), (_) async => null);
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') {
+        channel = MethodChannel('hiraukan/download-page/${call.arguments['id']}');
+        messenger.setMockMethodCallHandler(channel, (method) async {
+          if (method.method == 'scripts') updates.add(method.arguments['scripts']);
+          return true;
+        });
+        return 1;
+      }
+      return call.method == 'resize' ? call.arguments : null;
+    });
+    await show(t, work, queue: _Queue());
+    await t.tap(find.text('MEGA'));
+    await t.pumpAndSettle();
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Script pengguna'));
+    await t.pumpAndSettle();
+    final scripts = t.widget<UserScriptsScreen>(find.byType(UserScriptsScreen)).scripts;
+    for (final name in ['First', 'Second']) {
+      scripts.add(UserScript.parse('''// ==UserScript==
+// @name $name
+// @match *://*/*
+// @grant unsafeWindow
+// ==/UserScript==
+void unsafeWindow;
+''')
+        ..selected.addAll(['ouo.press', 'files.test'])
+        ..enabled = true);
+    }
+    Navigator.of(t.element(find.byType(UserScriptsScreen))).pop();
+    await t.pumpAndSettle();
+    expect(find.byType(UserScriptsScreen), findsNothing);
+    expect(updates.single, hasLength(2));
+    await messenger.handlePlatformMessage(channel.name,
+        channel.codec.encodeMethodCall(MethodCall('scriptError', [scripts.first.key, 'run'])), null);
+    await t.pumpAndSettle();
+    expect(scripts.map((s) => s.lastError), ['run', null]);
+    await t.tap(find.text('2 script aktif · Mode aman di situs ini'));
+    await t.pumpAndSettle();
+    expect(find.text('0 script aktif'), findsOneWidget);
+    expect(updates.last.map((rule) => rule['hosts']), [['files.test'], ['files.test']]);
+    final restored = UserScript.restore(jsonEncode(scripts));
+    expect(restored.map((s) => s.lastError), ['run', null]);
+    expect(restored.every((s) => s.enabled && s.muted.contains('ouo.press')), isTrue);
   });
 
   testWidgets('Only a confirmed browser event queues a file for the original work', (t) async {

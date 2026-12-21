@@ -171,6 +171,9 @@ function(config) {
       if (!allowed()) return;
       const GM = Object.create(null), args = {GM};
       for (const grant of config.grants) {
+        // Already in the page world. Pass a local alias only after the
+        // injection-time URL check; never publish a property on the page.
+        if (grant === "unsafeWindow") args.unsafeWindow = window;
         const key = grant.slice(3);
         if (grant.startsWith("GM_")) args[grant] = api[key];
         if (grant.startsWith("GM.")) GM[key] = key === "info" || key === "xmlHttpRequest"
