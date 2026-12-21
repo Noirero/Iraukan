@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:path/path.dart' as p;
 
@@ -26,6 +26,8 @@ import 'vpn_route.dart';
 
 final _log = LogService.instance;
 
+typedef ArchiveProgress = ({String state, int value});
+
 enum EnqueueResult {
   added, retried, pending, downloading, available, paused, unavailable;
 
@@ -39,8 +41,9 @@ class DownloadService {
   DownloadService._();
 
   @visibleForTesting
-  static DownloadService resetForTesting(HttpClientAdapter adapter) {
+  static DownloadService resetForTesting(HttpClientAdapter adapter, {bool autoExtract = false}) {
     final service = DownloadService._();
+    service._autoExtract = autoExtract;
     service._dio.httpClientAdapter = adapter;
     return _instance = service;
   }
@@ -790,6 +793,7 @@ class DownloadService {
       );
       _publishNew(copy, file);
       _tasks.add(task);
+      if (_autoExtract && task.canExtract) queueExtraction(task);
       _emitTasks();
       await _saveTasks();
       onReady?.call(task);
@@ -800,11 +804,43 @@ class DownloadService {
   }
 
   bool _extracting = false, _cancelExtraction = false;
+  bool _autoExtract = Platform.isAndroid;
+  final _archives = <String, ValueNotifier<ArchiveProgress>>{};
+  Future<void> _unpacking = Future.value();
+
+  ValueNotifier<ArchiveProgress>? archiveProgress(DownloadTask task) => _archives[task.id];
+
+  // Both the picker and the transfer queue hand off to this worker. A route
+  // can be closed or replaced without losing progress or owning the job.
+  void queueExtraction(DownloadTask task) {
+    if (_isDisposing || !task.canExtract || !_tasks.contains(task)) return;
+    final job = _archives.putIfAbsent(task.id, () => ValueNotifier<ArchiveProgress>((state: 'new', value: 0)));
+    if (const {'queued', 'running'}.contains(job.value.state)) return;
+    job.value = (state: 'queued', value: 0);
+    _emitTasks();
+    _unpacking = _unpacking.then((_) async {
+      if (_isDisposing || _archives[task.id] != job || !_tasks.contains(task)) return;
+      try {
+        final free = await availableBytes();
+        if (free != null && free <= storageReserve) throw PlatformException(code: 'space');
+        if (_isDisposing || _archives[task.id] != job || !_tasks.contains(task)) return;
+        job.value = (state: 'running', value: 0);
+        final added = await extractAudio(task, (bytes) => job.value = (state: 'running', value: bytes));
+        job.value = (state: 'done', value: added);
+      } catch (e) {
+        job.value = (state: e is PlatformException ? e.code : 'invalid', value: 0);
+      }
+    });
+  }
 
   Future<void> cancelExtraction() async {
     if (!_extracting) return;
     _cancelExtraction = true;
-    await downloadTools.invokeMethod<void>('cancel');
+    try {
+      await downloadTools.invokeMethod<void>('cancel');
+    } catch (_) {
+      // The Dart publication guard still rejects the staged results.
+    }
   }
 
   Future<int> extractAudio(DownloadTask archive, void Function(int) progress) async {
@@ -833,6 +869,7 @@ class DownloadService {
       final files = await downloadTools.invokeMapMethod<String, String>('extract', {
         'source': source, 'temp': scratch.path,
       });
+      check();
       if (files == null || files.isEmpty) throw const FormatException();
       final pending = <DownloadTask, File>{};
       final known = <String>{};
@@ -860,9 +897,11 @@ class DownloadService {
             continue;
           }
           final local = await getDownloadedFilePath(task.workId, task.hash);
-          if (local != null && (task.hash == hash ||
-              (!task.hash!.startsWith('ero_voice:import:') &&
-               await sha256.bind(File(local).openRead()).first == digest))) {
+          if (local != null && (task.hash == hash || !task.hash!.startsWith('ero_voice:import:')) &&
+              await sha256.bind(File(local).openRead().map((chunk) {
+                check();
+                return chunk;
+              })).first == digest) {
             duplicate = true;
             break;
           }
@@ -1409,6 +1448,7 @@ class DownloadService {
         totalBytes: localBytes,
       );
       _updateTask(completedTask, immediate: true); // 完成时立即保存
+      if (_autoExtract && completedTask.canExtract) queueExtraction(completedTask);
     } catch (e) {
       if (e is TransferFailure) {
         if (e == TransferFailure.invalid && createdPart && keepPart) {
@@ -1596,6 +1636,7 @@ class DownloadService {
     if (task == null) return;
     final workId = task.workId;
 
+    if (_archives[task.id]?.value.state == 'running') await cancelExtraction();
     // A cancellation during directory setup must also stop the worker
     // before it has created its CancelToken.
     if (task.fromBrowser && task.status == DownloadStatus.downloading) {
@@ -1634,6 +1675,13 @@ class DownloadService {
     // 从任务列表中移除
     _tasks.removeWhere((t) => t.id == taskId);
     _browserPages.remove(taskId);
+    _archives.remove(taskId);
+    if (task.status == DownloadStatus.completed && _eroVoice(task.hash) && !task.canExtract) {
+      // A previous success is no longer proof that all audio still exists.
+      for (final archive in _tasks.where((t) => t.workId == workId && t.canExtract)) {
+        if (_archives[archive.id]?.value.state == 'done') _archives.remove(archive.id);
+      }
+    }
     _waitingForConnection.remove(taskId);
     _restoredPending.remove(taskId);
 
@@ -2504,6 +2552,8 @@ class DownloadService {
   Future<void> dispose() async {
     if (_isDisposing) return;
     _isDisposing = true;
+    if (_extracting) await cancelExtraction();
+    await _unpacking;
     _saveTimer?.cancel();
     _saveTimer = null;
 

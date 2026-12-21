@@ -192,6 +192,8 @@ class _CancelPicker extends FilePicker {
 }
 
 class _Queue extends Fake implements DownloadService {
+  @override
+  ValueNotifier<ArchiveProgress>? archiveProgress(DownloadTask task) => null;
   final changes = StreamController<List<DownloadTask>>.broadcast();
   @override
   List<DownloadTask> tasks = [];

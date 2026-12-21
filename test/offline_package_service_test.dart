@@ -453,7 +453,63 @@ setTimeout(() => {if(document.title !== "changed") process.exit(2);}, 10);
     }
   });
 
-  test('File import rejects a truncated ZIP and keeps a complete archive closed', () async {
+  test('Picked and downloaded archives extract serially without a screen; cancel keeps the source', () async {
+    await service.dispose();
+    service = DownloadService.resetForTesting(network, autoExtract: true);
+    await restore([]);
+    final bytes = ZipEncoder().encode(Archive()..addFile(ArchiveFile('track.mp3', _mp3.length, _mp3)))!;
+    final picked = await File('${root.path}/auto.zip').writeAsBytes(bytes);
+    final started = Completer<void>(), release = Completer<void>();
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var calls = 0;
+    messenger.setMockMethodCallHandler(downloadTools, (call) async {
+      if (call.method == 'cancel') {
+        release.complete();
+        return null;
+      }
+      expect(call.method, 'extract');
+      if (++calls == 1) {
+        started.complete();
+        await release.future;
+      }
+      await File('${call.arguments["temp"]}/1.downloading').writeAsBytes(_mp3);
+      return {'1.downloading': 'song.mp3'};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(downloadTools, null));
+    await service.importEroVoice(workId: 42, workTitle: 'A', name: 'auto.zip', source: picked, size: bytes.length);
+    await started.future.timeout(const Duration(seconds: 5));
+    final first = service.tasks.single;
+    expect(service.archiveProgress(first)!.value.state, 'running');
+    network.bytes = bytes;
+    network.release.complete();
+    final archived = service.tasksStream.firstWhere((tasks) => tasks.where((t) => t.canExtract).length == 2);
+    await service.addBrowserDownload(workId: 43, workTitle: 'B', name: 'second.zip', url: _cdn);
+    final second = (await archived.timeout(const Duration(seconds: 5))).last;
+    final job = service.archiveProgress(second)!;
+    expect(job.value.state, 'queued');
+    final done = Completer<void>();
+    job.addListener(() {
+      if (job.value.state == 'done') done.complete();
+    });
+    await service.cancelExtraction();
+    await done.future.timeout(const Duration(seconds: 5));
+    expect(calls, 2);
+    expect(service.archiveProgress(first)!.value.state, 'cancelled');
+    expect(service.tasks.where((t) => t.workId == 42).single, first);
+    expect(await picked.readAsBytes(), bytes);
+    expect(job.value.value, 1);
+    expect(service.tasks.last.workId, 43);
+    expect(service.tasks.last.fileName, endsWith('song.mp3'));
+    expect(await service.getDownloadedFilePath(43, second.hash), isNotNull);
+    expect(await downloads.list(recursive: true).where((f) => f.path.contains('.unpack-')).isEmpty, isTrue);
+  });
+
+  test('File import rejects a truncated ZIP and retains an encrypted archive without publishing a track', () async {
+    await service.dispose();
+    service = DownloadService.resetForTesting(network, autoExtract: true);
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(downloadTools, (call) async => throw PlatformException(code: 'password'));
+    addTearDown(() => messenger.setMockMethodCallHandler(downloadTools, null));
     await restore([]);
     final bytes = ZipEncoder().encode(Archive()..addFile(ArchiveFile('track.mp3', _mp3.length, _mp3)))!;
     final picked = File('${root.path}/album.zip');
@@ -464,6 +520,14 @@ setTimeout(() => {if(document.title !== "changed") process.exit(2);}, 10);
     expect(await pick(), EnqueueResult.unavailable);
     await picked.writeAsBytes(bytes);
     expect(await pick(), EnqueueResult.added);
+    final job = service.archiveProgress(service.tasks.single)!;
+    final rejected = Completer<void>();
+    void check() {
+      if (job.value.state == 'password' && !rejected.isCompleted) rejected.complete();
+    }
+    job.addListener(check);
+    check();
+    await rejected.future.timeout(const Duration(seconds: 5));
     final path = await service.getDownloadedFilePath(42, service.tasks.single.hash);
     expect(await File(path!).readAsBytes(), bytes);
     expect(await downloads.list(recursive: true).where((f) => f.path.endsWith('mp3')).isEmpty, isTrue);

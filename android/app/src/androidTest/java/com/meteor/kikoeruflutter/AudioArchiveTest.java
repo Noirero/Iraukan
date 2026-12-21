@@ -47,8 +47,16 @@ public class AudioArchiveTest {
         String fixture = "eJwLSixSlGJnOD+hmIGBlwECXimVMDSoMuSwMYAxM7s/azBIXMSAlWFJIwNDol55YlmQp5tbClA23DHMNS23REEAqIARCB3kGRga7BgYmBgEGFISSxId2BhGwSgYBaNgFIwCssAR22oGB3YGACwfE1s=";
         byte[] rar = new InflaterInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(fixture))).readAllBytes();
         assertTrue(extract(rar, "rar", false).containsValue("a.wav"));
+        // Same PCM sample in a single-volume RAR5 stored member.
+        String v5 = "eJwLSixSlGJnZDgqZWzEzMjA8Pj/CykxJqY3PCxveJY0M7H7swYzMLIm6pUnlgV5urmlsDEwhDuGuablligIMDAwMAKhgzwDQ4MdAwMTgwBDSmJJogNQzSgYBaNgFIyCUUAOkNxkZcrMysAAAORmE+s=";
+        byte[] rar5 = new InflaterInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(v5))).readAllBytes();
+        assertTrue(extract(rar5, "rar", false).containsValue("a.wav"));
+        rar5[100] ^= 1;
+        reject(zip("corrupt.rar", rar5), false, null);
         byte[] nested = zip("folder/disc.zip", zip("disc/album.rar", rar));
         assertTrue(extract(nested, "zip", false).containsValue("a.wav"));
+        rar[10] |= 1;
+        reject(zip("part1.rar", rar), false, "volume");
         reject(nested, true, "cancelled");
         reject(zip("more.zip", zip("more.zip", nested)), false, "limit");
     }

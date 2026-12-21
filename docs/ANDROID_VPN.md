@@ -60,10 +60,11 @@ an external VPN if its policy covers the app. This does not assert the route
 of WebRTC, speculative requests or every WebView subsystem.
 
 Confirmed downloads never forward browser cookies. An interrupted file can
-resume on a matching 206, range, length and validator. A changed or unsupported
+resume on a matching 206, range, length, final resource and strong ETag. A changed or unsupported
 response requires an explicit restart. Reopen the link after process death;
 session URLs and raw validators are not saved. Progress actions use the
-existing optional notification setting and open the app to pause or cancel.
+existing optional notification setting. Tap to open Downloads; actions pause
+or cancel an active job. No signed link or cookie is placed in a notification.
 
 ## Secrets
 

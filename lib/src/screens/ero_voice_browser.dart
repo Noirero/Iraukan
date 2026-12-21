@@ -44,6 +44,9 @@ class _EroVoicePickerState extends State<EroVoicePicker> {
       final file = (await FilePicker.platform.pickFiles())?.files.singleOrNull;
       if (file == null || !mounted || widget.work.id != work.id) return;
       if (file.path != null) {
+        if (RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(file.name)) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(archiveNotice(context))));
+        }
         result = await widget.queue.importEroVoice(
           workId: work.id,
           workTitle: work.title,
@@ -60,7 +63,16 @@ class _EroVoicePickerState extends State<EroVoicePicker> {
     }
     if (!mounted || widget.work.id != work.id) return;
     if (ready?.canExtract == true) {
-      await offerExtraction(context, widget.queue, ready!);
+      final navigator = Navigator.of(context);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(
+          content: Text(_text(context, 'Lihat ekstraksi di Unduhan.', 'See extraction in Downloads.')),
+          action: SnackBarAction(label: _text(context, 'Unduhan', 'Downloads'),
+              onPressed: () {
+                if (navigator.mounted) navigator.push(MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()));
+              }),
+        ));
       return;
     }
     final message = switch (result) {
@@ -152,7 +164,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   void _update(List<DownloadTask> tasks) {
     if (!mounted || _downloadHash == null) return;
     final next = tasks.where((task) => task.workId == widget.work.id && task.hash == _downloadHash).firstOrNull;
-    if (_task == next) return;
+    if (_task == next && next?.canExtract != true) return;
     setState(() => _task = next);
   }
 
@@ -309,7 +321,9 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             size,
             if (free != null) '${_t("Ruang kosong", "Free space")}: ${formatBytes(free)}',
             if (!enough) _t('Ruang tidak cukup.', 'Not enough space.'),
-            if (bytes < 1 || bytes >= 100 * 1024 * 1024)
+            if (RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(name))
+              archiveNotice(context)
+            else if (bytes < 1 || bytes >= 100 * 1024 * 1024)
               _t('Sisakan 256 MiB dan ruang tambahan untuk ekstraksi.', 'Leave 256 MiB free plus room for extraction.'),
             if (work.id > 0 || work.sourceId?.isNotEmpty == true) work.displayId,
             work.title,
@@ -504,8 +518,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                                 child: Text(_t('Buka lagi host', 'Reopen host'))),
                           ],
                           if (task.canExtract)
-                            FilledButton(onPressed: () => offerExtraction(context, widget.queue, task),
-                                child: Text(_t('Ekstrak audio', 'Extract audio')))
+                            ArchiveAction(widget.queue, task)
                           else if (task.status == DownloadStatus.completed)
                             Text(_t('Tersedia offline', 'Available offline'))
                           else

@@ -299,6 +299,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             Text('${formatBytes(rate)}/s${remaining > 0 ? ' · ~${(remaining / rate).ceil()} s' : ''}'),
           if (task.fromBrowser && task.status == DownloadStatus.completed)
             Text(id ? 'Selesai' : 'Completed'),
+          if (task.canExtract) ArchiveAction(DownloadService.instance, task),
           if (task.error != null && !task.fromBrowser) ...[
             const SizedBox(height: 4),
             Text(
@@ -322,7 +323,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             ),
         ],
       ),
-      trailing: _buildTaskActions(task),
+      trailing: task.canExtract ? null : _buildTaskActions(task),
     );
   }
 
@@ -346,11 +347,6 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
   }
 
   Widget _buildTaskActions(DownloadTask task) {
-    if (task.canExtract) {
-      return IconButton(icon: const Icon(Icons.unarchive_outlined),
-        tooltip: Localizations.localeOf(context).languageCode == 'id' ? 'Ekstrak audio' : 'Extract audio',
-        onPressed: () => offerExtraction(context, DownloadService.instance, task));
-    }
     switch (task.status) {
       case DownloadStatus.downloading:
         final pause = IconButton(

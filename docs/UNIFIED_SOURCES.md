@@ -59,13 +59,20 @@ Source priority in Auto mode:
 
 EroVoice is download-only for remote resources. Confirmed browser downloads
 and manually picked files belong to the original work. Local audio is
-playable offline. For ZIP/RAR use **Extract audio** in Downloads or Resource
-Files. Extraction streams with libarchive-android into generated scratch
+playable offline. Android queues ZIP/RAR audio extraction automatically after
+a new download or import. Progress, cancellation, retry and optional removal
+of the archive are in Downloads and Resource Files. Jobs run sequentially
+in the app process, not in the browser. After process death, use **Extract
+audio** on the retained archive. Extraction streams with libarchive-android into generated scratch
 names, checks audio tracks and file signatures, and publishes by content
 identity. Limits per operation: 3 nested archives below the root, 4,096
 entries, 512 audio files, 4 GiB expanded, 256 MiB free reserve. Encrypted
 members, links, traversal and invalid audio fail the operation. Only after
 success can the user remove the Downloads copy; the picked source stays put.
+Single-volume RAR4 and CRC-bearing RAR5 are enabled. Stored PCM fixtures
+cover both, not all codecs or solid variants. Multi-volume files and RAR5
+members without a data CRC are unsupported. Stored RAR5 CRC is checked
+separately because the decoder can return EOF without verifying it.
 
 The isolated Android link browser has an optional **User Scripts** menu.
 Import `.user.js` manually, inspect the source, then enable. Only literal

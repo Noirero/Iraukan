@@ -700,11 +700,9 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                           ].join(' · '),
                         ),
                         if (task != null && task.canExtract)
-                          OutlinedButton.icon(
-                            onPressed: () => offerExtraction(context, files.queue, task),
-                            icon: const Icon(Icons.unarchive_outlined),
-                            label: Text(_textFor('Ekstrak audio', 'Extract audio')),
-                          )
+                          ArchiveAction(files.queue, task)
+                        else if (RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(original))
+                          Text(archiveNotice(context))
                         else if (_type(file) == 'archive')
                           Text(
                             _textFor(
