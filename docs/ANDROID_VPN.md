@@ -42,6 +42,10 @@ location reported by Cloudflare, not a guarantee about the server.
   The switch shows On only for a verified connection. Failure is distinct
   from Off: the guard is still closed. The foreground notification keeps the
   name **VPN Iraukan** and changes from Connecting to Connected after proof.
+  Expand it and choose **Matikan VPN / Turn off VPN** to disconnect without
+  opening Hiraukan. The selected profile stays in place. Tap the notification
+  body to open VPN settings after unlocking the app. Back returns to the main
+  screen instead of reopening an old browser page.
   This is an app-level guard, not Android's system-wide lockdown. External
   browser links and the original document provider are outside the app.
 

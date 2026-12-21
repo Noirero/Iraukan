@@ -5,13 +5,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/screens/vpn_screen.dart';
+import 'package:kikoeru_flutter/src/services/app_lock_service.dart';
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/portable_backup_sanitizer.dart';
 import 'package:kikoeru_flutter/src/services/proxy_config.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
+import 'package:kikoeru_flutter/src/widgets/app_lock_gate.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _Real extends HttpOverrides {}
 
@@ -148,6 +153,82 @@ void main() {
     expect(vpn.phase, VpnPhase.off);
     expect(vpn.ip, isNull);
     expect(VpnRoute.blocked, isFalse);
+  });
+
+  test('notification shutdown during connection supersedes late proof and survives restart', () async {
+    final proof = Completer<Map<String, Object>>();
+    final started = Completer<void>();
+    phase = 'connected';
+    final old = state();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'connect') {
+        started.complete();
+        return proof.future;
+      }
+      return state();
+    });
+    final connect = vpn.run('connect', id: selected);
+    await started.future;
+    phase = 'off';
+    await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(
+      MethodCall('changed', {...state(), 'notificationOff': true}),
+    ), null);
+    proof.complete(old);
+    await connect;
+    expect(vpn.phase, VpnPhase.off);
+    expect(vpn.country, isNull);
+    expect(vpn.ip, isNull);
+    expect(VpnRoute.blocked, isFalse);
+    await vpn.initialize();
+    expect(vpn.phase, VpnPhase.off);
+    expect(vpn.profiles, labels);
+    expect(vpn.selected, 'a');
+    expect(calls, ['status', 'require', 'connect', 'status']);
+  });
+
+  testWidgets('cold and repeated notification taps leave one VPN screen above home', (t) async {
+    await t.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('vpn-lock-');
+      addTearDown(() async {
+        await Hive.close();
+        await dir.delete(recursive: true);
+      });
+      Hive.init(dir.path);
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.init();
+      await AppLockService.instance.enable(pin: '1234');
+    });
+    final key = GlobalKey<NavigatorState>();
+    VpnScreen.openFromNotification(key);
+    await t.pumpWidget(ProviderScope(child: MaterialApp(
+      navigatorKey: key,
+      localizationsDelegates: S.localizationsDelegates,
+      supportedLocales: S.supportedLocales,
+      locale: const Locale('id'),
+      builder: (_, child) => Overlay.wrap(child: AppLockGate(child: child!)),
+      home: const Text('Home'),
+    )));
+    await t.pumpAndSettle();
+    expect(find.text('Hiraukan terkunci'), findsOneWidget);
+    expect(find.byType(Switch).hitTestable(), findsNothing);
+    await t.enterText(find.byType(TextField), '1234');
+    await t.tap(find.text('Buka kunci'));
+    await t.pumpAndSettle();
+    expect(find.text('VPN Mati'), findsOneWidget);
+    key.currentState!.push(MaterialPageRoute<void>(builder: (_) => const Text('Browser')));
+    await t.pumpAndSettle();
+    expect(find.text('Browser'), findsOneWidget);
+    VpnScreen.openFromNotification(key);
+    await t.pumpAndSettle();
+    VpnScreen.openFromNotification(key);
+    await t.pumpAndSettle();
+    expect(find.byType(VpnScreen, skipOffstage: false), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.text('Home'), findsOneWidget);
+    expect(key.currentState!.canPop(), isFalse);
+    expect(calls, ['status']);
   });
 
   test('a claimed connection without a fresh check is rejected', () async {

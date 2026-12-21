@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -52,6 +53,22 @@ class VpnTile extends StatelessWidget {
 
 class VpnScreen extends ConsumerWidget {
   const VpnScreen({super.key});
+
+  static const notification = MethodChannel('hiraukan/vpn-notification');
+
+  static void openFromNotification(GlobalKey<NavigatorState> navigator) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // Back goes to Home, never a duplicate VPN page or an old browser tab.
+      navigator.currentState?.pushAndRemoveUntil(
+        PageRouteBuilder<void>(
+          pageBuilder: (_, _, _) => const VpnScreen(),
+          transitionDuration: Duration.zero,
+        ),
+        (route) => route.isFirst,
+      );
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
 
   String _error(BuildContext context, String? code) {
     String t(String id, String en) => _text(context, id, en);

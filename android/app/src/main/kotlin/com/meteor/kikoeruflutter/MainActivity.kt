@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.view.WindowManager
 import com.ryanheise.audioservice.AudioServiceFragmentActivity
@@ -21,10 +22,37 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var subtitleDirectoryPicker: SubtitleDirectoryPicker? = null
     private var documentExporter: DocumentExporter? = null
     private var vpn: VpnBridge? = null
+    private var openVpn = false
+    private var vpnNotification: MethodChannel? = null
     private var downloadTools: DownloadTools? = null
     private val screenAwakeChannelName = "com.meteor.kikoeruflutter/screen_awake"
     private val systemProxyChannelName = "com.meteor.kikoeruflutter/system_proxy"
     private val aiBenchmarkChannelName = "com.meteor.kikoeruflutter/ai_benchmark"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) takeVpnIntent(intent)
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeVpnIntent(intent)
+    }
+
+    private fun takeVpnIntent(intent: Intent) {
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 ||
+            !intent.getBooleanExtra(IraukanVpnService.OPEN, false)) return
+        intent.removeExtra(IraukanVpnService.OPEN)
+        openVpn = true
+        deliverVpnIntent()
+    }
+
+    private fun deliverVpnIntent() {
+        val channel = vpnNotification ?: return
+        if (!openVpn) return
+        openVpn = false
+        channel.invokeMethod("open", null)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -52,6 +80,9 @@ class MainActivity : AudioServiceFragmentActivity() {
         )
         documentExporter = DocumentExporter(this, flutterEngine.dartExecutor.binaryMessenger)
         vpn = VpnBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        // A dedicated channel buffers a cold tap independently of VPN status.
+        vpnNotification = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "hiraukan/vpn-notification")
+        deliverVpnIntent()
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -99,6 +130,7 @@ class MainActivity : AudioServiceFragmentActivity() {
         downloadTools = null
         vpn?.dispose()
         vpn = null
+        vpnNotification = null
         documentExporter?.dispose()
         documentExporter = null
         super.cleanUpFlutterEngine(flutterEngine)

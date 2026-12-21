@@ -1565,6 +1565,37 @@ setTimeout(() => {if(document.title !== "changed") process.exit(2);}, 10);
     },
   );
 
+  test('notification off pauses a live download without resuming it on the default network', () async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final vpn = VpnController();
+    messenger.setMockMethodCallHandler(VpnController.channel, (_) async => {'state': 'off'});
+    addTearDown(() {
+      VpnController.channel.setMethodCallHandler(null);
+      messenger.setMockMethodCallHandler(VpnController.channel, null);
+      VpnRoute.blocked = false;
+    });
+    await vpn.initialize();
+    vpn.phase = VpnPhase.connected;
+    await restore([_task('a', _pending)]);
+    await network.started.future.timeout(const Duration(seconds: 5));
+    await messenger.handlePlatformMessage(VpnController.channel.name,
+        VpnController.channel.codec.encodeMethodCall(
+          const MethodCall('changed', {'state': 'disconnecting'}),
+        ), null);
+    expect(VpnRoute.blocked, isTrue);
+    expect(service.tasks.single.status, _paused);
+    await messenger.handlePlatformMessage(VpnController.channel.name,
+        VpnController.channel.codec.encodeMethodCall(
+          const MethodCall('changed', {'state': 'off', 'notificationOff': true}),
+        ), null);
+    network.release.complete();
+    expect(vpn.phase, VpnPhase.off);
+    expect(VpnRoute.blocked, isFalse);
+    expect(service.tasks.single.status, _paused);
+    expect(await service.getDownloadedFilePath(42, 'a'), isNull);
+    expect(network.requests, hasLength(1));
+  });
+
   test('VPN loss pauses an in-flight transfer and blocks its late completion', () async {
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(VpnController.channel, (_) async => {

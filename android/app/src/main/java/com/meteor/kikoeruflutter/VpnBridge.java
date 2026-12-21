@@ -9,6 +9,7 @@ import android.net.VpnService;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -20,6 +21,7 @@ import io.flutter.plugin.common.MethodChannel;
 /** Files and clipboard data stay native. Flutter receives labels and status only. */
 public final class VpnBridge {
     private static final int PERMISSION = 8411, DOCUMENT = 8412;
+    private static final String CHANNEL = "com.meteor.kikoeruflutter/vpn";
     private final Activity activity;
     private final VpnRuntime vpn;
     private final MethodChannel channel;
@@ -32,8 +34,14 @@ public final class VpnBridge {
     public VpnBridge(Activity activity, BinaryMessenger messenger) {
         this.activity = activity;
         vpn = VpnRuntime.get(activity);
-        channel = new MethodChannel(messenger, "com.meteor.kikoeruflutter/vpn");
-        listener = state -> channel.invokeMethod("changed", state);
+        channel = new MethodChannel(messenger, CHANNEL);
+        // AudioService can keep Dart playback alive after Activity disposal.
+        // Keep sending route changes without retaining the Activity or engine.
+        WeakReference<BinaryMessenger> engine = new WeakReference<>(messenger);
+        listener = state -> {
+            BinaryMessenger active = engine.get();
+            if (active != null) new MethodChannel(active, CHANNEL).invokeMethod("changed", state);
+        };
         vpn.listener = listener;
         channel.setMethodCallHandler(this::handle);
     }
@@ -41,7 +49,6 @@ public final class VpnBridge {
     public void dispose() {
         detached = true;
         if (vpn.listener == listener) {
-            vpn.listener = null;
             channel.setMethodCallHandler(null);
         }
         if (pending != null) pending.error("interrupted", null, null);
@@ -64,6 +71,11 @@ public final class VpnBridge {
     }
 
     private void handle(MethodCall call, MethodChannel.Result result) {
+        if ("notificationLocale".equals(call.method)) {
+            IraukanVpnService.setLanguage(call.argument("language"));
+            result.success(null);
+            return;
+        }
         String id = call.argument("id");
         String name = call.argument("name");
         if (pending != null && !"status".equals(call.method)) {
