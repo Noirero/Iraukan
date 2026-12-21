@@ -12,11 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       browser_pr:
-        description: 'Optional: test the download browser on API 36 and build an ARM64 PR candidate'
+        description: 'Optional: run Android acceptance and build an ARM64 candidate for an allowed PR'
         type: string
         required: false
       candidate_sha:
-        description: 'Full head SHA of the open browser or VPN notification PR targeting beta'
+        description: 'Full head SHA of the open acceptance PR targeting beta'
         type: string
         required: false
       emulator_only:
@@ -107,6 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           candidates=(
+            test/about_identity_test.dart
             test/vpn_test.dart
             test/local_collection_service_test.dart
             test/local_work_mark_service_test.dart
@@ -160,7 +161,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY

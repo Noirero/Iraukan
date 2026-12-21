@@ -12,7 +12,6 @@ class MainBottomNavigationBar extends StatelessWidget {
     this.miniPlayer = const SizedBox.shrink(),
     this.liquidGlass = false,
     this.fallbackGlassTransparency = 0.4,
-    this.showUpdateBadge = false,
     this.onLayoutExtentChanged,
   });
 
@@ -24,7 +23,6 @@ class MainBottomNavigationBar extends StatelessWidget {
   final Widget miniPlayer;
   final bool liquidGlass;
   final double fallbackGlassTransparency;
-  final bool showUpdateBadge;
   final ValueChanged<double>? onLayoutExtentChanged;
 
   @override
@@ -36,7 +34,6 @@ class MainBottomNavigationBar extends StatelessWidget {
         destinations: destinations,
         miniPlayer: miniPlayer,
         fallbackGlassTransparency: fallbackGlassTransparency,
-        showUpdateBadge: showUpdateBadge,
         onLayoutExtentChanged: onLayoutExtentChanged,
       );
     }
@@ -217,7 +214,6 @@ class _LiquidGlassBottomNavigation extends StatelessWidget {
     required this.destinations,
     required this.miniPlayer,
     required this.fallbackGlassTransparency,
-    required this.showUpdateBadge,
     required this.onLayoutExtentChanged,
   });
 
@@ -226,7 +222,6 @@ class _LiquidGlassBottomNavigation extends StatelessWidget {
   final List<NavigationDestination> destinations;
   final Widget miniPlayer;
   final double fallbackGlassTransparency;
-  final bool showUpdateBadge;
   final ValueChanged<double>? onLayoutExtentChanged;
 
   static const _items = [
@@ -326,7 +321,7 @@ class _LiquidGlassBottomNavigation extends StatelessWidget {
                       ),
                     );
 
-                    final expandedBar = expansion == 0
+                    return expansion == 0
                         ? bar
                         : OverflowBox(
                             minWidth: barWidth,
@@ -336,36 +331,6 @@ class _LiquidGlassBottomNavigation extends StatelessWidget {
                             alignment: Alignment.center,
                             child: bar,
                           );
-
-                    if (!showUpdateBadge || destinations.isEmpty) {
-                      return expandedBar;
-                    }
-
-                    final itemWidth = barWidth / destinations.length;
-                    return Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        expandedBar,
-                        Positioned(
-                          top: 10,
-                          left: itemWidth * (destinations.length - 0.5) - 4,
-                          child: IgnorePointer(
-                            child: Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: Theme.of(context).colorScheme.error,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: Theme.of(context).colorScheme.surface,
-                                  width: 1.5,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
                   },
                 ),
               ),

@@ -43,7 +43,6 @@ import 'src/providers/audio_provider.dart';
 import 'src/providers/auth_provider.dart';
 import 'src/providers/locale_provider.dart';
 import 'src/providers/theme_provider.dart';
-import 'src/providers/update_provider.dart';
 import 'src/utils/desktop_window_options.dart';
 import 'src/utils/global_keys.dart';
 import 'src/utils/system_ui_style.dart';
@@ -480,9 +479,6 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initPlaybackHistoryService();
       ref.read(audioPlayerControllerProvider.notifier).initialize();
-
-      // Silent update check on startup
-      _checkForUpdates();
     });
   }
 
@@ -556,25 +552,6 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
       await FloatingLyricService.instance.hide();
     }
     super.onWindowClose();
-  }
-
-  /// Silently check for updates on startup
-  Future<void> _checkForUpdates() async {
-    try {
-      final updateService = ref.read(updateServiceProvider);
-      final updateInfo = await updateService.checkForUpdates();
-
-      if (updateInfo != null && updateInfo.hasNewVersion) {
-        ref.read(updateInfoProvider.notifier).state = updateInfo;
-        ref.read(hasNewVersionProvider.notifier).state = true;
-
-        // Check if red dot should be shown
-        final shouldShow = await updateService.shouldShowRedDot();
-        ref.read(showUpdateRedDotProvider.notifier).state = shouldShow;
-      }
-    } catch (e) {
-      // Silent failure - no user notification
-    }
   }
 
   @override
