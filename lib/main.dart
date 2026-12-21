@@ -603,7 +603,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
         return MaterialApp(
           navigatorKey: _navigator,
           scaffoldMessengerKey: rootScaffoldMessengerKey,
-          title: 'Kikoeru',
+          title: appFlavor == 'beta' ? 'Hiraukan Beta' : 'Hiraukan',
           debugShowCheckedModeBanner: false,
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,

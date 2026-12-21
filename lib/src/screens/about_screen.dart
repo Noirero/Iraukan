@@ -21,14 +21,12 @@ class _AboutScreenState extends State<AboutScreen> {
   late Future<_AboutData> _aboutFuture = _loadAboutData();
 
   Future<_AboutData> _loadAboutData() async {
-    var product = 'Hiraukan';
+    var isBeta = appFlavor == 'beta';
     var version = 'Unknown';
     var buildNumber = '';
     try {
       final info = await PackageInfo.fromPlatform();
-      if (info.packageName == 'com.noirero.hiraukan.beta') {
-        product = 'Hiraukan Beta';
-      }
+      isBeta = info.packageName == 'com.noirero.hiraukan.beta';
       version = info.version;
       buildNumber = info.buildNumber;
     } catch (error, stackTrace) {
@@ -46,7 +44,7 @@ class _AboutScreenState extends State<AboutScreen> {
     }
 
     return _AboutData(
-      product: product,
+      product: isBeta ? 'Hiraukan Beta' : 'Hiraukan',
       version: version,
       buildNumber: buildNumber,
       license: licenseText,
