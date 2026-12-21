@@ -102,6 +102,13 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                     }
                     tab.goBack();
                     break;
+                case "forward":
+                    if (tab == null || !tab.canGoForward()) {
+                        result.success(false);
+                        return;
+                    }
+                    tab.goForward();
+                    break;
                 case "reload":
                     if (tab != null) tab.reload();
                     break;
@@ -132,14 +139,21 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
     private void route(String url, MethodChannel.Result result) {
         int request = ++generation;
+        final int port;
+        try {
+            port = DownloadNetwork.port(root.getContext());
+        } catch (java.io.IOException | RuntimeException e) {
+            result.success(false);
+            return;
+        }
         Runnable ready = () -> {
             if (request != generation || tab == null) { result.success(false); return; }
+            channel.invokeMethod("network", port == 0 ? "default" : "outside");
             if (url != null) tab.loadUrl(url);
             else tab.reload();
             result.success(true);
         };
         try {
-            int port = DownloadNetwork.port(root.getContext());
             if (port == 0 && !overridingProxy) { ready.run(); return; }
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 result.success(false);
@@ -155,7 +169,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 controller.setProxyOverride(proxy(port), root::post, ready);
                 overridingProxy = true;
             }
-        } catch (java.io.IOException | RuntimeException e) {
+        } catch (RuntimeException e) {
             result.success(false);
         }
     }

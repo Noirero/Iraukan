@@ -111,6 +111,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   bool _canScript = true;
   late Uri _location = Uri.parse(widget.url);
   late VpnPhase _phase = VpnController.instance.phase;
+  String? _network;
   String? _downloadHash;
   StreamSubscription<List<DownloadTask>>? _updates;
   DownloadTask? _task;
@@ -158,7 +159,10 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   Future<void> _routeChanged() async {
     final phase = VpnController.instance.phase;
     if (phase == _phase) return;
-    _phase = phase;
+    setState(() {
+      _phase = phase;
+      _network = null;
+    });
     if (_channel == null || _unavailable || _clearing ||
         phase == VpnPhase.failed || phase == VpnPhase.connecting) {
       return;
@@ -209,8 +213,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
       final url = await _channel?.invokeMethod<String>('current');
       if (!mounted) return;
       final uri = url == null ? null : Uri.tryParse(url);
-      if (uri == null || uri.scheme != 'https' || uri.userInfo.isNotEmpty ||
-          uri.host.isEmpty || RegExp(r'(?:token|session|cookie|auth|password|signature|config)[/=:]',
+      if (uri == null || (!EroVoiceFile.fileHost(uri) && !EroVoiceSourceAdapter.downloadPage(url!)) ||
+          RegExp(r'(?:token|session|cookie|auth|password|signature|config|jsessionid|api[_-]?key|bearer|sig)[/=:;]|\beyJ[\w-]+\.[\w-]+\.',
             caseSensitive: false).hasMatch(Uri.decodeComponent(uri.path))) {
         throw const FormatException();
       }
@@ -236,6 +240,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   Future<void> _event(MethodCall event) async {
     if (!mounted || _clearing || _unavailable) return;
     switch (event.method) {
+      case 'network':
+        setState(() => _network = event.arguments as String?);
       case 'location':
         final uri = Uri.tryParse(event.arguments as String);
         if (uri != null && uri.scheme == 'https') {
@@ -424,11 +430,16 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                   switch (action) {
                     case 'clear': _clear();
                     case 'copy': _copy();
+                    case 'forward':
+                      _send('forward').then((ok) {
+                        if (mounted && !ok) _message(_t('Tidak ada halaman berikutnya.', 'No next page.'));
+                      });
                     case 'scripts': _changeScripts();
                   }
                 },
                 itemBuilder: (_) => [
                   PopupMenuItem(value: 'copy', child: Text(_t('Salin tautan', 'Copy link'))),
+                  PopupMenuItem(value: 'forward', child: Text(_t('Maju', 'Forward'))),
                   const PopupMenuItem(value: 'scripts', child: Text('User Scripts')),
                   PopupMenuItem(
                     value: 'clear',
@@ -458,12 +469,23 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                           builder: (_, _) {
                             final status = switch (vpn.phase) {
                               VpnPhase.off => _t('mati', 'off'),
-                              VpnPhase.connecting => _t('menghubungkan', 'connecting'),
+                              VpnPhase.connecting => vpn.checking
+                                  ? _t('menghubungkan', 'connecting')
+                                  : _t('memutus koneksi', 'disconnecting'),
                               VpnPhase.connected => _t('tersambung', 'connected'),
-                              VpnPhase.failed => _t('terputus', 'disconnected'),
+                              VpnPhase.failed => _t('gagal', 'failed'),
                             };
+                            final network = _unavailable
+                                ? _t('tidak tersedia', 'unavailable')
+                                : switch (_network) {
+                                    'outside' => _t('jaringan biasa', 'regular network'),
+                                    'default' => _t('jaringan Android (termasuk VPN luar jika aktif)',
+                                        'Android default (including external VPN if active)'),
+                                    _ => _t('rute belum dikonfirmasi', 'route not confirmed'),
+                                  };
                             return Text(
-                              'VPN Hiraukan: $status · ${_t("Waspadai tombol unduh palsu.", "Watch for fake download buttons.")}',
+                              'Browser: $network\nVPN Hiraukan: $status',
+                              textAlign: TextAlign.center,
                             );
                           },
                         ),

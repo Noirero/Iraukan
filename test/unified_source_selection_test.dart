@@ -1994,12 +1994,13 @@ void main() {
     final messenger = t.binding.defaultBinaryMessenger;
     late MethodChannel channel;
     final actions = <MethodCall>[];
+    var current = 'https://pixeldrain.com/u/demo?session=private#token';
     messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
       if (call.method == 'create') {
         channel = MethodChannel('hiraukan/download-page/${call.arguments['id']}');
         messenger.setMockMethodCallHandler(channel, (method) async {
           actions.add(method);
-          if (method.method == 'current') return 'https://pixeldrain.com/u/demo?session=private#token';
+          if (method.method == 'current') return current;
           return true;
         });
         return 1;
@@ -2020,6 +2021,10 @@ void main() {
     await t.tap(find.text('MEGA'));
     await t.pumpAndSettle();
     expect(actions.single.arguments, {'url': page, 'scripts': isEmpty});
+    expect(find.textContaining('rute belum dikonfirmasi'), findsOneWidget);
+    fire('network', 'outside');
+    await t.pump();
+    expect(find.textContaining('Browser: jaringan biasa'), findsOneWidget);
     expect(find.textContaining('VPN Hiraukan: tersambung'), findsOneWidget);
     expect(find.text('Buka di browser lain'), findsOneWidget);
     fire('host', 'files.test');
@@ -2061,11 +2066,22 @@ void main() {
     await t.tap(find.text('Salin'));
     await t.pumpAndSettle();
     expect(copied, 'https://pixeldrain.com/u/demo');
+    current = 'https://files.test/token/secret';
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Salin tautan'));
+    await t.pumpAndSettle();
+    expect(copied, 'https://pixeldrain.com/u/demo');
+    expect(find.textContaining('tidak dapat disalin'), findsOneWidget);
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Maju'));
+    await t.pumpAndSettle();
     await t.tap(find.byType(PopupMenuButton<String>));
     await t.pumpAndSettle();
     await t.tap(find.text('Hapus sesi browser'));
     await t.pumpAndSettle();
-    expect(actions.map((m) => m.method), ['open', 'reload', 'current', 'clear']);
+    expect(actions.map((m) => m.method), ['open', 'reload', 'current', 'current', 'forward', 'clear']);
     expect(find.byType(AndroidView), findsNothing);
     expect(vpn.phase, VpnPhase.connected);
   });
