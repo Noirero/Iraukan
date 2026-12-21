@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -7,11 +8,17 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/work.dart';
+import '../models/download_task.dart';
+import '../services/browser_transfer.dart';
 import '../services/download_service.dart';
 import '../services/ero_voice_file.dart';
+import '../services/user_scripts.dart';
 import '../services/vpn_controller.dart';
 import '../sources/ero_voice_source_adapter.dart';
 import '../utils/string_utils.dart' show formatBytes;
+import '../widgets/archive_action.dart';
+import 'downloads_screen.dart';
+import 'user_scripts_screen.dart';
 
 String _text(BuildContext context, String id, String en) =>
     Localizations.localeOf(context).languageCode == 'id' ? id : en;
@@ -31,6 +38,7 @@ class _EroVoicePickerState extends State<EroVoicePicker> {
   Future<void> _pick() async {
     setState(() => _busy = true);
     final work = widget.work;
+    DownloadTask? ready;
     var result = EnqueueResult.unavailable;
     try {
       final file = (await FilePicker.platform.pickFiles())?.files.singleOrNull;
@@ -42,6 +50,7 @@ class _EroVoicePickerState extends State<EroVoicePicker> {
           name: file.name,
           source: File(file.path!),
           size: file.size,
+          onReady: (task) => ready = task,
         );
       }
     } catch (_) {
@@ -50,6 +59,10 @@ class _EroVoicePickerState extends State<EroVoicePicker> {
       if (mounted) setState(() => _busy = false);
     }
     if (!mounted || widget.work.id != work.id) return;
+    if (ready?.canExtract == true) {
+      await offerExtraction(context, widget.queue, ready!);
+      return;
+    }
     final message = switch (result) {
       EnqueueResult.added => _text(
         context,
@@ -94,6 +107,13 @@ class EroVoiceBrowser extends StatefulWidget {
 
 class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   MethodChannel? _channel;
+  List<UserScript> _scripts = [];
+  bool _canScript = true;
+  late Uri _location = Uri.parse(widget.url);
+  late VpnPhase _phase = VpnController.instance.phase;
+  String? _downloadHash;
+  StreamSubscription<List<DownloadTask>>? _updates;
+  DownloadTask? _task;
   bool _confirming = false, _clearing = false;
   late String _host = Uri.parse(widget.url).host;
   late bool _unavailable =
@@ -111,7 +131,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
       ..showSnackBar(SnackBar(content: Text(text)));
   }
 
-  Future<bool> _send(String action, [String? url]) async {
+  Future<bool> _send(String action, [Object? url]) async {
     try {
       return await _channel?.invokeMethod<bool>(action, url) == true;
     } on PlatformException {
@@ -121,15 +141,112 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     }
   }
 
+  @override
+  void initState() {
+    super.initState();
+    VpnController.instance.addListener(_routeChanged);
+    _updates = widget.queue.tasksStream.listen(_update);
+  }
+
+  void _update(List<DownloadTask> tasks) {
+    if (!mounted || _downloadHash == null) return;
+    final next = tasks.where((task) => task.workId == widget.work.id && task.hash == _downloadHash).firstOrNull;
+    if (_task == next) return;
+    setState(() => _task = next);
+  }
+
+  Future<void> _routeChanged() async {
+    final phase = VpnController.instance.phase;
+    if (phase == _phase) return;
+    _phase = phase;
+    if (_channel == null || _unavailable || _clearing ||
+        phase == VpnPhase.failed || phase == VpnPhase.connecting) {
+      return;
+    }
+    final ok = await _send('reroute');
+    if (mounted && phase == _phase && !ok) setState(() => _unavailable = true);
+  }
+
+  List<Map<String, String>> get _rules => _scripts.expand((s) => s.rules()).toList();
+
   Future<void> _created(int id) async {
     if (!mounted) return;
+    try {
+      _scripts = await UserScript.load();
+    } catch (_) {
+      if (mounted) _message(_t('Script gagal dibaca.', 'Could not read scripts.'));
+    }
+    if (!mounted) return;
     _channel = MethodChannel('hiraukan/download-page/$id')..setMethodCallHandler(_event);
-    if (!await _send('open', widget.url) && mounted) setState(() => _unavailable = true);
+    if (!await _send('open', {'url': widget.url, 'scripts': _rules}) && mounted) {
+      setState(() => _unavailable = true);
+    }
+  }
+
+  Future<void> _changeScripts({bool mute = false}) async {
+    if (mute) {
+      for (final script in _scripts) {
+        if (script.hosts.contains(_host)) script.muted.add(_host);
+      }
+    } else {
+      await Navigator.push(context, MaterialPageRoute<void>(
+        builder: (_) => UserScriptsScreen(scripts: _scripts),
+      ));
+    }
+    if (!mounted) return;
+    try {
+      await UserScript.save(_scripts);
+    } catch (_) {
+      if (mounted) _message(_t('Perubahan hanya berlaku di tab ini.', 'Changes apply only to this tab.'));
+    }
+    if (!mounted) return;
+    final ok = await _send('scripts', {'scripts': _rules});
+    if (mounted) setState(() => _unavailable = !ok);
+  }
+
+  Future<void> _copy() async {
+    try {
+      final url = await _channel?.invokeMethod<String>('current');
+      if (!mounted) return;
+      final uri = url == null ? null : Uri.tryParse(url);
+      if (uri == null || uri.scheme != 'https' || uri.userInfo.isNotEmpty ||
+          uri.host.isEmpty || RegExp(r'(?:token|session|cookie|auth|password|signature|config)[/=:]',
+            caseSensitive: false).hasMatch(Uri.decodeComponent(uri.path))) {
+        throw const FormatException();
+      }
+      if (uri.hasQuery || uri.hasFragment) {
+        final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+          scrollable: true, title: Text(_t('Salin tautan?', 'Copy link?')),
+          content: Text(_t('Parameter mungkin berisi sesi. Salin tanpa parameter dan fragmen? Tautan bisa tidak berfungsi.',
+              'Parameters may contain session data. Copy without parameters and fragment? The link may no longer work.')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(_t('Batal', 'Cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(_t('Salin', 'Copy'))),
+          ],
+        ));
+        if (ok != true || !mounted) return;
+      }
+      await Clipboard.setData(ClipboardData(text: uri.removeFragment().toString().split('?').first));
+      if (mounted) _message(_t('Tautan disalin.', 'Link copied.'));
+    } catch (_) {
+      if (mounted) _message(_t('Tautan tidak dapat disalin dengan aman.', 'Cannot safely copy this link.'));
+    }
   }
 
   Future<void> _event(MethodCall event) async {
     if (!mounted || _clearing || _unavailable) return;
     switch (event.method) {
+      case 'location':
+        final uri = Uri.tryParse(event.arguments as String);
+        if (uri != null && uri.scheme == 'https') {
+          setState(() {
+            _location = uri;
+            _host = uri.host;
+          });
+        }
+      case 'unsupportedScripts':
+        setState(() => _canScript = false);
+        _message(_t('WebView ini tidak mendukung User Scripts.', 'This WebView does not support User Scripts.'));
       case 'host':
         if (event.arguments is String) setState(() => _host = event.arguments as String);
       case 'blocked':
@@ -160,12 +277,19 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     final uri = Uri.tryParse(url);
     if (uri == null ||
         !EroVoiceFile.fileHost(uri) ||
-        !widget.queue.acceptsPublicUrl(url) ||
-        !EroVoiceFile.supportedName(name)) {
-      _message('${_t("Unduhan ini tidak didukung.", "Unsupported download.")} $_fallback');
+        !widget.queue.acceptsPublicUrl(url)) {
+      _message('${_t("Perlu tautan file HTTPS publik.", "A public HTTPS file link is required.")} $_fallback');
+      return;
+    }
+    if (!EroVoiceFile.supportedName(name)) {
+      _message('${_t("Nama atau format file tidak dikenali.", "Unrecognized file name or format.")} $_fallback');
       return;
     }
     final work = widget.work;
+    int? free;
+    if (Platform.isAndroid) free = await widget.queue.availableBytes();
+    if (!mounted) return;
+    final enough = free == null || free - storageReserve >= (bytes > 0 ? bytes : 0);
     final size = bytes > 0 ? formatBytes(bytes) : _t('Ukuran tidak diketahui', 'Unknown size');
     final accepted = await showDialog<bool>(
       context: context,
@@ -177,6 +301,10 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             uri.host,
             name,
             size,
+            if (free != null) '${_t("Ruang kosong", "Free space")}: ${formatBytes(free)}',
+            if (!enough) _t('Ruang tidak cukup.', 'Not enough space.'),
+            if (bytes < 1 || bytes >= 100 * 1024 * 1024)
+              _t('Sisakan 256 MiB dan ruang tambahan untuk ekstraksi.', 'Leave 256 MiB free plus room for extraction.'),
             if (work.id > 0) work.displayId,
             work.title,
             _t(
@@ -191,7 +319,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             child: Text(_t('Batal', 'Cancel')),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: enough ? () => Navigator.pop(context, true) : null,
             child: Text(_t('Unduh', 'Download')),
           ),
         ],
@@ -209,7 +337,11 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     if (result == EnqueueResult.unavailable) {
       _message(_fallback);
     } else {
-      _message(_t('Lihat status di Downloads.', 'Check progress in Downloads.'));
+      _downloadHash = 'ero_voice:browser:${EroVoiceFile.key(uri)}';
+      _update(widget.queue.tasks);
+      _message(result == EnqueueResult.available
+          ? _t('File sudah ada di Downloads.', 'File already in Downloads.')
+          : _t('Lihat status di Downloads.', 'Check progress in Downloads.'));
     }
   }
 
@@ -246,6 +378,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
 
   @override
   void dispose() {
+    VpnController.instance.removeListener(_routeChanged);
+    _updates?.cancel();
     _channel?.setMethodCallHandler(null);
     super.dispose();
   }
@@ -253,6 +387,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   @override
   Widget build(BuildContext context) {
     final vpn = VpnController.instance;
+    final task = _task;
+    final active = _canScript && _scripts.any((s) => s.active(_location));
     return PopScope<void>(
       canPop: false,
       onPopInvokedWithResult: (popped, _) {
@@ -284,8 +420,16 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             if (!_unavailable)
               PopupMenuButton<String>(
                 enabled: !_clearing,
-                onSelected: (_) => _clear(),
+                onSelected: (action) {
+                  switch (action) {
+                    case 'clear': _clear();
+                    case 'copy': _copy();
+                    case 'scripts': _changeScripts();
+                  }
+                },
                 itemBuilder: (_) => [
+                  PopupMenuItem(value: 'copy', child: Text(_t('Salin tautan', 'Copy link'))),
+                  const PopupMenuItem(value: 'scripts', child: Text('User Scripts')),
                   PopupMenuItem(
                     value: 'clear',
                     child: Text(_t('Hapus sesi browser', 'Clear browser session')),
@@ -319,10 +463,28 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                               VpnPhase.failed => _t('terputus', 'disconnected'),
                             };
                             return Text(
-                              'VPN Hiraukan: $status. ${vpn.wanted ? _t("Trafik bisa keluar langsung jika izin dicabut. Jika halaman gagal, coba matikan VPN Hiraukan sendiri.", "Traffic may go direct if permission is revoked. If the page fails, try turning off Hiraukan VPN yourself.") : _t("Waspadai tombol unduh palsu.", "Watch for fake download buttons.")}',
+                              'VPN Hiraukan: $status · ${_t("Waspadai tombol unduh palsu.", "Watch for fake download buttons.")}',
                             );
                           },
                         ),
+                        if (active)
+                          TextButton.icon(onPressed: () => _changeScripts(mute: true),
+                              icon: const Icon(Icons.code_off),
+                              label: Text(_t('Script aktif · Matikan di situs ini', 'Scripts enabled · Disable on this site'))),
+                        if (task != null) ...[
+                          if (task.status == DownloadStatus.downloading)
+                            LinearProgressIndicator(value: task.totalBytes == null ? null : task.progress),
+                          if (task.status == DownloadStatus.failed) Text(browserFailure(context, task)),
+                          if (task.canExtract)
+                            FilledButton(onPressed: () => offerExtraction(context, widget.queue, task),
+                                child: Text(_t('Ekstrak audio', 'Extract audio')))
+                          else if (task.status == DownloadStatus.completed)
+                            Text(_t('Tersedia offline', 'Available offline'))
+                          else
+                            TextButton(onPressed: () => Navigator.push(context,
+                                MaterialPageRoute<void>(builder: (_) => const DownloadsScreen())),
+                                child: Text('Downloads · ${formatBytes(task.downloadedBytes)}')),
+                        ],
                         Wrap(
                           alignment: WrapAlignment.center,
                           children: [
@@ -332,6 +494,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                               onPressed: _external,
                             ),
                             EroVoicePicker(work: widget.work, queue: widget.queue),
+                            TextButton(onPressed: () => Navigator.pop(context),
+                                child: Text(_t('Coba host lain', 'Try another host'))),
                           ],
                         ),
                       ],
@@ -345,7 +509,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                           child: SingleChildScrollView(
                             padding: const EdgeInsets.all(16),
                             child: Text(
-                              '${_t("Browser dengan profil terpisah tidak tersedia di perangkat ini.", "A separate browser profile is unavailable on this device.")} $_fallback',
+                              '${_t("Profil terpisah atau rute browser tidak tersedia.", "Separate profile or browser network unavailable.")} $_fallback',
                             ),
                           ),
                         )

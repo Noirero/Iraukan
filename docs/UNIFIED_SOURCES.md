@@ -57,7 +57,27 @@ Source priority in Auto mode:
 4. ASMR+18
 5. ASMR Hentai
 
-EroVoice is download-only and never participates in audio resolution.
+EroVoice is download-only for remote resources. Confirmed browser downloads
+and manually picked files belong to the original work. Local audio is
+playable offline. For ZIP/RAR use **Extract audio** in Downloads or Resource
+Files. Extraction streams with libarchive-android into generated scratch
+names, checks audio tracks and file signatures, and publishes by content
+identity. Limits per operation: 3 nested archives below the root, 4,096
+entries, 512 audio files, 4 GiB expanded, 256 MiB free reserve. Encrypted
+members, links, traversal and invalid audio fail the operation. Only after
+success can the user remove the Downloads copy; the picked source stays put.
+
+The isolated Android link browser has an optional **User Scripts** menu.
+Import `.user.js` manually, inspect the source, then enable. Only literal
+HTTPS `@match` hosts with exact paths or a terminal `*` are supported.
+Start/end/idle correspond to document start, DOMContentLoaded and a task
+after load. Grants: `none`, `GM_addStyle`, `GM_info`, `GM.addStyle`, `GM.info`.
+No external dependencies, auto-update or native JS bridge. Scripts run in
+the site's own JS environment, not a security sandbox: they can alter or
+transmit page content, and CSP may block execution. Use trusted scripts only.
+Disable for a site in the browser or turn off/delete in the menu. Clearing
+browser data clears the site's storage, not imported scripts. See
+[VPN routing](ANDROID_VPN.md#erovoice-download-browser).
 
 Automatic mode tries playable mirrors until one produces a usable audio track. An available manual choice stays selected even when it fails or returns no audio. If a work lacks that choice, automatic resolution applies only to that work; only an explicit selection changes the saved preference. History resumes its recorded source. The existing player, queue, speed controls, sleep timer and background playback are reused instead of introducing a second player.
 

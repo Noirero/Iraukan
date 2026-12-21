@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 public final class IraukanVpnService extends GoBackend.VpnService {
     private static final String CHANNEL = "ira_vpn";
     private static volatile CompletableFuture<IraukanVpnService> ready;
+    private static volatile IraukanVpnService active;
+    static IraukanVpnService current() { return active; }
     private final CountDownLatch destroyed = new CountDownLatch(1);
 
     static void start(android.content.Context app) throws Exception {
@@ -56,6 +58,7 @@ public final class IraukanVpnService extends GoBackend.VpnService {
                     .setContentTitle("VPN Iraukan · WireGuard")
                     .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
                     .setOngoing(true).build());
+            active = this;
             pending.complete(this);
         } catch (RuntimeException e) {
             pending.completeExceptionally(new VpnProfile.Invalid("service"));
@@ -64,7 +67,14 @@ public final class IraukanVpnService extends GoBackend.VpnService {
         return START_NOT_STICKY;
     }
 
+    @Override public void onRevoke() {
+        if (active == this) active = null;
+        VpnRuntime.get(this).revoked(this);
+        super.onRevoke();
+    }
+
     @Override public void onDestroy() {
+        if (active == this) active = null;
         try { super.onDestroy(); }
         finally { destroyed.countDown(); }
     }

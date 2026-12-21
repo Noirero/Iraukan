@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:path/path.dart' as p;
 
 import '../models/download_task.dart';
@@ -11,6 +12,8 @@ import '../sources/unified_source_models.dart';
 import '../utils/file_icon_utils.dart';
 import '../utils/source_request_headers.dart';
 import 'audio_file_url_resolver.dart';
+import 'browser_transfer.dart';
+import 'kikoflu_notification_service.dart';
 import 'cache_service.dart';
 import 'storage_service.dart';
 import 'kikoeru_api_service.dart';
@@ -220,7 +223,6 @@ class DownloadService {
     Uri source,
     String path, {
     bool publicFile = false,
-    bool browser = false,
     String? eroFile,
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
@@ -236,7 +238,7 @@ class DownloadService {
           uri.toString(),
           path,
           options: Options(
-            headers: browser ? null : publicFile
+            headers: publicFile
                 ? (redirects == 0 ? hentaiAsmrMediaHeaders(uri) : null)
                 : (uri.origin == source.origin ? headers : null),
             followRedirects: false,
@@ -276,7 +278,6 @@ class DownloadService {
                       !await EroVoiceFile.valid(
                         file,
                         eroFile,
-                        incoming: browser,
                         expectedBytes: response.headers.value('content-encoding') == null
                             ? int.tryParse(response.headers.value('content-length') ?? '')
                             : null,
@@ -297,7 +298,6 @@ class DownloadService {
         if (next == null) rethrow;
         final target = _httpUri(uri.resolveUri(next).toString());
         if (target == null ||
-            (browser && (!EroVoiceFile.fileHost(target) || location.contains(r'\'))) ||
             (eroFile != null && uri.scheme == 'https' && target.scheme != 'https') ||
             (publicFile && !acceptsPublicUrl(target.toString())) ||
             !_allowedOrigin(target, server, previous: source)) {
@@ -693,6 +693,23 @@ class DownloadService {
     return result;
   }
 
+  Future<int?> availableBytes() async => freeSpace((await _getDownloadDirectory()).path);
+
+  Future<void> restartBrowserTask(DownloadTask task) async {
+    if (!task.fromBrowser || task.needsBrowser || task.error != 'restart') return;
+    await _waitForRunningDownload(task.id);
+    final part = await _partial(task);
+    if (!_tasks.any((t) => identical(t, task))) return;
+    if (part.existsSync()) part.deleteSync();
+    await resumeTask(task.id);
+  }
+
+  Future<File> _partial(DownloadTask task) async => File(
+    '${DownloadFilePathService.localPathForRelativePath(
+      rootPath: await _getWorkDownloadDirectory(task.workId), relativePath: task.fileName,
+    )}.browser.downloading',
+  );
+
   String _eroPath(String key, String name) =>
       'EroVoice/${DownloadFilePathService.safePathSegment('${key.substring(0, 16)}-$name')}';
 
@@ -716,6 +733,7 @@ class DownloadService {
     required String name,
     required File source,
     required int size,
+    void Function(DownloadTask)? onReady,
   }) async {
     if (_isDisposing || !EroVoiceFile.supportedName(name) || size <= 0 ||
         !await EroVoiceFile.valid(source, name, expectedBytes: size, incoming: true)) {
@@ -742,6 +760,7 @@ class DownloadService {
         final local = await getDownloadedFilePath(workId, task.hash);
         if (local != null && (task.hash == hash ||
             (await sha256.bind(File(local).openRead()).first).toString() == key)) {
+          onReady?.call(task);
           return EnqueueResult.available;
         }
       }
@@ -760,9 +779,118 @@ class DownloadService {
       _tasks.add(task);
       _emitTasks();
       await _saveTasks();
+      onReady?.call(task);
       return EnqueueResult.added;
     } finally {
       await scratch.delete(recursive: true);
+    }
+  }
+
+  bool _extracting = false, _cancelExtraction = false;
+
+  Future<void> cancelExtraction() async {
+    if (!_extracting) return;
+    _cancelExtraction = true;
+    await downloadTools.invokeMethod<void>('cancel');
+  }
+
+  Future<int> extractAudio(DownloadTask archive, void Function(int) progress) async {
+    if (_extracting) throw PlatformException(code: 'busy');
+    if (!archive.canExtract || !_tasks.contains(archive)) throw const FormatException();
+    _extracting = true;
+    _cancelExtraction = false;
+    Directory? scratch;
+    void check() {
+      if (_cancelExtraction || _isDisposing || !_tasks.contains(archive)) {
+        throw PlatformException(code: 'cancelled');
+      }
+    }
+    try {
+      final source = await getDownloadedFilePath(archive.workId, archive.hash);
+      if (source == null) throw const FormatException();
+      final root = await _getWorkDownloadDirectory(archive.workId);
+      final folder = Directory(p.join(root, 'EroVoice'));
+      await folder.create(recursive: true);
+      if (await FileSystemEntity.isLink(folder.path)) throw const FormatException();
+      scratch = await folder.createTemp('.unpack-');
+      downloadTools.setMethodCallHandler((call) async {
+        if (call.method == 'progress') progress(call.arguments as int);
+      });
+      check();
+      final files = await downloadTools.invokeMapMethod<String, String>('extract', {
+        'source': source, 'temp': scratch.path,
+      });
+      if (files == null || files.isEmpty) throw const FormatException();
+      final pending = <DownloadTask, File>{};
+      final known = <String>{};
+      for (final entry in files.entries) {
+        check();
+        if (!RegExp(r'^\d+\.downloading$').hasMatch(entry.key) ||
+            !EroVoiceFile.supportedName(entry.value) ||
+            !EroVoiceFile.audio.contains(EroVoiceFile.extension(entry.value))) {
+          throw const FormatException();
+        }
+        final file = File(p.join(scratch.path, entry.key));
+        if (!await EroVoiceFile.valid(file, entry.value, incoming: true)) throw const FormatException();
+        final size = await file.length();
+        final digest = await sha256.bind(file.openRead().map((chunk) {
+          check();
+          return chunk;
+        })).first;
+        final key = digest.toString();
+        if (!known.add(key)) continue;
+        final hash = 'ero_voice:import:$key';
+        var duplicate = false;
+        for (final task in tasks) {
+          if (task.workId != archive.workId || !_eroVoice(task.hash) ||
+              task.totalBytes != size || task.status != DownloadStatus.completed) {
+            continue;
+          }
+          final local = await getDownloadedFilePath(task.workId, task.hash);
+          if (local != null && (task.hash == hash ||
+              (!task.hash!.startsWith('ero_voice:import:') &&
+               await sha256.bind(File(local).openRead()).first == digest))) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (duplicate) continue;
+        final path = _eroPath(key, entry.value);
+        pending[DownloadTask(
+          id: DownloadTask.createId(workId: archive.workId, hash: hash, fileName: path),
+          workId: archive.workId, workTitle: archive.workTitle, fileName: path,
+          hash: hash, downloadUrl: '', totalBytes: size, downloadedBytes: size,
+          createdAt: DateTime.now(), completedAt: DateTime.now(), status: DownloadStatus.completed,
+        )] = file;
+      }
+      check();
+      // Publish only after every member passed. Never replace an existing file.
+      final published = <File>[];
+      try {
+        for (final entry in pending.entries) {
+          final task = entry.key;
+          if (_tasks.any((t) => t.id == task.id ||
+              (t.workId == task.workId && t.fileName == task.fileName))) {
+            throw const FormatException();
+          }
+          final output = File(p.join(root, task.fileName));
+          _publishNew(entry.value, output);
+          published.add(output);
+        }
+      } catch (_) {
+        for (final output in published) {
+          output.deleteSync();
+        }
+        rethrow;
+      }
+      _tasks.addAll(pending.keys);
+      _emitTasks();
+      await _saveTasks();
+      return pending.length;
+    } finally {
+      downloadTools.setMethodCallHandler(null);
+      _extracting = false;
+      if (scratch != null) await scratch.delete(recursive: true);
     }
   }
 
@@ -943,6 +1071,7 @@ class DownloadService {
       downloadUrl: downloadUrl,
       hash: hash,
       totalBytes: cachedBytes ?? totalBytes,
+      partialValidator: existingTask?.partialValidator,
       downloadedBytes: cachedBytes ?? 0,
       status: cachedBytes == null ? DownloadStatus.pending : DownloadStatus.completed,
       completedAt: cachedBytes == null ? null : DateTime.now(),
@@ -1088,7 +1217,7 @@ class DownloadService {
       relativePath: task.fileName,
     );
     final tempFilePath = task.fromBrowser
-        ? '$filePath.${DateTime.now().microsecondsSinceEpoch}.downloading'
+        ? '$filePath.browser.downloading'
         : '$filePath.downloading';
     final file = File(filePath);
     final tempFile = File(tempFilePath);
@@ -1112,15 +1241,20 @@ class DownloadService {
     final cancelToken = CancelToken();
     _cancelTokens[task.id] = cancelToken;
 
-    bool ownsTemp = false;
+    var keepPart = task.partialValidator != null;
+    var createdPart = false;
     try {
       if (task.fromBrowser && (await file.exists() || _tasks.any((t) =>
           t.id != task.id && t.workId == task.workId && t.fileName == task.fileName))) {
         throw const FileSystemException('Destination occupied');
       }
       if (task.fromBrowser) {
-        await tempFile.create(exclusive: true);
-        ownsTemp = true;
+        if (!keepPart || !await tempFile.exists()) {
+          await tempFile.create(exclusive: true);
+          createdPart = true;
+        } else if (await FileSystemEntity.type(tempFile.path, followLinks: false) != FileSystemEntityType.file) {
+          throw const FileSystemException('Invalid partial');
+        }
       }
       // 先检查缓存中是否已有此文件
       if (!_eroVoice(task.hash) && task.hash != null && task.hash!.isNotEmpty) {
@@ -1165,15 +1299,8 @@ class DownloadService {
       }
 
       // 下载到临时文件，完成后再重命名
-      await _downloadFile(
-        uri,
-        tempFilePath,
-        publicFile: isExtensionTask(task),
-        browser: task.fromBrowser,
-        eroFile: _eroVoice(task.hash) ? task.fileName : null,
-        cancelToken: cancelToken,
-        onReceiveProgress: (received, total) {
-          if (total != -1) {
+      void reportProgress(int received, int total) {
+          if (total != -1 || task.fromBrowser) {
             // 诊断：检测服务器报告的总大小是否变化（可能导致进度条跳变）
             if (firstReportedTotal == null) {
               firstReportedTotal = total;
@@ -1205,14 +1332,33 @@ class DownloadService {
                 _updateTask(
                   currentTask!.copyWith(
                     downloadedBytes: received,
-                    totalBytes: total,
+                    totalBytes: total > 0 ? total : null,
                   ),
                 ); // 不立即保存，使用延迟保存
               }
             }
           }
-        },
-      );
+      }
+      if (task.fromBrowser) {
+        await transferBrowserFile(
+          client: _dio, source: uri, file: tempFile, name: task.fileName,
+          expected: task.totalBytes, validator: task.partialValidator,
+          allowed: acceptsPublicUrl, cancel: cancelToken, progress: reportProgress,
+          saveValidator: (tag) {
+            keepPart = true;
+            final current = _tasks.where((t) => t.id == task.id).firstOrNull;
+            if (current != null && !cancelToken.isCancelled) {
+              _updateTask(current.copyWith(partialValidator: tag), immediate: true);
+            }
+          },
+        );
+      } else {
+        await _downloadFile(
+          uri, tempFilePath, publicFile: isExtensionTask(task),
+          eroFile: _eroVoice(task.hash) ? task.fileName : null,
+          cancelToken: cancelToken, onReceiveProgress: reportProgress,
+        );
+      }
 
       // 下载完成，重命名临时文件为最终文件
       if (cancelToken.isCancelled) return;
@@ -1222,11 +1368,10 @@ class DownloadService {
           throw const FormatException('File size changed');
         }
         _publishNew(tempFile, file);
-        ownsTemp = false;
       } else {
         await tempFile.rename(filePath);
       }
-      final localBytes = await file.length();
+      final localBytes = task.fromBrowser ? file.lengthSync() : await file.length();
       if (cancelToken.isCancelled) return;
 
       _log.info('下载完成: ${task.fileName}', tag: 'Download');
@@ -1245,7 +1390,12 @@ class DownloadService {
       );
       _updateTask(completedTask, immediate: true); // 完成时立即保存
     } catch (e) {
-      if (e is DioException && e.type == DioExceptionType.cancel) {
+      if (e is TransferFailure) {
+        if (e == TransferFailure.invalid && keepPart) {
+          if (tempFile.existsSync()) tempFile.deleteSync();
+        }
+        _markTaskFailedIfCurrent(task.id, e.name);
+      } else if (e is DioException && e.type == DioExceptionType.cancel) {
         _log.info('下载已取消: ${task.fileName}', tag: 'Download');
         final currentTask = _tasks.cast<DownloadTask?>().firstWhere(
           (candidate) => candidate?.id == task.id,
@@ -1285,7 +1435,7 @@ class DownloadService {
       if (identical(_cancelTokens[task.id], cancelToken)) {
         _cancelTokens.remove(task.id);
       }
-      if (ownsTemp && await tempFile.exists()) await tempFile.delete();
+      if (createdPart && !keepPart && await tempFile.exists()) await tempFile.delete();
     }
   }
 
@@ -1423,6 +1573,15 @@ class DownloadService {
     if (token != null) {
       token.cancel();
       _cancelTokens.remove(taskId);
+    }
+    if (task.fromBrowser && task.status != DownloadStatus.completed) {
+      await _waitForRunningDownload(taskId);
+      if (task.partialValidator != null) {
+        final partial = await _partial(task);
+        if (await partial.exists()) await partial.delete();
+      }
+      if (_tasks.any((t) => t.id == taskId && t.status == DownloadStatus.completed)) return;
+      if (Platform.isAndroid) await KikoFluNotificationService.instance.clearBrowserTask(task.id);
     }
 
     // 删除文件
@@ -1621,6 +1780,9 @@ class DownloadService {
         _restoredPending.remove(updatedTask.id);
       }
       _tasks[index] = updatedTask;
+      if (updatedTask.fromBrowser && Platform.isAndroid) {
+        unawaited(KikoFluNotificationService.instance.browserTask(updatedTask));
+      }
       _emitTasks();
 
       // 对于下载进度更新，使用延迟保存避免频繁 I/O

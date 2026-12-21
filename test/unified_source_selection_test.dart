@@ -1937,7 +1937,7 @@ void main() {
     await show(t, result!.works.single, adapter: adapter, queue: queue);
     await t.pumpAndSettle();
     for (final label in ['TeraBox', 'MEGA', 'Pixeldrain', 'MediaFire', 'ReSharer']) {
-      expect(find.text('$label — lewat halaman iklan'), findsOneWidget);
+      expect(find.text(label), findsOneWidget);
     }
     expect(find.textContaining('Tautan yang sama'), findsNWidgets(2));
     expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsNothing);
@@ -1946,7 +1946,7 @@ void main() {
     feed = eroFeed(links: '');
     await t.tap(find.byTooltip('Refresh semua sumber'));
     await t.pumpAndSettle();
-    expect(find.textContaining('lewat halaman iklan'), findsNothing);
+    expect(find.textContaining('Halaman iklan'), findsNothing);
     expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsOneWidget);
     expect(queue.tasks, isEmpty);
   });
@@ -1961,7 +1961,8 @@ void main() {
         {'type': 'downloadPage', 'title': label, 'pageUrl': 'https://ouo.io/same'},
     ];
     await show(t, work, queue: queue);
-    expect(find.textContaining('lewat halaman iklan'), findsNWidgets(2));
+    expect(find.text('Halaman iklan · ouo.io'), findsNWidgets(2));
+    expect(find.byIcon(Icons.arrow_outward), findsNWidgets(2));
     expect(find.textContaining('Tautan yang sama'), findsNWidgets(2));
     expect(find.textContaining('tombol unduh palsu'), findsOneWidget);
     expect(find.text('File unduhan belum dapat dibaca otomatis.'), findsNothing);
@@ -1975,10 +1976,10 @@ void main() {
     a.tracks = () => response.future;
     await t.tap(find.byTooltip('Refresh semua sumber'));
     await t.pump();
-    expect(find.textContaining('lewat halaman iklan'), findsNothing);
+    expect(find.textContaining('Halaman iklan'), findsNothing);
     response.completeError(const FormatException());
     await t.pumpAndSettle();
-    expect(find.textContaining('lewat halaman iklan'), findsNothing);
+    expect(find.textContaining('Halaman iklan'), findsNothing);
     expect(find.text('Pilih file hasil unduhan'), findsOneWidget);
   });
 
@@ -1998,6 +1999,7 @@ void main() {
         channel = MethodChannel('hiraukan/download-page/${call.arguments['id']}');
         messenger.setMockMethodCallHandler(channel, (method) async {
           actions.add(method);
+          if (method.method == 'current') return 'https://pixeldrain.com/u/demo?session=private#token';
           return true;
         });
         return 1;
@@ -2015,9 +2017,9 @@ void main() {
     vpn.phase = VpnPhase.connected;
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await show(t, work, queue: queue, narrow: true);
-    await t.tap(find.textContaining('MEGA —'));
+    await t.tap(find.text('MEGA'));
     await t.pumpAndSettle();
-    expect(actions.single.arguments, page);
+    expect(actions.single.arguments, {'url': page, 'scripts': isEmpty});
     expect(find.textContaining('VPN Hiraukan: tersambung'), findsOneWidget);
     expect(find.text('Buka di browser lain'), findsOneWidget);
     fire('host', 'files.test');
@@ -2034,18 +2036,36 @@ void main() {
     await t.tap(find.text('Batal'));
     await t.pumpAndSettle();
     expect(queue.confirmed, isEmpty);
-    fire('download', [url, 'Track.mp3', 417]);
+    const pixeldrain = 'https://pixeldrain.com/api/file/example?download';
+    fire('download', [pixeldrain, 'RJ01746673.rar', 337 * 1024 * 1024]);
     await t.pumpAndSettle();
+    expect(find.textContaining('pixeldrain.com'), findsOneWidget);
+    expect(find.textContaining('RJ01746673.rar'), findsOneWidget);
+    expect(find.textContaining('337'), findsOneWidget);
+    await t.ensureVisible(find.text('Unduh'));
     await t.tap(find.text('Unduh'));
     await t.pumpAndSettle();
-    expect(queue.confirmed, [(work.id, 'Track.mp3', url, 417)]);
+    expect(queue.confirmed, [(work.id, 'RJ01746673.rar', pixeldrain, 337 * 1024 * 1024)]);
     await t.tap(find.byTooltip('Muat ulang'));
     await t.pump();
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'] as String;
+      return null;
+    });
+    await t.tap(find.byType(PopupMenuButton<String>));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Salin tautan'));
+    await t.pumpAndSettle();
+    expect(copied, isNull);
+    await t.tap(find.text('Salin'));
+    await t.pumpAndSettle();
+    expect(copied, 'https://pixeldrain.com/u/demo');
     await t.tap(find.byType(PopupMenuButton<String>));
     await t.pumpAndSettle();
     await t.tap(find.text('Hapus sesi browser'));
     await t.pumpAndSettle();
-    expect(actions.map((m) => m.method), ['open', 'reload', 'clear']);
+    expect(actions.map((m) => m.method), ['open', 'reload', 'current', 'clear']);
     expect(find.byType(AndroidView), findsNothing);
     expect(vpn.phase, VpnPhase.connected);
   });
@@ -2184,7 +2204,13 @@ void main() {
     expect(find.text('Tersedia offline'), findsNWidgets(2));
     expect(find.byTooltip('Unduh file'), findsNothing);
     expect(find.byIcon(Icons.download_outlined), findsNothing);
-    expect(find.textContaining('Arsip perlu diekstrak'), findsOneWidget);
+    await t.ensureVisible(find.text('Ekstrak audio'));
+    await t.tap(find.text('Ekstrak audio'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Arsip tetap disimpan'), findsOneWidget);
+    await t.tap(find.text('Nanti'));
+    await t.pumpAndSettle();
+    expect(find.text('Tersedia offline'), findsNWidgets(2));
     expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     expect(find.textContaining('Lanjutkan mendengarkan'), findsNothing);
     await t.tap(find.byTooltip('Putar file lokal Rain.mp3'));

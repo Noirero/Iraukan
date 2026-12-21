@@ -16,6 +16,7 @@ import '../providers/audio_provider.dart';
 import '../screens/ero_voice_browser.dart';
 import '../services/download_file_path_service.dart';
 import '../services/download_service.dart';
+import 'archive_action.dart';
 import '../services/ero_voice_file.dart';
 import '../services/file_name_translation_service.dart';
 import '../services/track_playback_progress_store.dart';
@@ -547,8 +548,8 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
         if (_translating) const LinearProgressIndicator(),
         if (only && files.hasPages)
           Text(_textFor(
-            'Waspadai tombol unduh palsu pada halaman iklan. Beberapa label bisa membuka tautan yang sama.',
-            'Watch for fake download buttons on ad pages. Different labels may open the same link.',
+            'Waspadai tombol unduh palsu.',
+            'Watch for fake download buttons.',
           )),
         if (_failed)
           Text(_textFor('Nama belum dapat diterjemahkan.', 'Names could not be translated.')),
@@ -587,17 +588,24 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                 final url = file['pageUrl']?.toString() ?? '';
                 if (!EroVoiceSourceAdapter.downloadPage(url)) return const SizedBox.shrink();
                 final shared = (files.pageCounts[url] ?? 0) > 1;
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.language),
-                  title: Text('$original — ${_textFor("lewat halaman iklan", "via ad page")}'),
-                  subtitle: Text([
-                    Uri.parse(url).host,
-                    if (shared) _textFor('Tautan yang sama', 'Shared link'),
-                  ].join(' · ')),
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                    builder: (_) => EroVoiceBrowser(work: origin.work, queue: origin.queue, url: url),
-                  )),
+                final theme = Theme.of(context);
+                return Card.outlined(
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                      builder: (_) => EroVoiceBrowser(work: origin.work, queue: origin.queue, url: url),
+                    )),
+                    child: Padding(padding: const EdgeInsets.all(16), child: Row(children: [
+                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(original, style: theme.textTheme.titleMedium),
+                        Text('${_textFor("Halaman iklan", "Ad page")} · ${Uri.parse(url).host}',
+                            style: theme.textTheme.bodySmall),
+                        if (shared) Text(_textFor('Tautan yang sama', 'Shared link'),
+                            style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary)),
+                      ])),
+                      Icon(Icons.arrow_outward, color: theme.colorScheme.primary),
+                    ])),
+                  ),
                 );
               }
               final name = _showTranslation ? _translated[original] ?? original : original;
@@ -682,7 +690,13 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                               formatBytes(task!.totalBytes!),
                           ].join(' · '),
                         ),
-                        if (_type(file) == 'archive')
+                        if (task != null && task.canExtract)
+                          OutlinedButton.icon(
+                            onPressed: () => offerExtraction(context, files.queue, task),
+                            icon: const Icon(Icons.unarchive_outlined),
+                            label: Text(_textFor('Ekstrak audio', 'Extract audio')),
+                          )
+                        else if (_type(file) == 'archive')
                           Text(
                             _textFor(
                               'Arsip perlu diekstrak sebelum diputar.',

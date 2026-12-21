@@ -88,6 +88,25 @@ void main() {
     expect(VpnRoute.blocked, isFalse);
   });
 
+  test('Android revocation clears the switch, IP and old route without a settings visit', () async {
+    phase = 'connected';
+    await vpn.run('connect', id: 'a');
+    expect(vpn.wanted, isTrue);
+    phase = 'off';
+    await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(
+      MethodCall('changed', {...state(), 'revoked': true}),
+    ), null);
+    expect(vpn.phase, VpnPhase.off);
+    expect(vpn.wanted, isFalse);
+    expect(vpn.ip, isNull);
+    expect(VpnRoute.blocked, isFalse);
+    expect(calls, isNot(contains('off')));
+    await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(
+      MethodCall('changed', {...state(), 'revoked': true}),
+    ), null);
+    expect(vpn.phase, VpnPhase.off);
+  });
+
   test('no connection before IP proof, no stale IP on loss, one switch at a time', () async {
     phase = 'connected';
     permission = Completer<void>();

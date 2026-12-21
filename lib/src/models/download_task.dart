@@ -15,6 +15,9 @@ class DownloadTask extends Equatable {
   final String fileName;
   final String downloadUrl;
   bool get fromBrowser => hash?.startsWith('ero_voice:browser:') == true;
+  bool get canExtract => status == DownloadStatus.completed &&
+      hash?.startsWith('ero_voice:') == true &&
+      RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(fileName);
   bool get needsBrowser =>
       fromBrowser && downloadUrl.isEmpty && status != DownloadStatus.completed;
   final String? hash;
@@ -22,6 +25,8 @@ class DownloadTask extends Equatable {
   final int downloadedBytes;
   final DownloadStatus status;
   final String? error;
+  // Digest only: a raw ETag can identify a browser session.
+  final String? partialValidator;
   final DateTime createdAt;
   final DateTime? completedAt;
   final Map<String, dynamic>? workMetadata; // 作品详情元数据，用于离线预览
@@ -37,6 +42,7 @@ class DownloadTask extends Equatable {
     this.downloadedBytes = 0,
     this.status = DownloadStatus.pending,
     this.error,
+    this.partialValidator,
     required this.createdAt,
     this.completedAt,
     this.workMetadata,
@@ -70,6 +76,7 @@ class DownloadTask extends Equatable {
     int? downloadedBytes,
     DownloadStatus? status,
     String? error,
+    String? partialValidator,
     DateTime? createdAt,
     DateTime? completedAt,
     Map<String, dynamic>? workMetadata,
@@ -85,6 +92,7 @@ class DownloadTask extends Equatable {
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
       status: status ?? this.status,
       error: status == DownloadStatus.pending ? null : error ?? this.error,
+      partialValidator: status == DownloadStatus.completed ? null : partialValidator ?? this.partialValidator,
       createdAt: createdAt ?? this.createdAt,
       completedAt: completedAt ?? this.completedAt,
       workMetadata: workMetadata ?? this.workMetadata,
@@ -104,6 +112,7 @@ class DownloadTask extends Equatable {
       'downloadedBytes': downloadedBytes,
       'status': status.name,
       'error': error,
+      if (fromBrowser && partialValidator != null) 'partialValidator': partialValidator,
       'createdAt': createdAt.toIso8601String(),
       'completedAt': completedAt?.toIso8601String(),
       // workMetadata 不序列化到 SharedPreferences，会从硬盘的 work_metadata.json 加载
@@ -119,7 +128,7 @@ class DownloadTask extends Equatable {
       workId: workId,
       workTitle: json['workTitle'] as String,
       fileName: fileName,
-      downloadUrl: json['downloadUrl'] as String,
+      downloadUrl: hash?.startsWith('ero_voice:browser:') == true ? '' : json['downloadUrl'] as String,
       hash: hash,
       totalBytes: json['totalBytes'] as int?,
       downloadedBytes: json['downloadedBytes'] as int? ?? 0,
@@ -128,6 +137,7 @@ class DownloadTask extends Equatable {
         orElse: () => DownloadStatus.pending,
       ),
       error: json['error'] as String?,
+      partialValidator: json['partialValidator'] as String?,
       createdAt: DateTime.parse(json['createdAt'] as String),
       completedAt: json['completedAt'] != null
           ? DateTime.parse(json['completedAt'] as String)
@@ -149,6 +159,7 @@ class DownloadTask extends Equatable {
         downloadedBytes,
         status,
         error,
+        partialValidator,
         createdAt,
         completedAt,
         workMetadata,

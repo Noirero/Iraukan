@@ -18,6 +18,8 @@ import 'package:kikoeru_flutter/src/screens/downloads_screen.dart';
 import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/cache_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
+import 'package:kikoeru_flutter/src/services/browser_transfer.dart';
+import 'package:kikoeru_flutter/src/services/user_scripts.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
 import 'package:kikoeru_flutter/src/services/log_service.dart';
 import 'package:kikoeru_flutter/src/services/offline_local_file_scanner.dart';
@@ -63,6 +65,7 @@ DownloadTask _task(String hash, DownloadStatus status, {String? url}) => Downloa
 // Hold responses at the actual Dio boundary so the scheduler must respect its
 // concurrency limit. Recording the requests also catches duplicate transfers.
 class _Network implements HttpClientAdapter {
+  ResponseBody Function(RequestOptions)? serve;
   final requests = <RequestOptions>[];
   final started = Completer<void>();
   int? declared;
@@ -82,6 +85,7 @@ class _Network implements HttpClientAdapter {
     if (!options.uri.path.contains('/cover/')) {
       requests.add(options);
       if (!started.isCompleted) started.complete();
+      if (serve != null) return serve!(options);
       if (requests.length == 1 && redirect != null) {
         return ResponseBody.fromString(
           '',
@@ -245,6 +249,136 @@ void main() {
     await rejected.timeout(const Duration(seconds: 5));
     expect(network.requests, hasLength(2));
     expect(await service.getDownloadedFilePath(42, task.hash), isNull);
+  });
+
+  test('Pixeldrain Range resumes only the same representation after reopening a work link', () async {
+    await restore([]);
+    const link = 'https://pixeldrain.com/api/file/demo?download&sig=temporary';
+    final data = zlib.decode(base64Decode(
+      'eJwLSixSlGJnOD+hmIGBlwECXimVMDSoMuSwMYAxM7s/azBIXMSAlWFJIwNDol55YlmQp5tbClA23DHMNS23REEAqIARCB3kGRga7BgYmBgEGFISSxId2BhGwSgYBaNgFIwCssAR22oGB3YGACwfE1s=',
+    ));
+    network.serve = (request) {
+      final partial = network.requests.length == 1;
+      return ResponseBody.fromBytes(partial ? data.take(16).toList() : data.sublist(16),
+          partial ? 200 : 206, headers: {
+        'etag': ['"private-tag"'],
+        'content-length': ['${partial ? data.length : data.length - 16}'],
+        if (!partial) 'content-range': ['bytes 16-${data.length - 1}/${data.length}'],
+      });
+    };
+    Future<void> start() => service.addBrowserDownload(
+      workId: 1746673, workTitle: 'Test', name: 'Album.rar', url: link, size: data.length,
+    );
+    final failed = service.tasksStream.firstWhere((t) => t.single.status == _failed);
+    await start();
+    await failed.timeout(const Duration(seconds: 5));
+    await service.dispose();
+    service = DownloadService.resetForTesting(network)..updateSession(host: _host);
+    await service.initialize();
+    expect(service.tasks.single.needsBrowser, isTrue);
+    expect(jsonEncode(service.tasks), isNot(contains('private-tag')));
+    final done = service.tasksStream.firstWhere((t) => t.single.status == _done);
+    await start();
+    final task = (await done.timeout(const Duration(seconds: 5))).single;
+    expect(network.requests.last.headers['Range'], 'bytes=16-');
+    expect(task.workId, 1746673);
+    expect(await File((await service.getDownloadedFilePath(task.workId, task.hash))!).readAsBytes(), data);
+  });
+
+  test('Ignored Range cannot append or silently restart', () async {
+    await restore([]);
+    network.serve = (_) => ResponseBody.fromBytes(
+      network.requests.length == 1 ? _mp3.take(32).toList() : _mp3, 200,
+      headers: {'etag': ['"file"'], 'content-length': ['${_mp3.length}']},
+    );
+    Future<List<DownloadTask>> failed() => service.tasksStream
+        .firstWhere((ts) => ts.single.status == _failed).timeout(const Duration(seconds: 5));
+    final first = failed();
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'song.mp3', url: _cdn);
+    final task = (await first).single;
+    final next = failed();
+    await service.resumeTask(task.id);
+    final stopped = (await next).single;
+    expect(stopped.error, 'restart');
+    expect(network.requests, hasLength(2));
+    final done = service.tasksStream.firstWhere((ts) => ts.single.status == _done);
+    await service.restartBrowserTask(stopped);
+    await done.timeout(const Duration(seconds: 5));
+    expect(network.requests.last.headers, isNot(contains('Range')));
+  });
+
+  test('Extracted tracks are staged as a set, deduplicated and survive offline restart', () async {
+    await restore([]);
+    final bytes = ZipEncoder().encode(Archive()..addFile(ArchiveFile('disc/track.mp3', _mp3.length, _mp3)))!;
+    final picked = await File('${root.path}/disc.zip').writeAsBytes(bytes);
+    await service.importEroVoice(workId: 42, workTitle: 'A', name: 'disc.zip', source: picked, size: bytes.length);
+    final archive = service.tasks.single;
+    var bad = true;
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(downloadTools, (call) async {
+      final dir = call.arguments['temp'];
+      await File('$dir/1.downloading').writeAsBytes(_mp3);
+      await File('$dir/2.downloading').writeAsBytes(bad ? [1,2,3] : _mp3);
+      return {'1.downloading':'track.mp3', '2.downloading':'copy.mp3'};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(downloadTools, null));
+    await expectLater(service.extractAudio(archive, (_) {}), throwsFormatException);
+    expect(service.tasks, [archive]);
+    bad = false;
+    expect(await service.extractAudio(archive, (_) {}), 1);
+    expect(await service.extractAudio(archive, (_) {}), 0);
+    expect(await picked.readAsBytes(), bytes);
+    await service.deleteTask(archive.id);
+    await service.dispose();
+    service = DownloadService.resetForTesting(network);
+    await service.initialize();
+    expect(await service.getDownloadedFilePath(42, service.tasks.single.hash), endsWith('track.mp3'));
+    expect(network.requests, isEmpty);
+  });
+
+  test('Manual scripts default off, scope timing, disable per site and reject unsupported APIs', () async {
+    String source(String match, String grant, String timing) => '''
+// ==UserScript==
+// @name Test
+// @match $match
+// @grant $grant
+// @run-at $timing
+// ==/UserScript==
+document.title = "changed";
+''';
+    for (final bad in ['http://host.test/*', 'https://*.test/*','https://api.asmr.one/*',
+      'https://asmr.one/*','https://api.asmr-100.com/*','https://host.test@other.test/*','file:///data/*']) {
+      expect(() => UserScript.parse(source(bad, 'none', 'document-start')), throwsFormatException);
+    }
+    expect(() => UserScript.parse('broken'), throwsFormatException);
+    const match = 'https://host.test/album/*';
+    final blocked = UserScript.parse(source(match, 'GM_xmlhttpRequest', 'document-end'))..enabled = true;
+    expect(blocked.unsupported, ['GM_xmlhttpRequest']);
+    expect(blocked.rules(), isEmpty);
+    for (final when in ['document-start', 'document-end', 'document-idle']) {
+      final script = UserScript.parse(source(match, 'GM_addStyle', when));
+      expect(script.rules(), isEmpty);
+      script.enabled = true;
+      expect(script.active(Uri.parse('https://host.test/album/a')), isTrue);
+      expect(script.active(Uri.parse('https://other.test/album/a')), isFalse);
+      expect(script.active(Uri.parse('https://host.test/private')), isFalse);
+      final code = script.rules().single['code'];
+      final result = await Process.run('node', ['-e', '''
+global.window = global.top = global;
+global.location = {origin: "https://host.test", pathname: "/album/a"};
+const events = {};
+global.document = {title: "initial", addEventListener: (k, f) => events[k] = f};
+global.addEventListener = document.addEventListener;
+$code
+if (document.title !== "${when == 'document-start' ? 'changed' : 'initial'}") process.exit(1);
+${when == 'document-start' ? '' : when == 'document-end' ? 'events.DOMContentLoaded();' : 'events.load();'}
+setTimeout(() => {if(document.title !== "changed") process.exit(2);}, 10);
+'''], environment: {'LD_LIBRARY_PATH': ''});
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      script.muted.add('host.test');
+      expect(UserScript.restore(jsonEncode([script])).single.rules(), isEmpty);
+      expect(UserScript.restore('[]'), isEmpty);
+    }
   });
 
   test('File import rejects a truncated ZIP and keeps a complete archive closed', () async {

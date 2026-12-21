@@ -19,8 +19,8 @@ location reported by Cloudflare, not a guarantee about the server.
   peers and app lists are rejected. The Android allowlist contains only the
   installed flavor's package. Android can replace another VPN in this profile.
 - The app uses the [WireGuard Android tunnel library](https://repo.maven.apache.org/maven2/com/wireguard/android/tunnel/1.0.20260102/)
-  (Apache-2.0), its userspace Go backend and Android `VpnService`. Only the
-  WireGuard transport sockets are protected from the VPN. No root tools are
+  (Apache-2.0), its userspace Go backend and Android `VpnService`. The
+  transport and the scoped download connections below use protected sockets. No root tools are
   required. The service runs in the foreground with a notification; Android
   always-on mode is not supported.
 - Changing routes closes the Dart HTTP pools used for sources, covers,
@@ -34,11 +34,33 @@ location reported by Cloudflare, not a guarantee about the server.
   headers or config are supplied. Checks run on connection, about once a
   minute while active, and on request. Failure of this endpoint can also
   block a working tunnel. There is no automatic direct retry.
-- Loss of the bound network leaves the process pinned to the disconnected
+- Android `onRevoke` (including takeover by another VPN) releases the binding,
+  clears the intent marker, stops the foreground service and reports Off.
+  Ordinary loss of the bound network leaves the process pinned to the disconnected
   network. An on-device intent marker keeps the app gate closed after process
   death until retry, a new selection, or an explicit **Turn off VPN**.
   This is an app-level guard, not Android's system-wide lockdown. External
   browser links and the original document provider are outside the app.
+
+## EroVoice download browser
+
+Search and work details keep the app route. With the internal VPN connected,
+the link WebView and confirmed file requests use HTTPS CONNECT on loopback.
+The listener checks the caller UID (Android 10+), accepts only public host
+names on port 443, and uses DNS and protected sockets on a validated non-VPN
+network. TLS is still between the client and the site. The WebView proxy
+override affects all WebViews in the process; this is currently the only
+one. Do not add an account WebView to this process under that assumption.
+Devices without the required APIs offer the external browser instead.
+With the internal VPN off, Android chooses the default network, including
+an external VPN if its policy covers the app. This does not assert the route
+of WebRTC, speculative requests or every WebView subsystem.
+
+Confirmed downloads never forward browser cookies. An interrupted file can
+resume on a matching 206, range, length and validator. A changed or unsupported
+response requires an explicit restart. Reopen the link after process death;
+session URLs and raw validators are not saved. Progress actions use the
+existing optional notification setting and open the app to pause or cancel.
 
 ## Secrets
 
@@ -70,6 +92,8 @@ authorization headers or raw captures to a report.
    Verify no duplicate tunnel, truncated completion or unexpected resume.
 8. Rotate, background, turn the screen off, switch Wi-Fi/mobile, kill the
    process and reopen. Check the notification and actual egress at each step.
-9. Revoke or replace the VPN with another app. Confirm blocking until the user
-   retries or turns it off, and check the existing proxy modes afterwards.
+9. Compare observed egress for catalog, link WebView and final file. Replace
+   the VPN with another app. Confirm Off in settings and browser, dismissal of
+   the VPN notification and default-network egress after reload and resume.
+   Test ordinary network loss separately; it must not clear VPN intent.
 10. Inspect backup/restore and logs for a synthetic canary, never a real key.

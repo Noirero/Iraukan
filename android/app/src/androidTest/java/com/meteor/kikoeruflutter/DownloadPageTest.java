@@ -8,6 +8,12 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.webkit.WebViewCompat;
+import androidx.webkit.ProxyController;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -17,6 +23,62 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 
 public class DownloadPageTest {
+    private static final BinaryMessenger MESSENGER = new BinaryMessenger() {
+        public void send(String name, ByteBuffer data) {}
+        public void send(String name, ByteBuffer data, BinaryReply reply) {}
+        public void setMessageHandler(String name, BinaryMessageHandler handler) {}
+    };
+
+    @Test public void isolatedWebViewConnectsToConfiguredLocalProxy() throws Exception {
+        Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        CompletableFuture<Void> cleared = new CompletableFuture<>();
+        DownloadPage[] pages = new DownloadPage[1];
+        try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(15000);
+            int port = server.getLocalPort();
+            runner.runOnMainSync(() -> {
+                DownloadPage page = new DownloadPage(runner.getTargetContext(), new MethodChannel(MESSENGER, "route"));
+                pages[0] = page;
+                WebView tab = page.createTab();
+                ProxyController.getInstance().setProxyOverride(DownloadPage.proxy(port), tab.getContext().getMainExecutor(),
+                        () -> tab.loadUrl("https://download.test/fixture"));
+            });
+            try (Socket socket = server.accept()) {
+                socket.setSoTimeout(5000);
+                String line = new BufferedReader(new InputStreamReader(socket.getInputStream())).readLine();
+                assertEquals("download.test", DownloadNetwork.target(line));
+            }
+        } finally {
+            runner.runOnMainSync(() -> {
+                if (pages[0] != null) pages[0].dispose();
+                ProxyController.getInstance().clearProxyOverride(runner.getTargetContext().getMainExecutor(),
+                        () -> cleared.complete(null));
+            });
+            cleared.get(15, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test public void publicDownloadsDoNotSelectTheInternalTunnel() throws Exception {
+        assertTrue(DownloadNetwork.physical(false, true, true, true));
+        assertFalse(DownloadNetwork.physical(true, true, true, true));
+        assertFalse(DownloadNetwork.physical(false, false, true, true));
+        assertFalse(DownloadNetwork.physical(false, true, true, false));
+        assertEquals(0, DownloadNetwork.port(InstrumentationRegistry.getInstrumentation().getTargetContext()));
+        assertEquals("pixeldrain.com", DownloadNetwork.target("CONNECT pixeldrain.com:443 HTTP/1.1"));
+        for (String target : new String[]{"127.0.0.1:443", "asmr.one:443", "host.test:22", "a@host.test:443"})
+            assertNull(DownloadNetwork.target("CONNECT " + target + " HTTP/1.1"));
+    }
+
+    @Test public void filenameSurvivesGenericMimeAndEncodedDisposition() {
+        assertEquals("RJ01746673 _ Extra.rar", DownloadName.resolve(
+                "attachment; filename=\"fallback.bin\"; filename*=UTF-8''RJ01746673%20%26%20Extra.rar",
+                "application/octet-stream", "download.bin"));
+        assertEquals("Album.rar", DownloadName.resolve("attachment; filename=\"Album.rar\"",
+                "application/octet-stream", "Album.bin"));
+        assertEquals("track.rar", DownloadName.resolve(null, "application/vnd.rar", "track.bin"));
+        assertEquals("", DownloadName.resolve("attachment; filename=\"../x.rar\"", null, "x.rar"));
+    }
+
     @Test public void rejectsAmbiguousAndLocalNavigations() {
         assertTrue(DownloadOrigin.start("https://ouo.io/fixture"));
         assertTrue(DownloadOrigin.start("https://ouo.press/a?b=1"));
@@ -25,7 +87,7 @@ public class DownloadPageTest {
         for (String bad : new String[] {"file:///x", "javascript:alert(1)", "content://provider/x",
                 "http://host.test/", "intent://host.test/", "https://host.test@evil.test/x",
                 "https://host.test\\@evil.test/", "https://127.0.0.1/x", "https://[::1]/",
-                "https://api.asmr.one/", "https://localhost/", "https://host.test:1234/"}) {
+                "https://api.asmr.one/", "https://api.asmr-200.com/", "https://localhost/", "https://host.test:1234/"}) {
             assertNull(bad, DownloadOrigin.host(bad));
         }
     }
@@ -37,12 +99,7 @@ public class DownloadPageTest {
         runner.runOnMainSync(() -> {
             // No site is loaded. Exercise the same tab, callbacks and clear
             // command that Flutter uses, with a disconnected messenger.
-            BinaryMessenger messenger = new BinaryMessenger() {
-                public void send(String name, ByteBuffer data) {}
-                public void send(String name, ByteBuffer data, BinaryReply reply) {}
-                public void setMessageHandler(String name, BinaryMessageHandler handler) {}
-            };
-            DownloadPage page = new DownloadPage(runner.getTargetContext(), new MethodChannel(messenger, "test"));
+            DownloadPage page = new DownloadPage(runner.getTargetContext(), new MethodChannel(MESSENGER, "test"));
             WebView tab = page.createTab();
             WebSettings settings = tab.getSettings();
             assertTrue(settings.getJavaScriptEnabled());

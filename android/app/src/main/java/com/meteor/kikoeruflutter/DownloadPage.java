@@ -19,11 +19,18 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
 import androidx.webkit.Profile;
+import androidx.webkit.ProxyConfig;
+import androidx.webkit.ProxyController;
+import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebStorageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.MethodCall;
@@ -49,6 +56,9 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
     private final FrameLayout root;
     private final MethodChannel channel;
     private WebView tab;
+    private final List<ScriptHandler> scripts = new ArrayList<>();
+    private int generation;
+    private static boolean overridingProxy;
     private static boolean clearing;
 
     DownloadPage(Context context, MethodChannel channel) {
@@ -63,15 +73,28 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
         try {
             switch (call.method) {
                 case "open":
-                    String url = (String) call.arguments;
+                    String url = call.arguments instanceof String ? (String) call.arguments : call.argument("url");
                     if (tab != null || clearing || !DownloadOrigin.start(url)
                             || !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
                             || !WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
                         result.success(false);
                         return;
                     }
-                    createTab().loadUrl(url);
+                    createTab();
+                    if (call.arguments instanceof Map) install(call.argument("scripts"));
+                    route(url, result);
+                    return;
+                case "reroute":
+                    route(null, result);
+                    return;
+                case "scripts":
+                    install(call.argument("scripts"));
+                    tab.reload();
                     break;
+                case "current":
+                    String current = tab == null ? null : tab.getUrl();
+                    result.success(DownloadOrigin.host(current) == null ? null : current);
+                    return;
                 case "back":
                     if (tab == null || !tab.canGoBack()) {
                         result.success(false);
@@ -104,6 +127,57 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             if ("clear".equals(call.method)) clearing = false;
             destroy();
             result.success(false);
+        }
+    }
+
+    private void route(String url, MethodChannel.Result result) {
+        int request = ++generation;
+        Runnable ready = () -> {
+            if (request != generation || tab == null) { result.success(false); return; }
+            if (url != null) tab.loadUrl(url);
+            else tab.reload();
+            result.success(true);
+        };
+        try {
+            int port = DownloadNetwork.port(root.getContext());
+            if (port == 0 && !overridingProxy) { ready.run(); return; }
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                result.success(false);
+                return;
+            }
+            // ProxyController is WebView-wide. This is the app's only WebView;
+            // it does not change the process binding or the catalog HTTP pool.
+            ProxyController controller = ProxyController.getInstance();
+            if (port == 0) {
+                controller.clearProxyOverride(root::post, ready);
+                overridingProxy = false;
+            } else {
+                controller.setProxyOverride(proxy(port), root::post, ready);
+                overridingProxy = true;
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            result.success(false);
+        }
+    }
+
+    static ProxyConfig proxy(int port) {
+        return new ProxyConfig.Builder().addProxyRule("http://127.0.0.1:" + port)
+                .removeImplicitRules().build();
+    }
+
+    private void install(List<Map<String, String>> rules) {
+        for (ScriptHandler script : scripts) script.remove();
+        scripts.clear();
+        if (rules == null || rules.isEmpty()) return;
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            channel.invokeMethod("unsupportedScripts", null);
+            return;
+        }
+        for (Map<String, String> rule : rules) {
+            String host = rule.get("host");
+            if (host == null || !host.equals(DownloadOrigin.host("https://" + host))) continue;
+            scripts.add(WebViewCompat.addDocumentStartJavaScript(tab, rule.get("code"),
+                    Collections.singleton("https://" + host)));
         }
     }
 
@@ -157,6 +231,10 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 if (view == tab) channel.invokeMethod("host", DownloadOrigin.host(url));
             }
 
+            @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+                if (view == tab && DownloadOrigin.host(url) != null) channel.invokeMethod("location", url);
+            }
+
             @Override public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
                 if (view == tab && req.isForMainFrame()) channel.invokeMethod("failed", null);
             }
@@ -176,7 +254,10 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 return;
             }
             try {
-                String name = URLUtil.guessFileName(target, disposition, mime);
+                String guess = URLUtil.guessFileName(target, disposition, mime);
+                String path = android.net.Uri.parse(target).getLastPathSegment();
+                String name = DownloadName.resolve(disposition, mime,
+                        DownloadName.supported(path) ? path : guess);
                 channel.invokeMethod("download", Arrays.asList(target, name, length));
             } catch (RuntimeException ignored) {
                 channel.invokeMethod("blocked", null);
@@ -187,6 +268,8 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
     }
 
     private void destroy() {
+        generation++;
+        scripts.clear();
         WebView old = tab;
         tab = null;
         if (old == null) return;

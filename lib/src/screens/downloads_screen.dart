@@ -8,6 +8,7 @@ import '../utils/string_utils.dart';
 import '../utils/ui_tokens.dart';
 import '../widgets/virtualized_sliver_collection.dart';
 import '../widgets/confirmation_dialog.dart';
+import '../widgets/archive_action.dart';
 
 class DownloadsScreen extends ConsumerStatefulWidget {
   const DownloadsScreen({super.key});
@@ -181,7 +182,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                     t.status == DownloadStatus.downloading ||
                     t.status == DownloadStatus.paused ||
                     t.status == DownloadStatus.pending ||
-                    t.status == DownloadStatus.failed,
+                    t.status == DownloadStatus.failed || t.canExtract,
               )
               .toList();
 
@@ -240,7 +241,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                   )
                 : const Icon(Icons.folder),
             title: Text(
-              firstTask.workTitle,
+              firstTask.fromBrowser && firstTask.workId > 0
+                  ? 'RJ${firstTask.workId.toString().padLeft(8, '0')} · ${firstTask.workTitle}'
+                  : firstTask.workTitle,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -284,7 +287,8 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               style: const TextStyle(fontSize: 11),
             ),
           ],
-          if (task.error != null) ...[
+          if (task.totalBytes == null && task.fromBrowser) Text(formatBytes(task.downloadedBytes)),
+          if (task.error != null && !task.fromBrowser) ...[
             const SizedBox(height: 4),
             Text(
               S.of(context).errorWithMessage(task.error!),
@@ -294,9 +298,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             ),
           ],
           if (task.fromBrowser && task.status == DownloadStatus.failed)
-            Text(Localizations.localeOf(context).languageCode == 'id'
-                ? 'Buka lagi tautan di detail karya. Jika perlu cookie, gunakan browser lain lalu Pilih file hasil unduhan.'
-                : 'Reopen the link in work details. If cookies are required, use another browser, then Choose downloaded file.'),
+            Text(browserFailure(context, task)),
         ],
       ),
       trailing: _buildTaskActions(task),
@@ -323,6 +325,11 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
   }
 
   Widget _buildTaskActions(DownloadTask task) {
+    if (task.canExtract) {
+      return IconButton(icon: const Icon(Icons.unarchive_outlined),
+        tooltip: Localizations.localeOf(context).languageCode == 'id' ? 'Ekstrak audio' : 'Extract audio',
+        onPressed: () => offerExtraction(context, DownloadService.instance, task));
+    }
     switch (task.status) {
       case DownloadStatus.downloading:
         return IconButton(
@@ -339,7 +346,18 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             if (!task.needsBrowser)
               IconButton(
                 icon: const Icon(Icons.play_arrow),
-                onPressed: () => DownloadService.instance.resumeTask(task.id),
+                onPressed: () async {
+                  if (task.fromBrowser && task.error == 'restart') {
+                    final id = Localizations.localeOf(context).languageCode == 'id';
+                    final restart = await showCommonConfirmationDialog(context: context,
+                      title: id ? 'Ulang dari awal?' : 'Start over?',
+                      content: Text(browserFailure(context, task)),
+                      confirmLabel: id ? 'Ulang' : 'Restart');
+                    if (restart == true) await DownloadService.instance.restartBrowserTask(task);
+                  } else {
+                    await DownloadService.instance.resumeTask(task.id);
+                  }
+                },
                 tooltip: S.of(context).resume,
               ),
             IconButton(
@@ -407,4 +425,22 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
       }
     }
   }
+}
+
+String browserFailure(BuildContext context, DownloadTask task) {
+  String t(String id, String en) => Localizations.localeOf(context).languageCode == 'id' ? id : en;
+  if (task.needsBrowser) {
+    return t('Sesi berakhir. Buka lagi tautan karya untuk melanjutkan.',
+        'Session ended. Reopen the work link to continue.');
+  }
+  return switch (task.error) {
+    'restart' => t('Host tidak mengonfirmasi file dan rentang yang sama. Mengulang akan membuang potongan lama.',
+        'The host did not confirm the same file and range. Restarting discards partial data.'),
+    'space' => t('Ruang kosong tidak cukup.', 'Not enough free space.'),
+    'route' => t('Rute unduhan tidak tersedia.', 'Download network unavailable.'),
+    _ => '${task.error == "invalid" ? t("Respons bukan file yang sesuai.", "Unexpected file response.") : task.error ?? ""} ${t(
+        "Cookie browser tidak dikirim. Coba host lain atau Salin tautan, buka di browser lain lalu Pilih file.",
+        "Browser cookies are not sent. Try another host or Copy link, open in another browser, then Choose downloaded file.",
+      )}',
+  };
 }

@@ -49,6 +49,8 @@ final class VpnRuntime {
     private Session session;
     private ScheduledFuture<?> heartbeat;
     private String failure = "interrupted";
+    private boolean revoked;
+    private volatile IraukanVpnService owner;
     private String ip, country;
     private long checked, verifiedAt;
 
@@ -111,6 +113,7 @@ final class VpnRuntime {
     /** Keep the process pinned to the lost Network until an explicit route
      * change. Android fails new sockets and DNS on a disconnected binding. */
     private void stop() throws Exception {
+        DownloadNetwork.closeRoute();
         ip = country = null;
         if (heartbeat != null) heartbeat.cancel(false);
         Session old = session;
@@ -129,6 +132,8 @@ final class VpnRuntime {
     }
 
     void arm(String id) throws Exception {
+        revoked = false;
+        owner = null;
         if (!store.required()) throw new VpnProfile.Invalid("storage");
         failure = "permission";
         stop();
@@ -136,10 +141,26 @@ final class VpnRuntime {
     }
 
     void off() throws Exception {
+        owner = null;
         stop();
         if (!cm.bindProcessToNetwork(null)) throw new VpnProfile.Invalid("service");
         store.require(false);
         failure = "interrupted";
+    }
+
+    // Android revokes this service when another VPN takes over. Do not turn
+    // ordinary network loss, failed verification or permission denial into Off.
+    void revoked(IraukanVpnService service) {
+        worker.execute(() -> {
+            if (owner != service) return;
+            try {
+                off();
+                revoked = true;
+                publish();
+            } catch (Exception | LinkageError e) {
+                fail("service");
+            }
+        });
     }
 
     void connect() {
@@ -154,6 +175,7 @@ final class VpnRuntime {
             if (!cm.bindProcessToNetwork(null)) throw new VpnProfile.Invalid("service");
             if (backend == null) backend = new GoBackend(app);
             IraukanVpnService.start(app);
+            owner = IraukanVpnService.current();
             Session next = new Session(config);
             cm.registerDefaultNetworkCallback(next);
             session = next;
@@ -226,6 +248,7 @@ final class VpnRuntime {
         boolean connected = required && session != null && session.valid()
                 && ip != null && SystemClock.elapsedRealtime() - verifiedAt < 90000;
         state.put("state", !required ? "off" : connected ? "connected" : "failed");
+        if (revoked && !required) state.put("revoked", true);
         if (!connected && required) state.put("reason", session == null ? failure : "interrupted");
         if (ip != null && (connected || !required)) {
             state.put("ip", ip);

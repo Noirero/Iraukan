@@ -17,7 +17,7 @@ final class DownloadOrigin {
                 return null;
             String host = uri.getHost().toLowerCase(Locale.ROOT);
             if (!DOMAIN.matcher(host).matches() || host.endsWith(".local") || host.endsWith(".localhost")
-                    || host.equals("asmr.one") || host.endsWith(".asmr.one")) return null;
+                    || host.matches("(?:.*\\.)?asmr(?:\\.one|-[123]00\\.com)")) return null;
             return host;
         } catch (IllegalArgumentException ignored) {
             return null;

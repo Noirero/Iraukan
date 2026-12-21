@@ -102,6 +102,7 @@ flutter {
 // while retaining Android's native AudioTrack playback backend.
 dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
+    implementation("me.zhanghai.android.libarchive:library:1.1.6")
     androidTestImplementation("androidx.test:runner:1.6.2")
     implementation("com.wireguard.android:tunnel:1.0.20260102")
     // flutter_local_notifications 10+ requires core library desugaring on

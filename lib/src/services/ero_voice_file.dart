@@ -9,6 +9,8 @@ import 'package:crypto/crypto.dart';
 class EroVoiceFile {
   static const audio = {'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'opus'};
   static const archives = {'zip', 'rar', '7z'};
+  static bool accountHost(String host) =>
+      RegExp(r'(^|\.)asmr(\.one|-[123]00\.com)$').hasMatch(host);
 
   static String extension(String name) => name.split('.').last.toLowerCase();
 
@@ -25,8 +27,7 @@ class EroVoiceFile {
     return uri.scheme == 'https' && !uri.hasPort && uri.userInfo.isEmpty &&
         RegExp(r'^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+$').hasMatch(host) &&
         !host.endsWith('.local') && !host.endsWith('.localhost') &&
-        !const {'ouo.io', 'ouo.press', 'asmr.one'}.contains(host) &&
-        !host.endsWith('.asmr.one');
+        !const {'ouo.io', 'ouo.press'}.contains(host) && !accountHost(host);
   }
 
   static String key(Uri uri) {
@@ -93,7 +94,8 @@ class EroVoiceFile {
         }
         return switch (extension(name)) {
           'zip' => header.startsWith('PK\x03\x04') && length >= 30,
-          'rar' => header.startsWith('Rar!\x1a\x07'),
+          'rar' => (header.startsWith('Rar!\x1a\x07\x00') && length >= 20 && bytes[9] == 0x73) ||
+              (header.startsWith('Rar!\x1a\x07\x01\x00') && length >= 20),
           '7z' => header.startsWith('7z\xbc\xaf\x27\x1c'),
           'mp3' =>
             bytes.length >= 24 &&

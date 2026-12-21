@@ -5,6 +5,9 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../models/download_task.dart';
+import 'download_service.dart';
+import 'storage_service.dart';
 import 'kikoflu_feature_settings.dart';
 import 'log_service.dart';
 
@@ -38,6 +41,14 @@ class KikoFluNotificationService {
       try {
         await _local.initialize(
           const InitializationSettings(android: android),
+          onDidReceiveNotificationResponse: (event) async {
+            final queue = DownloadService.instance;
+            final task = queue.tasks.where((t) => t.fromBrowser &&
+                t.id == event.payload && t.status == DownloadStatus.downloading).firstOrNull;
+            if (task == null) return;
+            if (event.actionId == 'pause') await queue.pauseTask(task.id);
+            if (event.actionId == 'cancel') await queue.deleteTask(task.id);
+          },
         );
         _localReady = true;
       } catch (error) {
@@ -209,4 +220,43 @@ class KikoFluNotificationService {
   }
 
   Future<void> cancel(int id) => _local.cancel(id);
+
+  int _browserId(String key) => 100000 + (key.hashCode & 0x3fffffff);
+
+  Future<void> clearBrowserTask(String key) async {
+    try {
+      if (_localReady) await cancel(_browserId(key));
+    } catch (_) {}
+  }
+
+  Future<void> browserTask(DownloadTask task) async {
+    if (task.status != DownloadStatus.downloading || !KikoFluFeatureSettings.instance.notificationsEnabled) {
+      return clearBrowserTask(task.id);
+    }
+    try {
+      if (!await requestLocalPermission() ||
+          !DownloadService.instance.tasks.any((t) => identical(t, task))) {
+        return;
+      }
+      final id = (StorageService.getBool('locale_follow_system') == true
+          ? Platform.localeName.startsWith('id') : (StorageService.getString('locale_language') ?? 'id') == 'id');
+      final percent = (task.progress * 100).round().clamp(0, 100);
+      final known = (task.totalBytes ?? 0) > 0;
+      await _local.show(
+        _browserId(task.id), id ? 'Mengunduh · Hiraukan' : 'Downloading · Hiraukan',
+        known ? '$percent%' : '${task.downloadedBytes} B',
+        NotificationDetails(android: AndroidNotificationDetails(
+          'hiraukan_downloads', 'Downloads', importance: Importance.low,
+          onlyAlertOnce: true, ongoing: true, timeoutAfter: 120000,
+          showProgress: true, progress: percent, maxProgress: 100, indeterminate: !known,
+          actions: [
+            AndroidNotificationAction('pause', id ? 'Jeda' : 'Pause', showsUserInterface: true),
+            AndroidNotificationAction('cancel', id ? 'Batal' : 'Cancel', showsUserInterface: true),
+          ],
+        )), payload: task.id,
+      );
+    } catch (_) {
+      // In-app controls remain available without notification access.
+    }
+  }
 }
