@@ -20,6 +20,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.Proxy;
 import java.net.URL;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -46,10 +47,10 @@ final class VpnRuntime {
     private final Context app;
     private final ConnectivityManager cm;
     private GoBackend backend;
-    private Session session;
+    private volatile Session session;
     private ScheduledFuture<?> heartbeat;
     private String failure = "interrupted";
-    private boolean revoked;
+    private String offSource;
     private volatile IraukanVpnService owner;
     private volatile HttpsURLConnection verification;
     private String ip, country;
@@ -133,7 +134,7 @@ final class VpnRuntime {
     }
 
     void arm(String id) throws Exception {
-        revoked = false;
+        offSource = null;
         owner = null;
         if (!store.required()) throw new VpnProfile.Invalid("storage");
         failure = "permission";
@@ -149,23 +150,37 @@ final class VpnRuntime {
         failure = "interrupted";
     }
 
-    // Android revokes this service when another VPN takes over. Do not turn
-    // ordinary network loss, failed verification or permission denial into Off.
-    void revoked(IraukanVpnService service) {
-        // Don't wait for the heartbeat's read timeout on a dead route.
+    // Only Android revocation and an explicit notification tap release the
+    // guard outside Flutter. Ordinary network loss must still fail closed.
+    void externalOff(IraukanVpnService service, Runnable finishBroadcast) {
         HttpsURLConnection pending = verification;
+        Session current = session;
+        // Notification broadcasts arrive on main. Start retiring Dart clients
+        // before releasing the binding, without waiting on a UI or isolate.
+        if (finishBroadcast != null && service != null && owner == service) {
+            main.post(() -> {
+                if (listener != null) listener.accept(Collections.singletonMap("state", "disconnecting"));
+            });
+        }
         worker.execute(() -> {
-            if (owner != service) return;
             try {
+                // A cold receiver has no service or tunnel. It can clear the
+                // interrupted intent marker, but never a newer connection.
+                if (owner != service || (service == null && session != null)) return;
                 off();
-                revoked = true;
+                offSource = finishBroadcast == null ? "revoked" : "notificationOff";
                 publish();
             } catch (Exception | LinkageError e) {
                 fail("service");
+            } finally {
+                if (finishBroadcast != null) finishBroadcast.run();
             }
         });
-        if (owner == service && pending != null) {
-            try { pending.disconnect(); } catch (RuntimeException ignored) { /* teardown already queued */ }
+        if (service != null && owner == service) {
+            if (current != null) current.available.countDown();
+            if (pending != null) {
+                try { pending.disconnect(); } catch (RuntimeException ignored) { /* teardown already queued */ }
+            }
         }
     }
 
@@ -186,15 +201,17 @@ final class VpnRuntime {
             if (!cm.bindProcessToNetwork(null)) throw new VpnProfile.Invalid("service");
             if (backend == null) backend = new GoBackend(app);
             startService();
+            if (owner.stopping) return;
             Session next = new Session(config);
             cm.registerDefaultNetworkCallback(next);
             session = next;
             backend.setState(next, Tunnel.State.UP, config);
+            if (owner.stopping) return;
             if (!next.available.await(8, TimeUnit.SECONDS) || next.lost || next.network == null
                     || !cm.bindProcessToNetwork(next.network) || !next.valid())
                 throw new VpnProfile.Invalid("route");
             check();
-            if (session == next) {
+            if (session == next && !owner.stopping) {
                 owner.verified();
                 heartbeat = worker.scheduleWithFixedDelay(() -> {
                     if (session == next) {
@@ -224,6 +241,7 @@ final class VpnRuntime {
             URL url = new URL("https://www.cloudflare.com/cdn-cgi/trace");
             connection = (HttpsURLConnection) network.openConnection(url, Proxy.NO_PROXY);
             if (required) verification = connection;
+            if (required && owner.stopping) return;
             connection.setUseCaches(false);
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(8000);
@@ -256,12 +274,13 @@ final class VpnRuntime {
     }
 
     Map<String, Object> snapshot() {
+        if (owner != null && owner.stopping) return Collections.singletonMap("state", "disconnecting");
         Map<String, Object> state = new HashMap<>();
         boolean required = store.required();
         boolean connected = required && session != null && session.valid()
                 && ip != null && SystemClock.elapsedRealtime() - verifiedAt < 90000;
         state.put("state", !required ? "off" : connected ? "connected" : "failed");
-        if (revoked && !required) state.put("revoked", true);
+        if (offSource != null && !required) state.put(offSource, true);
         if (!connected && required) state.put("reason", session == null ? failure : "interrupted");
         if (ip != null && (connected || !required)) {
             state.put("ip", ip);

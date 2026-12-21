@@ -3,6 +3,9 @@ package com.meteor.kikoeruflutter;
 import static org.junit.Assert.*;
 
 import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -12,6 +15,7 @@ import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.service.notification.StatusBarNotification;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructPollfd;
@@ -59,6 +63,68 @@ public final class RouteTest {
             SystemClock.sleep(50);
         } while (SystemClock.elapsedRealtime() < end);
         throw new AssertionError("VPN did not become the app default: " + address);
+    }
+
+    private Notification notification(String action) {
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        long end = SystemClock.elapsedRealtime() + 5000;
+        do {
+            Notification vpn = null;
+            for (StatusBarNotification item : manager.getActiveNotifications()) {
+                if (item.getId() == 8642) vpn = item.getNotification();
+            }
+            if (action == null && vpn == null) return null;
+            if (action != null && vpn != null && vpn.actions != null && vpn.actions.length == 1
+                    && action.contentEquals(vpn.actions[0].title)) return vpn;
+            SystemClock.sleep(50);
+        } while (SystemClock.elapsedRealtime() < end);
+        throw new AssertionError("Expected VPN notification action: " + action);
+    }
+
+    @Test public void notificationTurnsOffWithoutAnActivityOrFlutterEngine() throws Exception {
+        assertEquals("routes", InstrumentationRegistry.getArguments().getString("disposable"));
+        assertEquals("ranchu", Build.HARDWARE);
+        assertEquals(RouteFixture.TARGET, app.getPackageName());
+        allowFixture(app.getPackageName());
+        assertNull(VpnService.prepare(app));
+        runner.getUiAutomation().grantRuntimePermission(app.getPackageName(), "android.permission.POST_NOTIFICATIONS");
+        VpnRuntime runtime = VpnRuntime.get(app);
+        assertFalse(runtime.store.required());
+        CompletableFuture<Void> off = new CompletableFuture<>();
+        runner.runOnMainSync(() -> runtime.listener = state -> {
+            if ("off".equals(state.get("state")) && Boolean.TRUE.equals(state.get("notificationOff")))
+                off.complete(null);
+        });
+        try {
+            runtime.store.require(true);
+            runtime.startService();
+            IraukanVpnService service = IraukanVpnService.current();
+            service.verified(); // Simulate proof; this test does not connect to a peer.
+            Notification id = notification("Matikan VPN");
+            assertEquals("VPN Iraukan · WireGuard", id.extras.getString(Notification.EXTRA_TITLE));
+            assertTrue(id.contentIntent.isActivity() && id.contentIntent.isImmutable());
+            runner.runOnMainSync(() -> IraukanVpnService.setLanguage("en"));
+            Notification en = notification("Turn off VPN");
+            assertEquals("Connected", en.extras.getString(Notification.EXTRA_TEXT));
+            PendingIntent stop = en.actions[0].actionIntent;
+            assertTrue(stop.isBroadcast() && stop.isImmutable());
+            stop.send();
+            off.get(10, TimeUnit.SECONDS);
+            assertNull(IraukanVpnService.current());
+            assertFalse(runtime.store.required());
+            assertNull(cm.getBoundNetworkForProcess());
+            assertNull(notification(null));
+            try {
+                stop.send();
+                fail("The old action should expire with its service");
+            } catch (PendingIntent.CanceledException expected) { /* stale tap */ }
+        } finally {
+            runner.runOnMainSync(() -> {
+                runtime.listener = null;
+                IraukanVpnService.setLanguage("id");
+            });
+            runtime.off();
+        }
     }
 
     private static void expectSyn(ParcelFileDescriptor tun, int first, int second) throws Exception {

@@ -73,6 +73,7 @@
         
         <service android:name="com.wireguard.android.backend.GoBackend$VpnService"
             tools:node="remove" />
+        <receiver android:name=".IraukanVpnService$TurnOff" android:exported="false" />
         <service android:name=".IraukanVpnService"
             android:exported="false"
             android:foregroundServiceType="systemExempted"

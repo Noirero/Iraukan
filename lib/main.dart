@@ -447,6 +447,14 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     WidgetsBinding.instance.addObserver(this);
     ref.listenManual(authProvider, (_, auth) => _syncDownloads(auth));
     if (Platform.isAndroid) {
+      VpnScreen.notification.setMethodCallHandler((call) async {
+        if (call.method == 'open') VpnScreen.openFromNotification(_navigator);
+      });
+      ref.listenManual(localeProvider, (_, locale) {
+        unawaited(VpnController.channel.invokeMethod<void>('notificationLocale', {
+          'language': locale?.languageCode,
+        }));
+      }, fireImmediately: true);
       KikoFluNotificationService.instance.openDownloads = () {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _navigator.currentState?.push(MaterialPageRoute(builder: (_) => const DownloadsScreen()));
@@ -505,6 +513,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
 
   @override
   void dispose() {
+    if (Platform.isAndroid) VpnScreen.notification.setMethodCallHandler(null);
     KikoFluNotificationService.instance.openDownloads = null;
     VpnController.instance.removeListener(_vpnChanged);
     _connectivity?.cancel();
@@ -633,7 +642,11 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
             effectiveLocale,
           ),
           themeMode: mode,
-          home: ScreenAwakeObserver(child: _buildHomeScreen()),
+          // The lock covers notification routes; its PIN field needs an overlay.
+          builder: Platform.isAndroid
+              ? (_, child) => Overlay.wrap(child: ScreenAwakeObserver(child: child!))
+              : null,
+          home: Platform.isAndroid ? _buildHomeScreen() : ScreenAwakeObserver(child: _buildHomeScreen()),
         );
       },
     );

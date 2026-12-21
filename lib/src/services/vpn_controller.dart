@@ -28,11 +28,15 @@ class VpnController extends ChangeNotifier {
   int _revision = 0;
   static const _proofLifetime = Duration(seconds: 90);
   Timer? _expiry;
+  Future<void>? _notificationClose;
+
+  bool _externalOff(Map state) =>
+      state['state'] == 'off' && (state['revoked'] == true || state['notificationOff'] == true);
 
   Future<void> initialize() async {
     channel.setMethodCallHandler((call) async {
       if (call.method == 'changed' && (phase != VpnPhase.connecting ||
-          call.arguments['state'] == 'failed' || call.arguments['revoked'] == true)) {
+          call.arguments['state'] == 'failed' || _externalOff(call.arguments as Map))) {
         _revision++;
         await _apply(call.arguments as Map);
       }
@@ -85,10 +89,22 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> _apply(Map state, {bool allowOff = false, bool connecting = false, String? requested}) async {
-    if (state['state'] == 'off' && state['revoked'] == true) {
+    if (state['state'] == 'disconnecting') {
+      phase = VpnPhase.connecting;
+      checking = false;
+      // A probe can finish during native teardown. Pause only once and
+      // consume the result when Android confirms the route has gone away.
+      _notificationClose ??= _close();
+      _notificationClose!.ignore();
+      notifyListeners();
+      return;
+    }
+    final pendingClose = _notificationClose;
+    _notificationClose = null;
+    if (_externalOff(state)) {
       if (wanted) {
         final revision = _revision;
-        final closing = _close();
+        final closing = pendingClose ?? _close();
         phase = VpnPhase.off;
         checking = false;
         reason = null;
@@ -145,7 +161,7 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> run(String action, {String? id, String? name}) async {
-    if (busy) return;
+    if (busy || _notificationClose != null) return;
     final change = action == 'connect' || action == 'off';
     if (action == 'connect' && (!direct || !profiles.containsKey(id))) return;
     if (action == 'check' && (!direct || VpnRoute.blocked)) return;
@@ -172,8 +188,8 @@ class VpnController extends ChangeNotifier {
         if (id != null) 'id': id,
         if (name != null) 'name': name,
       });
-      // A revocation or loss callback can arrive while a probe is in flight.
-      if (_revision != revision && (change || action == 'check')) return;
+      // External shutdown also supersedes stale profile-operation snapshots.
+      if (_revision != revision && (change || action == 'check' || !wanted || _notificationClose != null)) return;
       await _apply(
         state!,
         allowOff: action == 'off' || !wanted,
