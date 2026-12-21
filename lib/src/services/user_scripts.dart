@@ -20,7 +20,7 @@ class ScriptProblem extends FormatException {
 class UserScript {
   UserScript._(this.source, this.bytes, this.name, this.namespace, this.version, this.description,
       this.matches, this.excludes, this.grants, this.when, this.unsupported, this.skipped,
-      this.updateUrl, this.downloadUrl, this.origin, this.updated);
+      this.updateUrl, this.downloadUrl, this.origin, this.updated, {this.restoreProblem});
   final String source, name, namespace, version, description, when;
   final int bytes;
   final String? updateUrl, downloadUrl;
@@ -28,6 +28,7 @@ class UserScript {
   final DateTime? updated;
   final List<String> matches, excludes, grants, unsupported;
   final List<ScriptProblem> skipped;
+  final ScriptProblem? restoreProblem;
   bool enabled = false;
   final muted = <String>{};
   static const limit = 1024 * 1024;
@@ -219,13 +220,27 @@ class UserScript {
     if (updated != null) 'updated': updated!.toUtc().toIso8601String(),
   };
 
-  static List<UserScript> restore(String raw) => [
-    for (final data in (jsonDecode(raw) as List).take(maxCount))
-      parse(data['source'] as String, origin: data['origin'] == null ? null : Uri.tryParse(data['origin']),
-          updated: DateTime.tryParse(data['updated'] ?? ''))
-        ..enabled = data['enabled'] == true
-        ..muted.addAll((data['muted'] as List).cast<String>()),
-  ];
+  static List<UserScript> restore(String raw) {
+    final scripts = <UserScript>[];
+    for (final data in (jsonDecode(raw) as List).take(maxCount)) {
+      final source = data['source'] as String;
+      final origin = data['origin'] == null ? null : Uri.tryParse(data['origin']);
+      final updated = DateTime.tryParse(data['updated'] ?? '');
+      UserScript script;
+      try {
+        script = parse(source, origin: origin, updated: updated)..enabled = data['enabled'] == true;
+      } on ScriptProblem catch (problem) {
+        // Older builds ignored some metadata. Keep the source editable with
+        // no allowed origins until a corrected version passes normal review.
+        script = UserScript._(source, utf8.encode(source).length, '', '', '', '',
+            const [], const [], const [], '', const [], const [], null, null, origin, updated,
+            restoreProblem: problem);
+      }
+      script.muted.addAll((data['muted'] as List).cast<String>());
+      scripts.add(script);
+    }
+    return scripts;
+  }
 
   static Future<File> _store() async {
     final dir = await downloadTools.invokeMethod<String>('scriptsDirectory');

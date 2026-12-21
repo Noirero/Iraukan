@@ -95,7 +95,9 @@ preview a direct HTTPS `.user.js` URL or GreasyFork script page. A page
 resolves via the public JSON API to the same ID on `update.greasyfork.org`.
 Requests use the download route without account headers, cookies or redirects.
 Install and edits start disabled. Updates require a manual preview of both
-versions, including origins, domains and grants. The original URL is offered
+versions, including origins, domains and grants. If older metadata no longer
+parses, only that script is disabled. Its source remains available to edit,
+and enabling it requires another review. The original URL is offered
 first; local scripts may suggest a direct `@downloadURL` or `@updateURL`.
 The user must submit the URL. Source and site preferences live in private
 no-backup storage, outside portable exports, since code can include secrets.

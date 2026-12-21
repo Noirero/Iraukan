@@ -169,7 +169,7 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
     return '';
   }
 
-  String _summary(UserScript script) => [
+  String _summary(UserScript script) => script.restoreProblem?.explain(_id) ?? [
     '${script.name} · ${script.version.isEmpty ? "—" : script.version}',
     if (script.namespace.isNotEmpty) '@namespace: ${script.namespace}',
     if (script.description.isNotEmpty) script.description,
@@ -222,7 +222,10 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
 
   Widget _card(UserScript script) {
     final theme = Theme.of(context);
-    final enabled = script.enabled && script.unsupported.isEmpty;
+    final problem = script.restoreProblem;
+    final name = problem == null ? script.name : t('Perbaiki metadata', 'Fix metadata');
+    final canEnable = problem == null && script.unsupported.isEmpty;
+    final enabled = script.enabled && canEnable;
     final updated = script.updated?.toLocal();
     final locale = MaterialLocalizations.of(context);
     final sites = script.hosts.toList();
@@ -231,8 +234,11 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
       child: Padding(padding: const EdgeInsets.all(14), child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(script.name, textDirection: TextDirection.ltr, style: theme.textTheme.titleMedium),
-          Text('${script.version.isEmpty ? "—" : "v${script.version}"} · ${sites.first}'
+          Text(name, textDirection: TextDirection.ltr, style: theme.textTheme.titleMedium),
+          if (problem != null)
+            Text(problem.explain(_id), style: TextStyle(color: theme.colorScheme.error))
+          else
+            Text('${script.version.isEmpty ? "—" : "v${script.version}"} · ${sites.first}'
               '${sites.length > 1 ? " +${sites.length - 1}" : ""}', style: TextStyle(color: theme.colorScheme.primary)),
           if (script.description.isNotEmpty) Text(script.description, maxLines: 3, overflow: TextOverflow.ellipsis),
           if (updated != null) Text('${t("Diperbarui", "Updated")} ${locale.formatShortDate(updated)} '
@@ -241,9 +247,9 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
             Text('${t("Tidak didukung", "Unsupported")}: ${script.unsupported.join(", ")}',
                 style: TextStyle(color: theme.colorScheme.error)),
           Wrap(crossAxisAlignment: WrapCrossAlignment.center, spacing: 4, children: [
-            Semantics(label: script.name, child: Switch(
+            Semantics(label: name, child: Switch(
               value: enabled,
-              onChanged: _busy || script.unsupported.isNotEmpty ? null : (on) => _toggle(script, on),
+              onChanged: _busy || !canEnable ? null : (on) => _toggle(script, on),
             )),
             Text(enabled ? t('Aktif', 'Enabled') : t('Mati', 'Disabled')),
             IconButton(tooltip: t('Ubah sumber', 'Edit source'), icon: const Icon(Icons.edit_outlined),
@@ -261,11 +267,11 @@ class _UserScriptsScreenState extends State<UserScriptsScreen> {
               Text(_summary(script), textDirection: TextDirection.ltr),
               TextButton.icon(icon: const Icon(Icons.code), label: Text(t('Lihat sumber', 'View source')),
                 onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => Scaffold(
-                  appBar: AppBar(title: Text(script.name)),
+                  appBar: AppBar(title: Text(name)),
                   body: SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.all(16),
                       child: SelectableText(script.source, textDirection: TextDirection.ltr))),
                 )))),
-              Text(t('Izinkan di situs', 'Allow on site')),
+              if (sites.isNotEmpty) Text(t('Izinkan di situs', 'Allow on site')),
               for (final site in sites)
                 CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(site, textDirection: TextDirection.ltr),
                   value: !script.muted.contains(site),

@@ -603,6 +603,35 @@ void main() {
     expect(UserScript.restore(jsonEncode([multi])).single.rules().single['hosts'], ['cdn.test']);
   });
 
+  testWidgets('An older script with duplicate version metadata stays editable without blocking other scripts', (t) async {
+    final legacy = _script.replaceFirst('@version 1', '@version 1\n// @version 2');
+    final scripts = UserScript.restore(jsonEncode([
+      {'source': legacy, 'enabled': true, 'muted': ['files.test']},
+      {'source': _script.replaceFirst('Example', 'Other'), 'enabled': true, 'muted': []},
+    ]));
+    expect(scripts.first.enabled, isFalse);
+    expect(scripts.expand((s) => s.rules()), hasLength(1));
+    final copy = UserScript.restore(jsonEncode(scripts));
+    expect(copy.first.source, legacy);
+    expect(copy.first.muted, {'files.test'});
+    expect(copy.last.active(Uri.parse('https://files.test/audio')), isTrue);
+    await t.pumpWidget(MaterialApp(home: UserScriptsScreen(scripts: copy)));
+    expect(find.textContaining('Line 6: Duplicate @version'), findsOneWidget);
+    expect(t.widget<Switch>(find.byType(Switch).first).onChanged, isNull);
+    await t.tap(find.byTooltip('Edit source').first);
+    await t.pumpAndSettle();
+    expect(t.widget<TextField>(find.byType(TextField)).controller!.text, legacy);
+    await t.enterText(find.byType(TextField), _script);
+    await t.tap(find.text('Preview'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Save and disable'));
+    await t.pumpAndSettle();
+    expect(copy.first.source, _script);
+    expect(copy.first.enabled, isFalse);
+    expect(copy.first.muted, {'files.test'});
+    expect(t.widget<Switch>(find.byType(Switch).first).onChanged, isNotNull);
+  });
+
   test('Script sources refuse account, private, signed, wrong ID, oversize and redirected responses', () async {
     for (final url in ['http://example.org/a', 'https://asmr.one/a', 'https://127.0.0.1/a',
       'https://a:b@cdn.test/a', 'https://cdn.test/a?token=secret', 'https://cdn.test/session/id/a.user.js']) {
