@@ -46,6 +46,9 @@ class DownloadService {
   }
 
   final Map<String, CancelToken> _cancelTokens = {};
+  // The user's original ad page is useful for a retry, never for persistence.
+  final Map<String, String> _browserPages = {};
+  String? browserPage(DownloadTask task) => _browserPages[task.id];
   final Map<String, Future<void>> _runningDownloads = {};
   // Prevent two rapid addTask calls for the same file from both passing the
   // duplicate check while either call is waiting on the cache/filesystem.
@@ -195,6 +198,10 @@ class DownloadService {
 
   Uri? _requestUri(DownloadTask task) {
     final server = _server;
+    if (task.fromBrowser) {
+      final uri = _httpUri(task.downloadUrl);
+      return uri != null && EroVoiceFile.fileHost(uri) && acceptsPublicUrl(task.downloadUrl) ? uri : null;
+    }
     if (server == null) return null;
     final url = task.downloadUrl;
     if (isExtensionTask(task)) {
@@ -664,6 +671,7 @@ class DownloadService {
     required String workTitle,
     required String name,
     required String url,
+    String? page,
     int? size,
   }) async {
     final uri = AudioFileUrlResolver.httpUri(url);
@@ -686,6 +694,10 @@ class DownloadService {
       downloadUrl: url,
       totalBytes: size,
     );
+    if (page != null && result != EnqueueResult.unavailable) {
+      final task = _tasks.where((t) => t.workId == workId && t.hash == hash).firstOrNull;
+      if (task != null && task.status != DownloadStatus.completed) _browserPages[task.id] = page;
+    }
     if (result == EnqueueResult.paused && existing != null) {
       await resumeTask(existing.id);
       return EnqueueResult.retried;
@@ -701,6 +713,7 @@ class DownloadService {
     final part = await _partial(task);
     if (!_tasks.any((t) => identical(t, task))) return;
     if (part.existsSync()) part.deleteSync();
+    _updateTask(task.copyWith(status: DownloadStatus.paused, downloadedBytes: 0));
     await resumeTask(task.id);
   }
 
@@ -1072,7 +1085,7 @@ class DownloadService {
       hash: hash,
       totalBytes: cachedBytes ?? totalBytes,
       partialValidator: existingTask?.partialValidator,
-      downloadedBytes: cachedBytes ?? 0,
+      downloadedBytes: cachedBytes ?? (existingTask?.fromBrowser == true ? existingTask!.downloadedBytes : 0),
       status: cachedBytes == null ? DownloadStatus.pending : DownloadStatus.completed,
       completedAt: cachedBytes == null ? null : DateTime.now(),
       createdAt: existingTask?.createdAt ?? DateTime.now(),
@@ -1103,7 +1116,7 @@ class DownloadService {
 
   /// 处理下载队列：确保活跃下载数不超过上限
   Future<void> _processQueue() async {
-    if (VpnRoute.blocked || !_initialized || _server == null || _isDisposing || _isProcessingQueue) return;
+    if (VpnRoute.blocked || !_initialized || _isDisposing || _isProcessingQueue) return;
     _isProcessingQueue = true;
     try {
       // 获取所有等待中的任务
@@ -1199,10 +1212,9 @@ class DownloadService {
     }
     task = currentTask;
 
-    _log.info(
-      '开始下载: ${task.fileName} (workId: ${task.workId})',
-      tag: 'Download',
-    );
+    if (!task.fromBrowser) {
+      _log.info('开始下载: ${task.fileName} (workId: ${task.workId})', tag: 'Download');
+    }
 
     _updateTask(
       task.copyWith(status: DownloadStatus.downloading),
@@ -1222,10 +1234,9 @@ class DownloadService {
     final file = File(filePath);
     final tempFile = File(tempFilePath);
 
-    _log.debug(
-      '下载路径: filePath=$filePath, tempFile=$tempFilePath',
-      tag: 'Download',
-    );
+    if (!task.fromBrowser) {
+      _log.debug('下载路径: filePath=$filePath, tempFile=$tempFilePath', tag: 'Download');
+    }
 
     // 确保父目录存在
     await file.parent.create(recursive: true);
@@ -1249,6 +1260,9 @@ class DownloadService {
         throw const FileSystemException('Destination occupied');
       }
       if (task.fromBrowser) {
+        if (keepPart && !await tempFile.exists() && task.downloadedBytes > 0) {
+          throw TransferFailure.restart;
+        }
         if (!keepPart || !await tempFile.exists()) {
           await tempFile.create(exclusive: true);
           createdPart = true;
@@ -1288,6 +1302,8 @@ class DownloadService {
       // 缓存不存在,从网络下载
       // 节流：限制进度更新频率
       int lastUpdateTime = 0;
+      final elapsed = Stopwatch();
+      int offset = 0;
       const updateInterval = 500; // 500ms 更新一次
       int? firstReportedTotal; // 记录首次收到的total，用于诊断进度跳变
 
@@ -1304,7 +1320,7 @@ class DownloadService {
             // 诊断：检测服务器报告的总大小是否变化（可能导致进度条跳变）
             if (firstReportedTotal == null) {
               firstReportedTotal = total;
-              if (task.totalBytes != null &&
+              if (!task.fromBrowser && task.totalBytes != null &&
                   task.totalBytes! > 0 &&
                   task.totalBytes != total) {
                 _log.warning(
@@ -1312,7 +1328,7 @@ class DownloadService {
                   tag: 'Download',
                 );
               }
-            } else if (firstReportedTotal != total) {
+            } else if (!task.fromBrowser && firstReportedTotal != total) {
               _log.warning(
                 '下载过程中文件总大小发生变化: $firstReportedTotal -> $total (${task.fileName})',
                 tag: 'Download',
@@ -1333,6 +1349,8 @@ class DownloadService {
                   currentTask!.copyWith(
                     downloadedBytes: received,
                     totalBytes: total > 0 ? total : null,
+                    bytesPerSecond: elapsed.elapsedMilliseconds < 1000
+                        ? null : (received - offset) * 1000 ~/ elapsed.elapsedMilliseconds,
                   ),
                 ); // 不立即保存，使用延迟保存
               }
@@ -1340,6 +1358,8 @@ class DownloadService {
           }
       }
       if (task.fromBrowser) {
+        offset = tempFile.lengthSync();
+        elapsed.start();
         await transferBrowserFile(
           client: _dio, source: uri, file: tempFile, name: task.fileName,
           expected: task.totalBytes, validator: task.partialValidator,
@@ -1374,7 +1394,7 @@ class DownloadService {
       final localBytes = task.fromBrowser ? file.lengthSync() : await file.length();
       if (cancelToken.isCancelled) return;
 
-      _log.info('下载完成: ${task.fileName}', tag: 'Download');
+      if (!task.fromBrowser) _log.info('下载完成: ${task.fileName}', tag: 'Download');
 
       // 从 _tasks 获取当前版本以保留进度数据
       final currentTask = _tasks.firstWhere(
@@ -1391,12 +1411,20 @@ class DownloadService {
       _updateTask(completedTask, immediate: true); // 完成时立即保存
     } catch (e) {
       if (e is TransferFailure) {
-        if (e == TransferFailure.invalid && keepPart) {
+        if (e == TransferFailure.invalid && createdPart && keepPart) {
           if (tempFile.existsSync()) tempFile.deleteSync();
         }
-        _markTaskFailedIfCurrent(task.id, e.name);
+        if (e == TransferFailure.expired) {
+          final current = _tasks.where((t) => t.id == task.id).firstOrNull;
+          if (current?.status == DownloadStatus.downloading) {
+            _updateTask(current!.copyWith(status: DownloadStatus.failed, downloadUrl: '', error: e.name),
+                immediate: true);
+          }
+        } else {
+          _markTaskFailedIfCurrent(task.id, e.name);
+        }
       } else if (e is DioException && e.type == DioExceptionType.cancel) {
-        _log.info('下载已取消: ${task.fileName}', tag: 'Download');
+        if (!task.fromBrowser) _log.info('下载已取消: ${task.fileName}', tag: 'Download');
         final currentTask = _tasks.cast<DownloadTask?>().firstWhere(
           (candidate) => candidate?.id == task.id,
           orElse: () => null,
@@ -1568,6 +1596,11 @@ class DownloadService {
     if (task == null) return;
     final workId = task.workId;
 
+    // A cancellation during directory setup must also stop the worker
+    // before it has created its CancelToken.
+    if (task.fromBrowser && task.status == DownloadStatus.downloading) {
+      _updateTask(task.copyWith(status: DownloadStatus.paused));
+    }
     // 取消下载
     final token = _cancelTokens[taskId];
     if (token != null) {
@@ -1600,6 +1633,7 @@ class DownloadService {
 
     // 从任务列表中移除
     _tasks.removeWhere((t) => t.id == taskId);
+    _browserPages.remove(taskId);
     _waitingForConnection.remove(taskId);
     _restoredPending.remove(taskId);
 
@@ -1780,6 +1814,7 @@ class DownloadService {
         _restoredPending.remove(updatedTask.id);
       }
       _tasks[index] = updatedTask;
+      if (updatedTask.status == DownloadStatus.completed) _browserPages.remove(updatedTask.id);
       if (updatedTask.fromBrowser && Platform.isAndroid) {
         unawaited(KikoFluNotificationService.instance.browserTask(updatedTask));
       }

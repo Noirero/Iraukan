@@ -201,7 +201,7 @@ class _Queue extends Fake implements DownloadService {
   final confirmed = <(int, String, String, int?)>[];
   @override
   Future<EnqueueResult> addBrowserDownload({
-    required int workId, required String workTitle, required String name, required String url, int? size,
+    required int workId, required String workTitle, required String name, required String url, int? size, String? page,
   }) async {
     confirmed.add((workId, name, url, size));
     return EnqueueResult.added;

@@ -13,6 +13,23 @@ final class DownloadName {
 
     static boolean supported(String name) { return name != null && FILE.matcher(name).matches(); }
 
+    // Opaque Pixeldrain API links can have neither a suffix nor a filename.
+    // Only suggest an explicit title suffix from the same site's file page.
+    // The queue still verifies the bytes independently before publication.
+    static String suggest(String page, String title, String target, String disposition, String mime, String guess) {
+        String resolved = resolve(disposition, mime, guess);
+        if (supported(resolved) || title == null || resolved.isEmpty()
+                || !"pixeldrain.com".equals(DownloadOrigin.host(page))
+                || !"pixeldrain.com".equals(DownloadOrigin.host(target))
+                || !target.matches("https://pixeldrain\\.com/api/file/[a-zA-Z0-9_-]+(?:\\?.*)?")
+                || (disposition != null && disposition.toLowerCase(Locale.ROOT).contains("filename"))
+                || (mime != null && !mime.matches("(?i)(application/octet-stream|binary/octet-stream)?"))) {
+            return resolved;
+        }
+        String candidate = title.trim().replaceFirst("(?i)\\s+[~|–-]\\s+pixeldrain$", "");
+        return supported(candidate) ? resolve(null, null, candidate) : resolved;
+    }
+
     static String resolve(String disposition, String mime, String guessed) {
         String name = guessed;
         if (disposition != null) {
@@ -25,7 +42,7 @@ final class DownloadName {
             }
         }
         if (name == null || name.length() > 512 || name.matches("(?s).*[\\\\/\\x00-\\x1f].*")) return "";
-        name = name.trim().replaceAll("[?&#=]", "_");
+        name = name.trim().replaceAll("[?&#=<>:\"|*\\x7f\\u202a-\\u202e\\u2066-\\u2069]", "_");
         if (supported(name)) return name;
         String stem = name.replaceFirst("(?i)\\.(bin|dat)$", "");
         if (supported(stem)) return stem;

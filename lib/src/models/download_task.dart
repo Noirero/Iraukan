@@ -23,6 +23,7 @@ class DownloadTask extends Equatable {
   final String? hash;
   final int? totalBytes;
   final int downloadedBytes;
+  final int? bytesPerSecond; // Current transfer only. Never restore a stale rate.
   final DownloadStatus status;
   final String? error;
   // Digest only: a raw ETag can identify a browser session.
@@ -40,6 +41,7 @@ class DownloadTask extends Equatable {
     this.hash,
     this.totalBytes,
     this.downloadedBytes = 0,
+    this.bytesPerSecond,
     this.status = DownloadStatus.pending,
     this.error,
     this.partialValidator,
@@ -74,6 +76,7 @@ class DownloadTask extends Equatable {
     String? hash,
     int? totalBytes,
     int? downloadedBytes,
+    int? bytesPerSecond,
     DownloadStatus? status,
     String? error,
     String? partialValidator,
@@ -90,6 +93,8 @@ class DownloadTask extends Equatable {
       hash: hash ?? this.hash,
       totalBytes: totalBytes ?? this.totalBytes,
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+      bytesPerSecond: (status ?? this.status) == DownloadStatus.downloading
+          ? bytesPerSecond ?? this.bytesPerSecond : null,
       status: status ?? this.status,
       error: status == DownloadStatus.pending ? null : error ?? this.error,
       partialValidator: status == DownloadStatus.completed ? null : partialValidator ?? this.partialValidator,
@@ -157,6 +162,7 @@ class DownloadTask extends Equatable {
         hash,
         totalBytes,
         downloadedBytes,
+        bytesPerSecond,
         status,
         error,
         partialValidator,

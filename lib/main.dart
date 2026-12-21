@@ -19,6 +19,7 @@ import 'package:ffi/ffi.dart';
 import 'package:sqlite3/open.dart' as sqlite3_open;
 
 import 'src/screens/main_screen.dart';
+import 'src/screens/downloads_screen.dart';
 import 'src/screens/vpn_screen.dart';
 import 'src/services/vpn_controller.dart';
 import 'src/widgets/desktop_floating_lyric.dart';
@@ -28,6 +29,7 @@ import 'src/services/proxy_config.dart';
 import 'src/services/account_database.dart';
 import 'src/services/cache_service.dart';
 import 'src/services/download_service.dart';
+import 'src/services/kikoflu_notification_service.dart';
 import 'src/services/audio_haptics_service.dart';
 import 'src/services/floating_lyric_service.dart';
 import 'src/services/log_service.dart';
@@ -445,6 +447,12 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     WidgetsBinding.instance.addObserver(this);
     ref.listenManual(authProvider, (_, auth) => _syncDownloads(auth));
     if (Platform.isAndroid) {
+      KikoFluNotificationService.instance.openDownloads = () {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _navigator.currentState?.push(MaterialPageRoute(builder: (_) => const DownloadsScreen()));
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
+      };
       VpnController.instance.addListener(_vpnChanged);
       _vpnChanged();
     }
@@ -497,6 +505,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
 
   @override
   void dispose() {
+    KikoFluNotificationService.instance.openDownloads = null;
     VpnController.instance.removeListener(_vpnChanged);
     _connectivity?.cancel();
     WidgetsBinding.instance.removeObserver(this);

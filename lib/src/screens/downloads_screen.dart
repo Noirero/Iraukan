@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../models/download_task.dart';
+import '../models/work.dart';
+import 'ero_voice_browser.dart';
 import '../services/download_service.dart';
 import '../utils/string_utils.dart';
 import '../utils/ui_tokens.dart';
@@ -182,7 +184,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                     t.status == DownloadStatus.downloading ||
                     t.status == DownloadStatus.paused ||
                     t.status == DownloadStatus.pending ||
-                    t.status == DownloadStatus.failed || t.canExtract,
+                    t.status == DownloadStatus.failed || t.canExtract || t.fromBrowser,
               )
               .toList();
 
@@ -261,6 +263,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
   Widget _buildTaskTile(DownloadTask task) {
     final isSelected = _selectedTaskIds.contains(task.id);
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    final page = DownloadService.instance.browserPage(task);
+    final rate = task.bytesPerSecond ?? 0;
+    final remaining = (task.totalBytes ?? 0) - task.downloadedBytes;
 
     return ListTile(
       key: ValueKey(task.id),
@@ -270,7 +276,8 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               onChanged: (_) => _toggleTaskSelection(task.id),
             )
           : _buildStatusIcon(task.status),
-      title: Text(task.fileName, maxLines: 1, overflow: TextOverflow.ellipsis),
+      title: Text(task.fromBrowser ? task.fileName.replaceFirst(RegExp(r'^EroVoice/[a-f0-9]{16}-'), '') : task.fileName,
+          maxLines: task.fromBrowser ? 3 : 1, overflow: TextOverflow.ellipsis),
       onTap: _isSelectionMode ? () => _toggleTaskSelection(task.id) : null,
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -288,6 +295,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             ),
           ],
           if (task.totalBytes == null && task.fromBrowser) Text(formatBytes(task.downloadedBytes)),
+          if (task.fromBrowser && rate > 0)
+            Text('${formatBytes(rate)}/s${remaining > 0 ? ' · ~${(remaining / rate).ceil()} s' : ''}'),
+          if (task.fromBrowser && task.status == DownloadStatus.completed)
+            Text(id ? 'Selesai' : 'Completed'),
           if (task.error != null && !task.fromBrowser) ...[
             const SizedBox(height: 4),
             Text(
@@ -299,6 +310,16 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           ],
           if (task.fromBrowser && task.status == DownloadStatus.failed)
             Text(browserFailure(context, task)),
+          if (task.status == DownloadStatus.failed && page != null)
+            TextButton(
+              onPressed: () => Navigator.push(context, MaterialPageRoute<void>(
+                builder: (_) => EroVoiceBrowser(
+                  work: Work(id: task.workId, title: task.workTitle),
+                  queue: DownloadService.instance, url: page,
+                ),
+              )),
+              child: Text(id ? 'Buka lagi host' : 'Reopen host'),
+            ),
         ],
       ),
       trailing: _buildTaskActions(task),
@@ -332,11 +353,17 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     }
     switch (task.status) {
       case DownloadStatus.downloading:
-        return IconButton(
+        final pause = IconButton(
           icon: const Icon(Icons.pause),
           onPressed: () => DownloadService.instance.pauseTask(task.id),
           tooltip: S.of(context).pause,
         );
+        if (!task.fromBrowser) return pause;
+        return Row(mainAxisSize: MainAxisSize.min, children: [
+          pause,
+          IconButton(icon: const Icon(Icons.cancel_outlined), onPressed: () => _confirmDelete(task),
+              tooltip: Localizations.localeOf(context).languageCode == 'id' ? 'Batalkan unduhan' : 'Cancel download'),
+        ]);
       case DownloadStatus.pending:
       case DownloadStatus.paused:
       case DownloadStatus.failed:
@@ -386,6 +413,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     );
 
     if (confirmed == true) {
+      if (task.fromBrowser && task.status != DownloadStatus.completed &&
+          DownloadService.instance.tasks.any((t) => t.id == task.id && t.status == DownloadStatus.completed)) {
+        return;
+      }
       await DownloadService.instance.deleteTask(task.id);
       if (mounted) {
         ScaffoldMessenger.of(
@@ -430,6 +461,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 String browserFailure(BuildContext context, DownloadTask task) {
   String t(String id, String en) => Localizations.localeOf(context).languageCode == 'id' ? id : en;
   if (task.needsBrowser) {
+    if (task.error == 'expired') {
+      return t('Host menolak tautan atau sesi berakhir. Cookie tidak diteruskan ke pengunduh terpisah. Buka lagi host atau gunakan Salin tautan, browser lain, lalu Pilih file.',
+          'The host rejected the link or the session expired. Cookies are not shared with the separate downloader. Reopen the host or use Copy link, another browser, then Choose downloaded file.');
+    }
     return t('Sesi berakhir. Buka lagi tautan karya untuk melanjutkan.',
         'Session ended. Reopen the work link to continue.');
   }

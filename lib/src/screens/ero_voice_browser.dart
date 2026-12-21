@@ -311,7 +311,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             if (!enough) _t('Ruang tidak cukup.', 'Not enough space.'),
             if (bytes < 1 || bytes >= 100 * 1024 * 1024)
               _t('Sisakan 256 MiB dan ruang tambahan untuk ekstraksi.', 'Leave 256 MiB free plus room for extraction.'),
-            if (work.id > 0) work.displayId,
+            if (work.id > 0 || work.sourceId?.isNotEmpty == true) work.displayId,
             work.title,
             _t(
               'Tanpa cookie browser. Setelah aplikasi ditutup, buka lagi tautan untuk mencoba ulang.',
@@ -334,9 +334,11 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     if (!mounted || accepted != true || _unavailable) return;
     final result = await widget.queue.addBrowserDownload(
       workId: work.id,
-      workTitle: work.title,
+      workTitle: work.id < 0 && work.sourceId?.isNotEmpty == true
+          ? '${work.displayId} · ${work.title}' : work.title,
       name: name,
       url: url,
+      page: widget.url,
       size: bytes > 0 ? bytes : null,
     );
     if (!mounted) return;
@@ -496,7 +498,11 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                         if (task != null) ...[
                           if (task.status == DownloadStatus.downloading)
                             LinearProgressIndicator(value: task.totalBytes == null ? null : task.progress),
-                          if (task.status == DownloadStatus.failed) Text(browserFailure(context, task)),
+                          if (task.status == DownloadStatus.failed) ...[
+                            Text(browserFailure(context, task)),
+                            TextButton(onPressed: () => _send('reload'),
+                                child: Text(_t('Buka lagi host', 'Reopen host'))),
+                          ],
                           if (task.canExtract)
                             FilledButton(onPressed: () => offerExtraction(context, widget.queue, task),
                                 child: Text(_t('Ekstrak audio', 'Extract audio')))

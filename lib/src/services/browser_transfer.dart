@@ -15,7 +15,7 @@ const storageReserve = 256 * 1024 * 1024;
 Future<int?> freeSpace(String path) async =>
     Platform.isAndroid ? downloadTools.invokeMethod<int>('space', path) : null;
 
-enum TransferFailure { restart, space, invalid, route }
+enum TransferFailure { restart, space, invalid, route, expired }
 
 /// A fresh Android pool per transfer. No account interceptor, browser cookies,
 /// system proxy overrides from the app, or live connection from the last route.
@@ -34,11 +34,10 @@ Future<Dio> _browserClient() async {
 
 String _validator(Uri uri, Headers headers, int total) {
   final tag = headers.value('etag');
-  final stamp = tag != null && tag.startsWith('"') && tag.endsWith('"')
-      ? tag
-      : headers.value('last-modified');
-  if (stamp == null || stamp.isEmpty || total < 1) return 'none';
-  return sha256.convert(utf8.encode('${uri.origin}\n$total\n$stamp')).toString();
+  // A date alone can be shared by two same-sized objects. An ETag is
+  // scoped to the final resource, including redirects, not its whole origin.
+  if (tag == null || !RegExp(r'^"[^"]+"$').hasMatch(tag) || total < 1) return 'none';
+  return sha256.convert(utf8.encode('${EroVoiceFile.key(uri)}\n$total\n$tag')).toString();
 }
 
 Future<void> transferBrowserFile({
@@ -75,6 +74,7 @@ Future<void> transferBrowserFile({
         );
       } on DioException catch (e) {
         final status = e.response?.statusCode;
+        if (const {401, 403, 404, 410}.contains(status)) throw TransferFailure.expired;
         if (offset > 0 && status == 416) throw TransferFailure.restart;
         final location = e.response?.headers.value('location');
         if (hops >= 5 ||

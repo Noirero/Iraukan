@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
@@ -22,6 +23,7 @@ import 'package:kikoeru_flutter/src/services/browser_transfer.dart';
 import 'package:kikoeru_flutter/src/services/user_scripts.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
 import 'package:kikoeru_flutter/src/services/log_service.dart';
+import 'package:kikoeru_flutter/src/services/kikoflu_notification_service.dart';
 import 'package:kikoeru_flutter/src/services/offline_local_file_scanner.dart';
 import 'package:kikoeru_flutter/src/services/offline_package_service.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
@@ -283,6 +285,76 @@ void main() {
     expect(network.requests.last.headers['Range'], 'bytes=16-');
     expect(task.workId, 1746673);
     expect(await File((await service.getDownloadedFilePath(task.workId, task.hash))!).readAsBytes(), data);
+  });
+
+  test('Expired browser link can be reopened without replaying secrets or needing an account', () async {
+    await restore([], ready: false);
+    network.firstStatus = 403;
+    const page = 'https://ouo.press/demo';
+    final failed = service.tasksStream.firstWhere((ts) => ts.single.status == _failed);
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'a.mp3',
+        url: '$_cdn&sig=private', page: page);
+    final task = (await failed.timeout(const Duration(seconds: 5))).single;
+    expect(task.needsBrowser, isTrue);
+    expect(task.error, 'expired');
+    expect(service.browserPage(task), page);
+    expect(jsonEncode(task), isNot(contains('private')));
+    expect(jsonEncode(task), isNot(contains(page)));
+    await service.resumeTasks([task.id]);
+    expect(network.requests, hasLength(1));
+    network.release.complete();
+    network.bytes = _mp3;
+    final done = service.tasksStream.firstWhere((ts) => ts.single.status == _done);
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'a.mp3',
+        url: '$_cdn&sig=new', page: page);
+    await done.timeout(const Duration(seconds: 5));
+    expect(service.browserPage(task), isNull);
+    expect(network.requests.last.uri.queryParameters['sig'], 'new');
+  });
+
+  test('Download notification tap opens the queue, actions affect only the named active transfer', () async {
+    await restore([]);
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'song.mp3', url: _cdn);
+    await network.started.future;
+    final task = service.tasks.single;
+    final notifications = KikoFluNotificationService.instance;
+    var opens = 0;
+    notifications.openDownloads = () => opens++;
+    addTearDown(() => notifications.openDownloads = null);
+    Future<void> tap(String key, [String? action]) => notifications.handleDownloadResponse(
+      NotificationResponse(payload: key, actionId: action, notificationResponseType: action == null
+          ? NotificationResponseType.selectedNotification : NotificationResponseType.selectedNotificationAction),
+    );
+    await tap('unknown');
+    await tap(task.id);
+    expect(opens, 1);
+    expect(service.tasks.single.status, _running);
+    await tap(task.id, 'pause');
+    expect(service.tasks.single.status, _paused);
+    await tap(task.id, 'cancel');
+    expect(service.tasks.single.status, _paused);
+    network.release.complete();
+  });
+
+  test('A correct Range with a changed ETag preserves the partial and requires a decision', () async {
+    await restore([]);
+    network.serve = (_) {
+      final first = network.requests.length == 1;
+      return ResponseBody.fromBytes(first ? _mp3.sublist(0, 16) : _mp3.sublist(16), first ? 200 : 206, headers: {
+        'etag': [first ? '"one"' : '"two"'],
+        'content-length': ['${first ? _mp3.length : _mp3.length - 16}'],
+        if (!first) 'content-range': ['bytes 16-${_mp3.length - 1}/${_mp3.length}'],
+      });
+    };
+    final first = service.tasksStream.firstWhere((t) => t.single.status == _failed);
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'song.mp3', url: _cdn);
+    final task = (await first.timeout(const Duration(seconds: 5))).single;
+    final next = service.tasksStream.firstWhere((t) => t.single.status == _failed);
+    await service.resumeTask(task.id);
+    expect((await next.timeout(const Duration(seconds: 5))).single.error, 'restart');
+    final part = await downloads.list(recursive: true).firstWhere((f) => f.path.endsWith('.browser.downloading'));
+    expect(await File(part.path).readAsBytes(), _mp3.sublist(0, 16));
+    expect(await service.getDownloadedFilePath(task.workId, task.hash), isNull);
   });
 
   test('Ignored Range cannot append or silently restart', () async {

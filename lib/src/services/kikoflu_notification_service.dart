@@ -32,6 +32,19 @@ class KikoFluNotificationService {
   StreamSubscription<RemoteMessage>? _foregroundSubscription;
 
   bool get firebaseReady => _firebaseReady;
+  void Function()? openDownloads;
+
+  Future<void> handleDownloadResponse(NotificationResponse event) async {
+    final queue = DownloadService.instance;
+    final task = queue.tasks.where((t) => t.fromBrowser && t.id == event.payload).firstOrNull;
+    if (task == null) return;
+    if (event.notificationResponseType == NotificationResponseType.selectedNotification) {
+      openDownloads?.call();
+    } else if (task.status == DownloadStatus.downloading) {
+      if (event.actionId == 'pause') await queue.pauseTask(task.id);
+      if (event.actionId == 'cancel') await queue.deleteTask(task.id);
+    }
+  }
 
   Future<void> initialize() async {
     if (!Platform.isAndroid) return;
@@ -41,18 +54,15 @@ class KikoFluNotificationService {
       try {
         await _local.initialize(
           const InitializationSettings(android: android),
-          onDidReceiveNotificationResponse: (event) async {
-            final queue = DownloadService.instance;
-            final task = queue.tasks.where((t) => t.fromBrowser &&
-                t.id == event.payload && t.status == DownloadStatus.downloading).firstOrNull;
-            if (task == null) return;
-            if (event.actionId == 'pause') await queue.pauseTask(task.id);
-            if (event.actionId == 'cancel') await queue.deleteTask(task.id);
-          },
+          onDidReceiveNotificationResponse: handleDownloadResponse,
         );
         _localReady = true;
-      } catch (error) {
-        _log.warning('Local notification init skipped: $error', tag: 'Notify');
+        final launch = await _local.getNotificationAppLaunchDetails();
+        if (launch?.didNotificationLaunchApp == true && launch?.notificationResponse != null) {
+          await handleDownloadResponse(launch!.notificationResponse!);
+        }
+      } catch (_) {
+        _log.warning('Local notification init skipped', tag: 'Notify');
       }
     }
 

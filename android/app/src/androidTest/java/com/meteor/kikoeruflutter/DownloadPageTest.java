@@ -70,6 +70,15 @@ public class DownloadPageTest {
     }
 
     @Test public void filenameSurvivesGenericMimeAndEncodedDisposition() {
+        String api = "https://pixeldrain.com/api/file/example?download";
+        String page = "https://pixeldrain.com/u/example";
+        String title = "RJ01746673.rar ~ pixeldrain";
+        assertEquals("RJ01746673.rar", DownloadName.suggest(page, title, api, "attachment",
+                "application/octet-stream", "example.bin"));
+        assertEquals("example.bin", DownloadName.suggest("https://other.test/", title, api, null,
+                "application/octet-stream", "example.bin"));
+        assertEquals("bad.apk", DownloadName.suggest(page, title, api, "attachment; filename=bad.apk",
+                "application/octet-stream", "example.bin"));
         assertEquals("RJ01746673 _ Extra.rar", DownloadName.resolve(
                 "attachment; filename=\"fallback.bin\"; filename*=UTF-8''RJ01746673%20%26%20Extra.rar",
                 "application/octet-stream", "download.bin"));

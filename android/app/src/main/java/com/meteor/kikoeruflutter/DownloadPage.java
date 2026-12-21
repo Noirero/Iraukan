@@ -270,7 +270,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             try {
                 String guess = URLUtil.guessFileName(target, disposition, mime);
                 String path = android.net.Uri.parse(target).getLastPathSegment();
-                String name = DownloadName.resolve(disposition, mime,
+                String name = DownloadName.suggest(tab.getUrl(), tab.getTitle(), target, disposition, mime,
                         DownloadName.supported(path) ? path : guess);
                 channel.invokeMethod("download", Arrays.asList(target, name, length));
             } catch (RuntimeException ignored) {
