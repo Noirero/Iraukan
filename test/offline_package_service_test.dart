@@ -276,9 +276,13 @@ void main() {
     await start();
     await failed.timeout(const Duration(seconds: 5));
     await service.dispose();
+    // Simulate upgrading with the old throttled counter and error text.
+    final legacy = service.tasks.single.copyWith(downloadedBytes: 4, error: 'HttpException');
+    await StorageService.setString('download_tasks', jsonEncode([legacy]));
     service = DownloadService.resetForTesting(network)..updateSession(host: _host);
     await service.initialize();
     expect(service.tasks.single.needsBrowser, isTrue);
+    expect(service.tasks.single.downloadedBytes, 16);
     expect(jsonEncode(service.tasks), isNot(contains('private-tag')));
     final done = service.tasksStream.firstWhere((t) => t.single.status == _done);
     await start();
@@ -286,6 +290,68 @@ void main() {
     expect(network.requests.last.headers['Range'], 'bytes=16-');
     expect(task.workId, 1746673);
     expect(await File((await service.getDownloadedFilePath(task.workId, task.hash))!).readAsBytes(), data);
+  });
+
+  test('Mid-body HttpException resumes once from the actual write with strict 206 validation', () async {
+    await restore([]);
+    final cut = _mp3.length * 785 ~/ 1000;
+    Stream<Uint8List> broken() async* {
+      yield Uint8List.fromList(_mp3.sublist(0, cut));
+      throw const HttpException('premature close with untrusted message');
+    }
+    network.serve = (request) => network.requests.length == 1
+        ? ResponseBody(broken(), 200, headers: {'etag': ['"same"'], 'content-length': ['${_mp3.length}']})
+        : ResponseBody.fromBytes(_mp3.sublist(cut), 206, headers: {
+            'etag': ['"same"'],
+            'content-length': ['${_mp3.length - cut}'],
+            'content-range': ['bytes $cut-${_mp3.length - 1}/${_mp3.length}'],
+          });
+    final end = service.tasksStream.firstWhere((ts) => [_failed, _done].contains(ts.single.status));
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'a.mp3', url: _cdn);
+    final task = (await end.timeout(const Duration(seconds: 5))).single;
+    expect(task.status, _done, reason: task.error);
+    expect(network.requests, hasLength(2));
+    expect(network.requests.last.headers['Range'], 'bytes=$cut-');
+    expect(await File((await service.getDownloadedFilePath(42, task.hash))!).readAsBytes(), _mp3);
+    expect(jsonEncode(task), isNot(contains('untrusted')));
+  });
+
+  test('Only an approved challenged origin receives a session, never a redirect or subsequent task', () async {
+    await restore([]);
+    const tab = MethodChannel('test/download-session');
+    final calls = <MethodCall>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(tab, (call) async {
+      calls.add(call);
+      return 'download_session=fixture';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(tab, null));
+    network.serve = (_) => switch (network.requests.length) {
+      1 || 4 => ResponseBody.fromString('', 403),
+      2 => ResponseBody.fromString('', 302, headers: {'location': ['https://other.test/next']}),
+      _ => ResponseBody.fromBytes(_mp3, 200, headers: {'content-length': ['${_mp3.length}']}),
+    };
+    final done = service.tasksStream.firstWhere((ts) => ts.single.status == _done);
+    await service.addBrowserDownload(workId: 42, workTitle: 'A', name: 'a.mp3', url: _cdn, approvedTab: tab);
+    await done.timeout(const Duration(seconds: 5));
+    expect(calls.single.method, 'downloadSession');
+    expect(calls.single.arguments, _cdn);
+    expect(network.requests.map((r) => r.headers['Cookie']), [null, 'download_session=fixture', null]);
+    expect(network.requests.last.uri.host, 'other.test');
+    expect(jsonEncode(service.tasks), isNot(contains('fixture')));
+    final failed = service.tasksStream.firstWhere((ts) => ts.any((t) => t.status == _failed));
+    await service.addBrowserDownload(workId: 43, workTitle: 'B', name: 'a.mp3', url: _cdn);
+    await failed.timeout(const Duration(seconds: 5));
+    expect(calls, hasLength(1));
+    expect(network.requests.last.headers['Cookie'], isNull);
+  });
+
+  testWidgets('Legacy browser errors do not expose internals or blame cookies', (tester) async {
+    final task = _task('ero_voice:browser:a', _failed).copyWith(error: 'HttpException');
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (ctx) => Text(browserFailure(ctx, task)))));
+    expect(find.textContaining('HttpException'), findsNothing);
+    expect(find.textContaining('cookie'), findsNothing);
+    expect(find.textContaining('Resume'), findsOneWidget);
   });
 
   test('Expired browser link can be reopened without replaying secrets or needing an account', () async {

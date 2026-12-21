@@ -15,11 +15,11 @@ const storageReserve = 256 * 1024 * 1024;
 Future<int?> freeSpace(String path) async =>
     Platform.isAndroid ? downloadTools.invokeMethod<int>('space', path) : null;
 
-enum TransferFailure { restart, space, invalid, route, expired }
+enum TransferFailure { restart, space, invalid, route, expired, interrupted, limited, redirect, storage }
 
-/// A fresh Android pool per transfer. No account interceptor, browser cookies,
+/// A fresh Android pool per transfer. No account interceptor, cookie jar,
 /// system proxy overrides from the app, or live connection from the last route.
-Future<Dio> _browserClient() async {
+Future<Dio> browserClient() async {
   final port = await downloadTools.invokeMethod<int>('port');
   if (port == null || port < 0 || port > 65535) throw TransferFailure.route;
   return Dio(BaseOptions(connectTimeout: const Duration(seconds: 30), receiveTimeout: const Duration(seconds: 90)))
@@ -51,15 +51,21 @@ Future<void> transferBrowserFile({
   required void Function(String) saveValidator,
   required CancelToken cancel,
   required ProgressCallback progress,
+  MethodChannel? approvedTab,
 }) async {
-  final offset = file.lengthSync();
+  var offset = file.lengthSync();
   if (offset > 0 && (validator == null || validator == 'none')) throw TransferFailure.restart;
   var uri = source;
-  final pool = Platform.isAndroid ? await _browserClient() : client;
+  final pool = Platform.isAndroid ? await browserClient() : client;
+  String? session;
+  var recovered = false;
   try {
-    for (var hops = 0; ; hops++) {
+    var hops = 0;
+    while (true) {
       VpnRoute.requireOpen();
       if (cancel.isCancelled) return;
+      if ((recovered || session != null) && !allowed(uri.toString())) throw TransferFailure.route;
+      if (file.lengthSync() != offset) throw TransferFailure.restart;
       Response<ResponseBody> response;
       try {
         response = await pool.getUri<ResponseBody>(
@@ -69,23 +75,39 @@ Future<void> transferBrowserFile({
             responseType: ResponseType.stream,
             followRedirects: false,
             receiveDataWhenStatusError: false,
-            headers: {'Accept-Encoding': 'identity', if (offset > 0) 'Range': 'bytes=$offset-'},
+            headers: {
+              'Accept-Encoding': 'identity',
+              if (offset > 0) 'Range': 'bytes=$offset-',
+              if (session != null && uri == source && hops == 0) 'Cookie': session,
+            },
           ),
         );
       } on DioException catch (e) {
         final status = e.response?.statusCode;
+        if ((status == 401 || status == 403) && hops == 0 && approvedTab != null &&
+            EroVoiceFile.fileHost(source) && allowed(source.toString()) && !cancel.isCancelled) {
+          // One opt-in challenge retry, for the exact WebView event only.
+          try {
+            session = await approvedTab.invokeMethod<String>('downloadSession', source.toString());
+          } on PlatformException {
+            throw TransferFailure.expired;
+          } on MissingPluginException {
+            throw TransferFailure.expired;
+          }
+          approvedTab = null;
+          if (session != null && session.isNotEmpty && allowed(source.toString())) continue;
+        }
         if (const {401, 403, 404, 410}.contains(status)) throw TransferFailure.expired;
+        if (status == 429) throw TransferFailure.limited;
         if (offset > 0 && status == 416) throw TransferFailure.restart;
+        if (!const {301, 302, 303, 307, 308}.contains(status)) rethrow;
         final location = e.response?.headers.value('location');
-        if (hops >= 5 ||
-            !const {301, 302, 303, 307, 308}.contains(status) ||
-            location == null ||
-            location.isEmpty ||
-            location.contains(r'\')) {
-          rethrow;
+        if (++hops > 5 || location == null || location.isEmpty || location.contains(r'\')) {
+          throw TransferFailure.redirect;
         }
         final next = uri.resolve(location);
-        if (!EroVoiceFile.fileHost(next) || !allowed(next.toString())) rethrow;
+        if (!EroVoiceFile.fileHost(next) || !allowed(next.toString())) throw TransferFailure.redirect;
+        session = null;
         uri = next;
         continue;
       }
@@ -118,6 +140,7 @@ Future<void> transferBrowserFile({
       var available = await freeSpace(file.parent.path);
       if (available != null && available - storageReserve < total - offset) throw TransferFailure.space;
       if (cancel.isCancelled) return;
+      if (file.lengthSync() != offset) throw TransferFailure.restart;
       saveValidator(tag);
       final sink = await file.open(mode: FileMode.append);
       var received = offset;
@@ -137,11 +160,23 @@ Future<void> transferBrowserFile({
           await sink.writeFrom(bytes);
           progress(received, total);
         }
+      } on IOException catch (error) {
+        if (cancel.isCancelled) return;
+        if (error is! HttpException && error is! SocketException) rethrow;
+        // A socket can close mid-response. Try once from the last byte
+        // actually written, subject to the same strict Range/identity checks.
+        if (recovered || tag == 'none' || received <= offset || received >= total) {
+          throw TransferFailure.interrupted;
+        }
+        recovered = true;
+        validator = tag;
+        offset = received;
+        continue;
       } finally {
         await sink.close();
       }
       if (cancel.isCancelled) return;
-      if (total > 0 && received < total) throw const SocketException('Interrupted');
+      if (total > 0 && received < total) throw TransferFailure.interrupted;
       if (!await EroVoiceFile.valid(file, name, expectedBytes: total, incoming: true)) {
         throw TransferFailure.invalid;
       }

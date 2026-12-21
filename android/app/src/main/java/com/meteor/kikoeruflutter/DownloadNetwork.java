@@ -164,7 +164,9 @@ class DownloadNetwork implements AutoCloseable {
             incoming.setSoTimeout(10000);
             Socket upstream = dial(request(incoming.getInputStream()));
             try (Socket remote = upstream) {
-                incoming.setSoTimeout(120000);
+                // A GET may send nothing after the request while the response
+                // streams for minutes. Only the upstream read bounds that wait.
+                incoming.setSoTimeout(0);
                 remote.setSoTimeout(120000);
                 incoming.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n"
                         .getBytes(StandardCharsets.US_ASCII));

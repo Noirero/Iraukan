@@ -458,20 +458,25 @@ String browserFailure(BuildContext context, DownloadTask task) {
   String t(String id, String en) => Localizations.localeOf(context).languageCode == 'id' ? id : en;
   if (task.needsBrowser) {
     if (task.error == 'expired') {
-      return t('Host menolak tautan atau sesi berakhir. Cookie tidak diteruskan ke pengunduh terpisah. Buka lagi host atau gunakan Salin tautan, browser lain, lalu Pilih file.',
-          'The host rejected the link or the session expired. Cookies are not shared with the separate downloader. Reopen the host or use Copy link, another browser, then Choose downloaded file.');
+      return t('Host menolak tautan atau file tidak tersedia. Buka lagi host dan pilih file yang sama. Bagian yang tersimpan tetap ada.',
+          'Link denied or file unavailable. Reopen the host and choose the same file. Saved data is kept.');
     }
-    return t('Sesi berakhir. Buka lagi tautan karya untuk melanjutkan.',
-        'Session ended. Reopen the work link to continue.');
+    return t('Buka lagi tautan dari karya ini dan pilih file yang sama untuk melanjutkan. Bagian yang tersimpan tetap ada.',
+        'Reopen this work’s link and select the same file to resume. Saved data is kept.');
   }
   return switch (task.error) {
-    'restart' => t('Host tidak mengonfirmasi file dan rentang yang sama. Mengulang akan membuang potongan lama.',
-        'The host did not confirm the same file and range. Restarting discards partial data.'),
-    'space' => t('Ruang kosong tidak cukup.', 'Not enough free space.'),
-    'route' => t('Rute unduhan tidak tersedia.', 'Download network unavailable.'),
-    _ => '${task.error == "invalid" ? t("Respons bukan file yang sesuai.", "Unexpected file response.") : task.error ?? ""} ${t(
-        "Cookie browser tidak dikirim. Coba host lain atau Salin tautan, buka di browser lain lalu Pilih file.",
-        "Browser cookies are not sent. Try another host or Copy link, open in another browser, then Choose downloaded file.",
-      )}',
+    'restart' => t('File berubah atau host tidak mendukung lanjut yang aman. Hanya jika memilih Ulang, bagian lama akan dihapus.',
+        'The file changed or the host cannot resume safely. Only Restart discards the saved part.'),
+    'space' => t('Kosongkan ruang lalu tekan Lanjut.', 'Free up storage, then tap Resume.'),
+    'storage' => t('Periksa akses folder unduhan lalu coba lagi.', 'Check download folder access and retry.'),
+    'route' => t('Periksa jaringan unduhan lalu tekan Lanjut.', 'Check the download network, then tap Resume.'),
+    'limited' => t('Host membatasi unduhan. Coba lagi nanti.', 'The host limited downloads. Try again later.'),
+    'redirect' => t('Pengalihan diblokir. Buka lagi host.', 'Redirect blocked. Reopen the host.'),
+    'invalid' => t('Respons bukan file yang sesuai. Buka lagi host.', 'Unexpected file response. Reopen the host.'),
+    _ when task.partialValidator == 'none' && task.downloadedBytes > 0 =>
+      t('Unduhan terputus. Host tidak memberi identitas file yang bisa diverifikasi. Bagian lama tetap tersimpan.',
+          'Download interrupted. The host did not provide verifiable file identity. Saved data is kept.'),
+    _ => t('Unduhan terputus. Tekan Lanjut untuk mencoba lagi tanpa membuang bagian yang tersimpan.',
+        'Download interrupted. Tap Resume to retry without discarding saved data.'),
   };
 }

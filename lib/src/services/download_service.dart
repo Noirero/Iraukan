@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:path/path.dart' as p;
 
 import '../models/download_task.dart';
@@ -51,6 +51,7 @@ class DownloadService {
   final Map<String, CancelToken> _cancelTokens = {};
   // The user's original ad page is useful for a retry, never for persistence.
   final Map<String, String> _browserPages = {};
+  final Map<String, MethodChannel> _approvedTabs = {};
   String? browserPage(DownloadTask task) => _browserPages[task.id];
   final Map<String, Future<void>> _runningDownloads = {};
   // Prevent two rapid addTask calls for the same file from both passing the
@@ -101,9 +102,25 @@ class DownloadService {
   Future<void> _initialize() async {
     await _loadTasks();
     // 恢复未完成的下载任务
-    for (final task in _tasks) {
+    for (final task in _tasks.toList()) {
       if (task.needsBrowser) {
-        _updateTask(task.copyWith(status: DownloadStatus.failed));
+        // Persisted progress is throttled. Recover the actual offset even
+        // after an upgrade while the app was in the middle of a transfer.
+        int? bytes;
+        if (task.partialValidator != null) {
+          try {
+            final part = await _partial(task);
+            if (await FileSystemEntity.type(part.path, followLinks: false) == FileSystemEntityType.file) {
+              final length = await part.length();
+              if (length > 0) bytes = length;
+            }
+          } on FileSystemException {
+            // Storage may be temporarily unavailable. Keep the last progress.
+          }
+        }
+        if (_tasks.any((current) => identical(task, current))) {
+          _updateTask(task.copyWith(status: DownloadStatus.failed, downloadedBytes: bytes));
+        }
       } else if (task.status == DownloadStatus.downloading) {
         _updateTask(task.copyWith(status: DownloadStatus.paused));
       } else if (task.status == DownloadStatus.pending) {
@@ -676,6 +693,7 @@ class DownloadService {
     required String url,
     String? page,
     int? size,
+    MethodChannel? approvedTab,
   }) async {
     final uri = AudioFileUrlResolver.httpUri(url);
     if (uri == null || !EroVoiceFile.fileHost(uri) || !acceptsPublicUrl(url) ||
@@ -689,14 +707,20 @@ class DownloadService {
     if (EroVoiceFile.extension(fileName) != EroVoiceFile.extension(name)) {
       return EnqueueResult.unavailable;
     }
+    final id = _taskIdentity(workId: workId, hash: hash, fileName: fileName);
+    if (approvedTab != null && !_pendingTaskAdds.containsKey(id) &&
+        (existing == null || existing.status == DownloadStatus.failed || existing.status == DownloadStatus.paused)) {
+      _approvedTabs[id] = approvedTab;
+    }
     final result = await addTask(
       workId: workId,
       workTitle: workTitle,
       fileName: fileName,
       hash: hash,
       downloadUrl: url,
-      totalBytes: size,
+      totalBytes: size ?? existing?.totalBytes,
     );
+    if (result == EnqueueResult.unavailable || result == EnqueueResult.available) _approvedTabs.remove(id);
     if (page != null && result != EnqueueResult.unavailable) {
       final task = _tasks.where((t) => t.workId == workId && t.hash == hash).firstOrNull;
       if (task != null && task.status != DownloadStatus.completed) _browserPages[task.id] = page;
@@ -716,7 +740,7 @@ class DownloadService {
     final part = await _partial(task);
     if (!_tasks.any((t) => identical(t, task))) return;
     if (part.existsSync()) part.deleteSync();
-    _updateTask(task.copyWith(status: DownloadStatus.paused, downloadedBytes: 0));
+    _updateTask(task.copyWith(status: DownloadStatus.paused, downloadedBytes: 0, partialValidator: 'none'));
     await resumeTask(task.id);
   }
 
@@ -1200,7 +1224,7 @@ class DownloadService {
       );
       if (task?.status == DownloadStatus.downloading) {
         _updateTask(
-          task!.copyWith(status: DownloadStatus.failed, error: e.runtimeType.toString()),
+          task!.copyWith(status: DownloadStatus.failed, error: task.fromBrowser ? 'storage' : e.runtimeType.toString()),
           immediate: true,
         );
       }
@@ -1250,6 +1274,7 @@ class DownloadService {
       return;
     }
     task = currentTask;
+    final approvedTab = _approvedTabs.remove(task.id);
 
     if (!task.fromBrowser) {
       _log.info('开始下载: ${task.fileName} (workId: ${task.workId})', tag: 'Download');
@@ -1299,7 +1324,7 @@ class DownloadService {
         throw const FileSystemException('Destination occupied');
       }
       if (task.fromBrowser) {
-        if (keepPart && !await tempFile.exists() && task.downloadedBytes > 0) {
+        if (task.downloadedBytes > 0 && (!await tempFile.exists() || await tempFile.length() == 0)) {
           throw TransferFailure.restart;
         }
         if (!keepPart || !await tempFile.exists()) {
@@ -1401,6 +1426,7 @@ class DownloadService {
         elapsed.start();
         await transferBrowserFile(
           client: _dio, source: uri, file: tempFile, name: task.fileName,
+          approvedTab: approvedTab,
           expected: task.totalBytes, validator: task.partialValidator,
           allowed: acceptsPublicUrl, cancel: cancelToken, progress: reportProgress,
           saveValidator: (tag) {
@@ -1450,18 +1476,23 @@ class DownloadService {
       _updateTask(completedTask, immediate: true); // 完成时立即保存
       if (_autoExtract && completedTask.canExtract) queueExtraction(completedTask);
     } catch (e) {
-      if (e is TransferFailure) {
-        if (e == TransferFailure.invalid && createdPart && keepPart) {
-          if (tempFile.existsSync()) tempFile.deleteSync();
-        }
-        if (e == TransferFailure.expired) {
-          final current = _tasks.where((t) => t.id == task.id).firstOrNull;
-          if (current?.status == DownloadStatus.downloading) {
-            _updateTask(current!.copyWith(status: DownloadStatus.failed, downloadUrl: '', error: e.name),
-                immediate: true);
-          }
-        } else {
-          _markTaskFailedIfCurrent(task.id, e.name);
+      if (task.fromBrowser && !(e is DioException && e.type == DioExceptionType.cancel)) {
+        if (cancelToken.isCancelled) return;
+        final failure = switch (e) {
+          TransferFailure failure => failure,
+          FileSystemException() => TransferFailure.storage,
+          PlatformException() => TransferFailure.route,
+          _ => TransferFailure.interrupted,
+        };
+        final current = _tasks.where((t) => t.id == task.id).firstOrNull;
+        if (current?.status == DownloadStatus.downloading) {
+          final bytes = keepPart ? tempFile.statSync().size : -1;
+          _updateTask(current!.copyWith(
+            status: DownloadStatus.failed,
+            downloadedBytes: bytes > 0 ? bytes : null,
+            downloadUrl: failure == TransferFailure.expired ? '' : null,
+            error: failure.name,
+          ), immediate: true);
         }
       } else if (e is DioException && e.type == DioExceptionType.cancel) {
         if (!task.fromBrowser) _log.info('下载已取消: ${task.fileName}', tag: 'Download');
@@ -1675,6 +1706,7 @@ class DownloadService {
     // 从任务列表中移除
     _tasks.removeWhere((t) => t.id == taskId);
     _browserPages.remove(taskId);
+    _approvedTabs.remove(taskId);
     _archives.remove(taskId);
     if (task.status == DownloadStatus.completed && _eroVoice(task.hash) && !task.canExtract) {
       // A previous success is no longer proof that all audio still exists.
@@ -1860,6 +1892,9 @@ class DownloadService {
       if (updatedTask.status == DownloadStatus.completed ||
           updatedTask.status == DownloadStatus.failed) {
         _restoredPending.remove(updatedTask.id);
+      }
+      if (updatedTask.status != DownloadStatus.pending && _tasks[index].status != updatedTask.status) {
+        _approvedTabs.remove(updatedTask.id);
       }
       _tasks[index] = updatedTask;
       if (updatedTask.status == DownloadStatus.completed) _browserPages.remove(updatedTask.id);
@@ -2552,6 +2587,7 @@ class DownloadService {
   Future<void> dispose() async {
     if (_isDisposing) return;
     _isDisposing = true;
+    _approvedTabs.clear();
     if (_extracting) await cancelExtraction();
     await _unpacking;
     _saveTimer?.cancel();

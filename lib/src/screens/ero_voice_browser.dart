@@ -282,7 +282,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
         _confirming = true;
         try {
           final args = event.arguments as List;
-          await _confirm(args[0] as String, args[1] as String, args[2] as int);
+          await _confirm(args[0] as String, args[1] as String, args[2] as int, args.length > 3 && args[3] == true);
         } catch (_) {
           if (mounted) _message(_fallback);
         } finally {
@@ -291,7 +291,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     }
   }
 
-  Future<void> _confirm(String url, String name, int bytes) async {
+  Future<void> _confirm(String url, String name, int bytes, bool sessionAvailable) async {
     final uri = Uri.tryParse(url);
     if (uri == null ||
         !EroVoiceFile.fileHost(uri) ||
@@ -307,18 +307,25 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     int? free;
     if (Platform.isAndroid) free = await widget.queue.availableBytes();
     if (!mounted) return;
-    final enough = free == null || free - storageReserve >= (bytes > 0 ? bytes : 0);
+    final hash = 'ero_voice:browser:${EroVoiceFile.key(uri)}';
+    final existing = widget.queue.tasks.where((t) => t.workId == work.id && t.hash == hash).firstOrNull;
+    final partial = existing?.status == DownloadStatus.completed ? 0 : existing?.downloadedBytes ?? 0;
+    final enough = free == null || free - storageReserve >= (bytes > partial ? bytes - partial : 0);
     final size = bytes > 0 ? formatBytes(bytes) : _t('Ukuran tidak diketahui', 'Unknown size');
+    var allowSession = false;
     final accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         scrollable: true,
         title: Text(_t('Unduh ke Hiraukan?', 'Download to Hiraukan?')),
-        content: Text(
-          [
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text([
             uri.host,
             name,
             size,
+            if (partial > 0)
+              _t('Sudah tersimpan ${formatBytes(partial)}. Lanjut hanya jika file cocok.',
+                  '${formatBytes(partial)} saved. Resume only if the file matches.'),
             if (free != null) '${_t("Ruang kosong", "Free space")}: ${formatBytes(free)}',
             if (!enough) _t('Ruang tidak cukup.', 'Not enough space.'),
             if (RegExp(r'\.(zip|rar)$', caseSensitive: false).hasMatch(name))
@@ -328,11 +335,19 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
             if (work.id > 0 || work.sourceId?.isNotEmpty == true) work.displayId,
             work.title,
             _t(
-              'Tanpa cookie browser. Setelah aplikasi ditutup, buka lagi tautan untuk mencoba ulang.',
-              'No browser cookies. Reopen the link to retry after the app closes.',
+              'Setelah aplikasi ditutup, buka lagi tautan yang sama untuk melanjutkan.',
+              'Reopen the same link to resume after the app closes.',
             ),
-          ].join('\n'),
-        ),
+          ].join('\n')),
+          if (sessionAvailable)
+            StatefulBuilder(builder: (context, update) => CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: allowSession,
+              onChanged: (value) => update(() => allowSession = value == true),
+              title: Text(_t('Jika ditolak, izinkan cookie sesi unduhan khusus ${uri.host} untuk file ini saja.',
+                  'If denied, allow a download session cookie for ${uri.host} for this file only.')),
+            )),
+        ]),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -340,7 +355,7 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
           ),
           FilledButton(
             onPressed: enough ? () => Navigator.pop(context, true) : null,
-            child: Text(_t('Unduh', 'Download')),
+            child: Text(partial > 0 ? _t('Coba lanjutkan', 'Try resuming') : _t('Unduh', 'Download')),
           ),
         ],
       ),
@@ -353,13 +368,14 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
       name: name,
       url: url,
       page: widget.url,
+      approvedTab: allowSession ? _channel : null,
       size: bytes > 0 ? bytes : null,
     );
     if (!mounted) return;
     if (result == EnqueueResult.unavailable) {
       _message(_fallback);
     } else {
-      _downloadHash = 'ero_voice:browser:${EroVoiceFile.key(uri)}';
+      _downloadHash = hash;
       _update(widget.queue.tasks);
       _message(result == EnqueueResult.available
           ? _t('File sudah ada di Downloads.', 'File already in Downloads.')

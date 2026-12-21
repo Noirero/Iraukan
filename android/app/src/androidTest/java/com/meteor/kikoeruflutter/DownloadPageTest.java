@@ -122,6 +122,17 @@ public class DownloadPageTest {
             cookies.setCookie(origin, "tab=remove; Secure; HttpOnly");
             assertEquals("other=retained", other.getCookie(origin));
             assertEquals("tab=remove", cookies.getCookie(origin));
+            String file = "https://files.host.test/download/one";
+            cookies.setCookie(file, "download_session=parent; Secure; Domain=host.test; Path=/");
+            cookies.setCookie(file, "pd_auth_key=private; Secure; HttpOnly; Path=/");
+            cookies.setCookie(file, "__Host-download_session=persistent; Secure; Max-Age=600; Path=/");
+            assertNull(DownloadPage.downloadSession(tab, file, file));
+            cookies.setCookie(file, "download_session=fixture; Secure; HttpOnly; Path=/download");
+            assertEquals("download_session=fixture", DownloadPage.downloadSession(tab, file, file));
+            assertNull(DownloadPage.downloadSession(tab, origin, file));
+            assertNull(DownloadPage.downloadSession(tab, file, "https://files.host.test/elsewhere"));
+            assertNull(DownloadPage.downloadSession(tab, file, "https://asmr.one/download/one"));
+            assertNull(DownloadPage.downloadSession(tab, file, "https://ouo.press/download/one"));
             page.onMethodCall(new MethodCall("clear", null), new MethodChannel.Result() {
                 public void success(Object result) {
                     assertEquals("other=retained", other.getCookie(origin));

@@ -18,6 +18,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
+import androidx.webkit.CookieManagerCompat;
 import androidx.webkit.Profile;
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
@@ -57,6 +58,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
     private final FrameLayout root;
     private final MethodChannel channel;
     private WebView tab;
+    private String downloadTarget;
     private final List<ScriptHandler> scripts = new ArrayList<>();
     private int generation;
     private static boolean overridingProxy;
@@ -95,6 +97,12 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 case "current":
                     String current = tab == null ? null : tab.getUrl();
                     result.success(DownloadOrigin.host(current) == null ? null : current);
+                    return;
+                case "downloadSession":
+                    String target = downloadTarget;
+                    downloadTarget = null;
+                    result.success(target != null && target.equals(call.arguments) && tab != null
+                            ? downloadSession(tab, tab.getUrl(), target) : null);
                     return;
                 case "back":
                     if (tab == null || !tab.canGoBack()) {
@@ -180,6 +188,39 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 .removeImplicitRules().build();
     }
 
+    // getCookie() omits scope and expiry, and can include parent-domain or
+    // login cookies. Fail closed unless WebView supplies the full attributes.
+    static String downloadSession(WebView view, String page, String target) {
+        String host = DownloadOrigin.host(target);
+        if (host == null || !host.equals(DownloadOrigin.host(page))
+                || host.matches("(?:.*\\.)?ouo\\.(?:io|press)")
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) return null;
+        try {
+            List<String> cookies = CookieManagerCompat.getCookieInfo(
+                    WebViewCompat.getProfile(view).getCookieManager(), target);
+            String session = null;
+            for (String cookie : cookies) {
+                String[] parts = cookie.split(";\\s*");
+                if (!parts[0].matches("(?:__Host-)?download_session=[A-Za-z0-9._~%+=/-]{1,4096}")) continue;
+                boolean secure = false, exact = false, temporary = true;
+                for (int i = 1; i < parts.length; i++) {
+                    String attr = parts[i].toLowerCase(java.util.Locale.ROOT);
+                    if (attr.equals("secure")) secure = true;
+                    if (attr.equals("domain=" + host)) exact = true;
+                    if (attr.startsWith("expires=") || attr.startsWith("max-age=")
+                            || attr.equals("partitioned")) temporary = false;
+                }
+                if (secure && exact && temporary) {
+                    if (session != null) return null;
+                    session = parts[0];
+                }
+            }
+            return session;
+        } catch (RuntimeException | LinkageError ignored) {
+            return null;
+        }
+    }
+
     void install(List<Map<String, String>> rules) {
         for (ScriptHandler script : scripts) script.remove();
         scripts.clear();
@@ -239,6 +280,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
             @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
                 if (view != tab) return;
+                downloadTarget = null;
                 if (DownloadOrigin.host(url) == null) {
                     view.stopLoading();
                     channel.invokeMethod("blocked", null);
@@ -276,7 +318,9 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 String path = android.net.Uri.parse(target).getLastPathSegment();
                 String name = DownloadName.suggest(tab.getUrl(), tab.getTitle(), target, disposition, mime,
                         DownloadName.supported(path) ? path : guess);
-                channel.invokeMethod("download", Arrays.asList(target, name, length));
+                downloadTarget = DownloadOrigin.host(target).equals(DownloadOrigin.host(tab.getUrl())) ? target : null;
+                channel.invokeMethod("download", Arrays.asList(target, name, length, downloadTarget != null
+                        && WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)));
             } catch (RuntimeException ignored) {
                 channel.invokeMethod("blocked", null);
             }
@@ -287,6 +331,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
     private void destroy() {
         generation++;
+        downloadTarget = null;
         scripts.clear();
         WebView old = tab;
         tab = null;

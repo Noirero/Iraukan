@@ -59,9 +59,19 @@ With the internal VPN off, Android chooses the default network, including
 an external VPN if its policy covers the app. This does not assert the route
 of WebRTC, speculative requests or every WebView subsystem.
 
-Confirmed downloads never forward browser cookies. An interrupted file can
-resume on a matching 206, range, length, final resource and strong ETag. A changed or unsupported
-response requires an explicit restart. Reopen the link after process death;
+Confirmed downloads start without cookies. If the user opts in for this
+file and the original URL returns 401/403, the open tab can supply one
+Secure, host-only, nonpersistent `download_session` (or `__Host-` variant)
+matching the URL. This requires WebView cookie attributes and the same
+top-level host. No generic login cookies, parent-domain cookies, account
+keys, redirects or default profile. No assumption that a particular provider
+uses this cookie. A denied link may instead require reopening the host.
+
+During a GET, the proxy bounds upstream inactivity, not the time since the
+last client write. On a mid-body socket close with verified identity the
+client tries once to resume at the saved offset. Automatic and manual resume
+both require a matching 206, range, length, final resource and strong ETag.
+A changed or unsupported response requires an explicit restart. Reopen the same link after process death;
 session URLs and raw validators are not saved. Progress actions use the
 existing optional notification setting. Tap to open Downloads; actions pause
 or cancel an active job. No signed link or cookie is placed in a notification.

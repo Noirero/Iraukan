@@ -201,10 +201,13 @@ class _Queue extends Fake implements DownloadService {
   final queued = <String>[];
   final urls = <String>[];
   final confirmed = <(int, String, String, int?)>[];
+  MethodChannel? approved;
   @override
   Future<EnqueueResult> addBrowserDownload({
     required int workId, required String workTitle, required String name, required String url, int? size, String? page,
+    MethodChannel? approvedTab,
   }) async {
+    approved = approvedTab;
     confirmed.add((workId, name, url, size));
     return EnqueueResult.added;
   }
@@ -2070,15 +2073,20 @@ void main() {
     await t.pumpAndSettle();
     expect(queue.confirmed, isEmpty);
     const pixeldrain = 'https://pixeldrain.com/api/file/example?download';
-    fire('download', [pixeldrain, 'RJ01746673.rar', 337 * 1024 * 1024]);
+    fire('download', [pixeldrain, 'RJ01746673.rar', 337 * 1024 * 1024, true]);
     await t.pumpAndSettle();
-    expect(find.textContaining('pixeldrain.com'), findsOneWidget);
+    expect(find.textContaining('pixeldrain.com'), findsNWidgets(2));
+    expect(t.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value, isFalse);
+    await t.ensureVisible(find.byType(CheckboxListTile));
+    await t.tap(find.byType(CheckboxListTile));
+    await t.pumpAndSettle();
     expect(find.textContaining('RJ01746673.rar'), findsOneWidget);
     expect(find.textContaining('337'), findsOneWidget);
     await t.ensureVisible(find.text('Unduh'));
     await t.tap(find.text('Unduh'));
     await t.pumpAndSettle();
     expect(queue.confirmed, [(work.id, 'RJ01746673.rar', pixeldrain, 337 * 1024 * 1024)]);
+    expect(queue.approved?.name, channel.name);
     await t.tap(find.byTooltip('Muat ulang'));
     await t.pump();
     String? copied;
