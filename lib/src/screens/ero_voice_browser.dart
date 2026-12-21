@@ -34,6 +34,40 @@ class EroVoicePicker extends StatefulWidget {
 
 class _EroVoicePickerState extends State<EroVoicePicker> {
   bool _busy = false;
+  int? _folderBytes;
+
+  Future<void> _folder() async {
+    final work = widget.work;
+    setState(() {
+      _busy = true;
+      _folderBytes = -1;
+    });
+    String? message;
+    try {
+      final added = await widget.queue.importEroVoiceFolder(
+        workId: work.id, workTitle: work.title,
+        progress: (n) {
+          if (mounted) setState(() => _folderBytes = n);
+        },
+      );
+      if (mounted && added != null) {
+        message = _text(context, '$added track baru. Lihat Resource Files. Duplikat dan ikon sistem dilewati.',
+            '$added new tracks. See Resource Files. Duplicates and system icons skipped.');
+      }
+    } catch (error) {
+      if (mounted) message = resourceFailure(context, error is PlatformException ? error.code : 'storage');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _folderBytes = null;
+        });
+      }
+    }
+    if (mounted && widget.work.id == work.id && message != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
 
   Future<void> _pick() async {
     setState(() => _busy = true);
@@ -96,15 +130,29 @@ class _EroVoicePickerState extends State<EroVoicePicker> {
   }
 
   @override
-  Widget build(BuildContext context) => OutlinedButton.icon(
-    onPressed: _busy ? null : _pick,
-    icon: const Icon(Icons.folder_open_outlined),
-    label: Text(
-      _busy
+  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    OutlinedButton.icon(
+      onPressed: _busy ? null : _pick,
+      icon: const Icon(Icons.file_open_outlined),
+      label: Text(_busy && _folderBytes == null
           ? _text(context, 'Memeriksa file…', 'Checking file…')
-          : _text(context, 'Pilih file hasil unduhan', 'Choose downloaded file'),
+          : _text(context, 'Pilih file hasil unduhan', 'Choose downloaded file')),
     ),
-  );
+    if (defaultTargetPlatform == TargetPlatform.android) ...[
+      OutlinedButton.icon(
+        onPressed: _busy ? null : _folder,
+        icon: const Icon(Icons.folder_open_outlined),
+        label: Text(_text(context, 'Pilih folder hasil ekstraksi', 'Choose extracted folder')),
+      ),
+      Text(_text(context, 'Salin audio, gambar, dan teks ke karya ini. Maks. 4 GiB, sisakan 256 MiB.',
+          'Copy audio, images and text to this work. Up to 4 GiB; leave 256 MiB free.'),
+          style: Theme.of(context).textTheme.bodySmall),
+      if ((_folderBytes ?? -1) >= 0) ...[
+        Text('${_text(context, "Menyalin", "Copying")} · ${formatBytes(_folderBytes!)}'),
+        TextButton(onPressed: widget.queue.cancelExtraction, child: Text(_text(context, 'Batal', 'Cancel'))),
+      ],
+    ],
+  ]);
 }
 
 class EroVoiceBrowser extends StatefulWidget {

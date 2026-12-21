@@ -2296,6 +2296,61 @@ void main() {
     expect(find.text('Tersedia offline'), findsOneWidget);
   });
 
+  testWidgets('EroVoice Resource Files expands offline tracks and separate image and text bonuses', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    a.tracks = () async => [];
+    final queue = _Queue();
+    final player = _Playback();
+    final routes = _PreviewRoutes();
+    final text = File('${dir.path}/scenario.txt');
+    final image = File('${dir.path}/art.png');
+    await t.runAsync(() async {
+      await text.writeAsString('Scene one');
+      await image.writeAsBytes(base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='));
+    });
+    for (final entry in {'Main/01.mp3': '/disk/01.mp3', 'Bonus/scenario.txt': text.path, 'Bonus/art.png': image.path}.entries) {
+      final hash = 'ero_voice:import:${queue.tasks.length}';
+      queue.paths[hash] = entry.value;
+      queue.tasks.add(DownloadTask(
+        id: hash, workId: work.id, workTitle: work.title, fileName: 'EroVoice/${entry.key.split('/').last}',
+        hash: hash, downloadUrl: '', resourcePath: 'Album/${entry.key}', createdAt: DateTime(2026),
+        status: DownloadStatus.completed,
+      ));
+    }
+    await show(t, work, playback: player, queue: queue, routes: routes, history: UnifiedSourceKind.eroVoice);
+    expect(find.text('Pilih folder hasil ekstraksi'), findsOneWidget);
+    expect(find.text('Main'), findsNothing);
+    for (final folder in ['Album', 'Main']) {
+      await t.tap(find.text(folder));
+      await t.pumpAndSettle();
+    }
+    expect(find.text('scenario.txt'), findsNothing);
+    await t.tap(find.byTooltip('Putar file lokal 01.mp3'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.url, 'file:///disk/01.mp3');
+    expect(player.currentTrack?.hash, 'ero_voice:import:0');
+    expect(player.currentTrack?.workId, work.id);
+    await t.tap(find.text('Main'));
+    await t.pumpAndSettle();
+    expect(find.text('01.mp3'), findsNothing);
+    await t.tap(find.text('Bonus'));
+    await t.pumpAndSettle();
+    for (final name in ['art.png', 'scenario.txt']) {
+      final button = find.descendant(of: find.widgetWithText(Card, name), matching: find.byType(IconButton));
+      final open = t.widget<IconButton>(button).onPressed!;
+      await t.runAsync(() async {
+        routes.nextDialog = Completer<void>();
+        open();
+        await routes.nextDialog!.future.timeout(const Duration(seconds: 5));
+      });
+      await t.pumpAndSettle();
+      expect(name == 'art.png' ? find.byType(InteractiveViewer) : find.text('Scene one'), findsOneWidget);
+      await t.tap(find.byType(CloseButton));
+      await t.pumpAndSettle();
+    }
+  });
+
   testWidgets('EroVoice manual view keeps local Mark and ignores late files after Automatic', (
     t,
   ) async {

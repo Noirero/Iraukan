@@ -13,6 +13,8 @@ class DownloadTask extends Equatable {
   final int workId;
   final String workTitle;
   final String fileName;
+  // For display only. Archive/provider names never select a filesystem path.
+  final String? resourcePath;
   final String downloadUrl;
   bool get fromBrowser => hash?.startsWith('ero_voice:browser:') == true;
   bool get canExtract => status == DownloadStatus.completed &&
@@ -37,6 +39,7 @@ class DownloadTask extends Equatable {
     required this.workId,
     required this.workTitle,
     required this.fileName,
+    this.resourcePath,
     required this.downloadUrl,
     this.hash,
     this.totalBytes,
@@ -72,6 +75,7 @@ class DownloadTask extends Equatable {
     int? workId,
     String? workTitle,
     String? fileName,
+    String? resourcePath,
     String? downloadUrl,
     String? hash,
     int? totalBytes,
@@ -89,6 +93,7 @@ class DownloadTask extends Equatable {
       workId: workId ?? this.workId,
       workTitle: workTitle ?? this.workTitle,
       fileName: fileName ?? this.fileName,
+      resourcePath: resourcePath ?? this.resourcePath,
       downloadUrl: downloadUrl ?? this.downloadUrl,
       hash: hash ?? this.hash,
       totalBytes: totalBytes ?? this.totalBytes,
@@ -110,6 +115,7 @@ class DownloadTask extends Equatable {
       'workId': workId,
       'workTitle': workTitle,
       'fileName': fileName,
+      if (resourcePath != null) 'resourcePath': resourcePath,
       // Host links may grant access via the path as well as the query.
       'downloadUrl': fromBrowser ? '' : downloadUrl,
       'hash': hash,
@@ -133,6 +139,7 @@ class DownloadTask extends Equatable {
       workId: workId,
       workTitle: json['workTitle'] as String,
       fileName: fileName,
+      resourcePath: json['resourcePath'] is String ? json['resourcePath'] : null,
       downloadUrl: hash?.startsWith('ero_voice:browser:') == true ? '' : json['downloadUrl'] as String,
       hash: hash,
       totalBytes: json['totalBytes'] as int?,
@@ -158,6 +165,7 @@ class DownloadTask extends Equatable {
         workId,
         workTitle,
         fileName,
+        resourcePath,
         downloadUrl,
         hash,
         totalBytes,

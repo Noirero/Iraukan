@@ -852,7 +852,7 @@ class DownloadService {
         final added = await extractAudio(task, (bytes) => job.value = (state: 'running', value: bytes));
         job.value = (state: 'done', value: added);
       } catch (e) {
-        job.value = (state: e is PlatformException ? e.code : 'invalid', value: 0);
+        job.value = (state: e is PlatformException ? e.code : e is FileSystemException ? 'storage' : 'invalid', value: 0);
       }
     });
   }
@@ -867,45 +867,81 @@ class DownloadService {
     }
   }
 
+  Future<int?> importEroVoiceFolder({
+    required int workId,
+    required String workTitle,
+    required void Function(int) progress,
+  }) {
+    // Don't launch a picker after the user has left the requesting screen.
+    if (_extracting || _archives.values.any((job) => job.value.state == 'queued')) {
+      return Future.error(PlatformException(code: 'busy'));
+    }
+    final result = _unpacking.then((_) => _stageResources(workId, workTitle, progress));
+    // Failure is reported to the picker, not to subsequent archive jobs.
+    _unpacking = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   Future<int> extractAudio(DownloadTask archive, void Function(int) progress) async {
-    if (_extracting) throw PlatformException(code: 'busy');
     if (!archive.canExtract || !_tasks.contains(archive)) throw const FormatException();
+    return (await _stageResources(archive.workId, archive.workTitle, progress, archive: archive))!;
+  }
+
+  Future<int?> _stageResources(int workId, String workTitle, void Function(int) progress, {
+    DownloadTask? archive,
+  }) async {
+    if (_extracting) throw PlatformException(code: 'busy');
     _extracting = true;
     _cancelExtraction = false;
     Directory? scratch;
     void check() {
-      if (_cancelExtraction || _isDisposing || !_tasks.contains(archive)) {
+      if (_cancelExtraction || _isDisposing || (archive != null && !_tasks.contains(archive))) {
         throw PlatformException(code: 'cancelled');
       }
     }
     try {
-      final source = await getDownloadedFilePath(archive.workId, archive.hash);
-      if (source == null) throw const FormatException();
-      final root = await _getWorkDownloadDirectory(archive.workId);
+      check();
+      final source = archive == null ? null : await getDownloadedFilePath(workId, archive.hash);
+      if (archive != null && source == null) throw PlatformException(code: 'storage');
+      final root = await _getWorkDownloadDirectory(workId);
       final folder = Directory(p.join(root, 'EroVoice'));
       await folder.create(recursive: true);
-      if (await FileSystemEntity.isLink(folder.path)) throw const FormatException();
+      if (await FileSystemEntity.isLink(folder.path)) throw PlatformException(code: 'unsafe');
       scratch = await folder.createTemp('.unpack-');
       downloadTools.setMethodCallHandler((call) async {
         if (call.method == 'progress') progress(call.arguments as int);
       });
       check();
-      final files = await downloadTools.invokeMapMethod<String, String>('extract', {
-        'source': source, 'temp': scratch.path,
-      });
+      final files = await downloadTools.invokeMapMethod<String, String>(
+        archive == null ? 'pickFolder' : 'extract', {if (source != null) 'source': source, 'temp': scratch.path},
+      );
       check();
-      if (files == null || files.isEmpty) throw const FormatException();
+      if (archive == null && files == null) return null;
+      if (files == null || files.isEmpty || files.length > 4096) throw const FormatException();
       final pending = <DownloadTask, File>{};
+      final restoredPaths = <DownloadTask, String>{};
       final known = <String>{};
-      for (final entry in files.entries) {
+      var audioFound = false;
+      // Preserve the first archive member's identity on duplicate content.
+      final entries = files.entries.toList();
+      if (archive == null) entries.sort((a, b) => a.value.compareTo(b.value));
+      for (final entry in entries) {
         check();
         if (!RegExp(r'^\d+\.downloading$').hasMatch(entry.key) ||
-            !EroVoiceFile.supportedName(entry.value) ||
-            !EroVoiceFile.audio.contains(EroVoiceFile.extension(entry.value))) {
-          throw const FormatException();
+            !EroVoiceFile.resource(entry.value)) {
+          throw PlatformException(code: 'unsafe');
         }
+        final name = entry.value.split('/').last;
+        final audio = EroVoiceFile.audio.contains(EroVoiceFile.extension(name));
         final file = File(p.join(scratch.path, entry.key));
-        if (!await EroVoiceFile.valid(file, entry.value, incoming: true)) throw const FormatException();
+        if (await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file) {
+          throw PlatformException(code: 'unsafe');
+        }
+        if (!await EroVoiceFile.valid(file, name, incoming: true, localResource: true)) {
+          if (!audio) continue; // A non-previewable bonus cannot invalidate the tracks.
+          throw PlatformException(code: 'audio');
+        }
+        if (audio) audioFound = true;
         final size = await file.length();
         final digest = await sha256.bind(file.openRead().map((chunk) {
           check();
@@ -916,30 +952,33 @@ class DownloadService {
         final hash = 'ero_voice:import:$key';
         var duplicate = false;
         for (final task in tasks) {
-          if (task.workId != archive.workId || !_eroVoice(task.hash) ||
+          if (task.workId != workId || !_eroVoice(task.hash) ||
               task.totalBytes != size || task.status != DownloadStatus.completed) {
             continue;
           }
+          if (task.hash != hash && task.hash!.startsWith('ero_voice:import:')) continue;
           final local = await getDownloadedFilePath(task.workId, task.hash);
-          if (local != null && (task.hash == hash || !task.hash!.startsWith('ero_voice:import:')) &&
-              await sha256.bind(File(local).openRead().map((chunk) {
+          if (local != null && await sha256.bind(File(local).openRead().map((chunk) {
                 check();
                 return chunk;
               })).first == digest) {
             duplicate = true;
+            if (task.hash == hash && task.resourcePath == null) restoredPaths[task] = entry.value;
             break;
           }
         }
         if (duplicate) continue;
-        final path = _eroPath(key, entry.value);
+        final path = _eroPath(key, name.replaceAll(RegExp(r'[?&#=]'), '_'));
         pending[DownloadTask(
-          id: DownloadTask.createId(workId: archive.workId, hash: hash, fileName: path),
-          workId: archive.workId, workTitle: archive.workTitle, fileName: path,
+          id: DownloadTask.createId(workId: workId, hash: hash, fileName: path),
+          workId: workId, workTitle: workTitle, fileName: path, resourcePath: entry.value,
           hash: hash, downloadUrl: '', totalBytes: size, downloadedBytes: size,
           createdAt: DateTime.now(), completedAt: DateTime.now(), status: DownloadStatus.completed,
         )] = file;
       }
       check();
+      if (!audioFound) throw PlatformException(code: 'empty');
+      if (restoredPaths.keys.any((t) => !_tasks.contains(t))) throw PlatformException(code: 'cancelled');
       // Publish only after every member passed. Never replace an existing file.
       final published = <File>[];
       try {
@@ -959,10 +998,15 @@ class DownloadService {
         }
         rethrow;
       }
+      for (final entry in restoredPaths.entries) {
+        final index = _tasks.indexOf(entry.key);
+        _tasks[index] = _tasks[index].copyWith(resourcePath: entry.value);
+      }
       _tasks.addAll(pending.keys);
       _emitTasks();
-      await _saveTasks();
-      return pending.length;
+      // Don't offer to delete the original if the offline index didn't persist.
+      await _saveTasks(requireSuccess: true);
+      return pending.keys.where((t) => EroVoiceFile.audio.contains(EroVoiceFile.extension(t.fileName))).length;
     } finally {
       downloadTools.setMethodCallHandler(null);
       _extracting = false;
@@ -1883,7 +1927,8 @@ class DownloadService {
     final expected = task.totalBytes ?? task.downloadedBytes;
     if (expected > 0 && stat.size != expected) return false;
     return !_eroVoice(task.hash) ||
-        await EroVoiceFile.valid(file, task.fileName, expectedBytes: task.totalBytes);
+        await EroVoiceFile.valid(file, task.fileName, expectedBytes: task.totalBytes,
+            localResource: task.resourcePath != null && task.hash!.startsWith('ero_voice:import:'));
   }
 
   void _updateTask(DownloadTask updatedTask, {bool immediate = false}) {
@@ -2574,13 +2619,15 @@ class DownloadService {
     _tasksController.add(List<DownloadTask>.from(_tasks));
   }
 
-  Future<void> _saveTasks() async {
+  Future<void> _saveTasks({bool requireSuccess = false}) async {
     try {
       final prefs = await StorageService.getPrefs();
       final tasksJson = jsonEncode(_tasks.map((t) => t.toJson()).toList());
-      await prefs.setString(_tasksKey, tasksJson);
+      final saved = await prefs.setString(_tasksKey, tasksJson);
+      if (!saved && requireSuccess) throw PlatformException(code: 'storage');
     } catch (e) {
       _log.error('保存下载任务失败: ${e.runtimeType}', tag: 'Download');
+      if (requireSuccess) throw PlatformException(code: 'storage');
     }
   }
 

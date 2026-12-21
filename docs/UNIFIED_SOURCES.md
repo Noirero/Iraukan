@@ -69,10 +69,25 @@ identity. Limits per operation: 3 nested archives below the root, 4,096
 entries, 512 audio files, 4 GiB expanded, 256 MiB free reserve. Encrypted
 members, links, traversal and invalid audio fail the operation. Only after
 success can the user remove the Downloads copy; the picked source stays put.
-Single-volume RAR4 and CRC-bearing RAR5 are enabled. Stored PCM fixtures
-cover both, not all codecs or solid variants. Multi-volume files and RAR5
-members without a data CRC are unsupported. Stored RAR5 CRC is checked
-separately because the decoder can return EOF without verifying it.
+
+Single-volume fixtures cover stored RAR4/5, compressed and solid RAR5,
+including a Quick Open and recovery record trailer. libarchive 3.8.1
+fails on the recovery service record after decoding all files. Only a
+recognized trailing RR (optionally preceded by QO) and end marker with
+verified header CRCs can terminate the read early. Recovery data is not
+used for repair. All published RAR5 members require independent data CRC
+checks, including stored entries where the decoder can return EOF without
+checking. Multi-volume archives, solid RAR4, RAR5 dictionaries above
+64 MiB and audio with only a BLAKE2sp checksum are not supported.
+
+Alternatively, **Choose extracted folder** reads a selected Android
+document tree once. No write or persistent grant is requested. Both paths
+keep relative folder names for display in Resource Files, separate from
+generated disk names. Existing imported tracks regain their folder on
+re-extraction without changing their content key or playback progress.
+The tree previews local JPEG/PNG/WebP/GIF/BMP (up to 16 MiB) and UTF-8
+TXT/MD/SRT/VTT/LRC (up to 2 MiB). Unsupported bonuses, system icons and
+`desktop.ini` are skipped. Original files stay in place.
 
 The isolated Android link browser has an optional **User Scripts** menu.
 Create a script, paste shared code or a link, pick a `.user.js` file, or

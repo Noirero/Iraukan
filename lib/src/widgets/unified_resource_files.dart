@@ -219,6 +219,8 @@ class UnifiedFiles {
     final native = source.source == UnifiedSourceKind.asmrOne;
     final keys = {for (final item in downloads.values) item.hash: item.taskHash};
     final listed = keys.values.toSet();
+    final folders = <String, List<dynamic>>{};
+    final leaves = rows.whereType<Map>().toList();
     for (final task in queue.tasks) {
       final key = task.hash;
       if (task.workId != work.id ||
@@ -227,23 +229,42 @@ class UnifiedFiles {
           listed.contains(key)) {
         continue;
       }
-      final name = task.fromBrowser || key.startsWith('ero_voice:import:')
+      final resource = task.resourcePath;
+      final parts = source.source == UnifiedSourceKind.eroVoice && key.startsWith('ero_voice:import:') &&
+          resource != null && EroVoiceFile.resource(resource) ? resource.split('/') : null;
+      final name = parts != null ? parts.last : task.fromBrowser || key.startsWith('ero_voice:import:')
           ? task.fileName.split('/').last.replaceFirst(RegExp(r'^[0-9a-f]{16}-'), '')
           : native
           ? task.fileName
           : Uri.tryParse(task.downloadUrl)?.pathSegments.lastOrNull ?? task.fileName.split('/').last;
       if (native && !FileTreeUtils.isAudio({'title': name})) continue;
-      rows.add({
+      var parent = rows;
+      if (parts != null) {
+        var prefix = '';
+        for (final segment in parts.take(parts.length - 1)) {
+          prefix = '$prefix/$segment';
+          parent = folders.putIfAbsent(prefix, () {
+            final children = <dynamic>[];
+            parent.add({'title': segment, 'type': 'folder', 'children': children, 'localOnly': true});
+            return children;
+          });
+        }
+      }
+      final ext = EroVoiceFile.extension(name);
+      final leaf = {
         'title': name,
         'hash': key,
-        'type': native || EroVoiceFile.audio.contains(EroVoiceFile.extension(name)) ? 'audio' : 'archive',
+        'type': native || EroVoiceFile.audio.contains(ext) ? 'audio'
+            : EroVoiceFile.images.contains(ext) ? 'image' : EroVoiceFile.texts.contains(ext) ? 'text' : 'archive',
         'localOnly': true,
-      });
+      };
+      parent.add(leaf);
+      leaves.add(leaf);
       keys[key] = key;
     }
     final tracks = <AudioTrack>[];
     final indices = Map<Map, int>.identity();
-    for (final file in rows.whereType<Map>()) {
+    for (final file in leaves) {
       final key = keys[file['hash']];
       final path = offline[key];
       if (key == null ||
@@ -622,6 +643,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                 return ExpansionTile(
                   key: ObjectKey(file),
                   tilePadding: EdgeInsets.zero,
+                  childrenPadding: file['localOnly'] == true ? const EdgeInsetsDirectional.only(start: 4) : null,
                   leading: const Icon(Icons.folder_outlined),
                   title: Text(
                     name.isEmpty ? _textFor('Folder tanpa nama', 'Unnamed folder') : name,
@@ -853,10 +875,13 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
         bytes.add(block);
       }
       if (!mounted || bytes.isEmpty) throw const FormatException();
+      final picture = image ? MemoryImage(bytes.takeBytes()) : null;
       final content = image
           ? InteractiveViewer(
-              child: Image.memory(
-                bytes.takeBytes(),
+              child: Image(
+                image: file['localOnly'] == true
+                    ? ResizeImage(picture!, width: 1600, height: 1600, policy: ResizeImagePolicy.fit)
+                    : picture!,
                 fit: BoxFit.contain,
                 errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined),
               ),

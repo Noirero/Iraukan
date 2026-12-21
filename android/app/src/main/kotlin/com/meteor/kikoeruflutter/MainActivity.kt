@@ -21,13 +21,14 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var subtitleDirectoryPicker: SubtitleDirectoryPicker? = null
     private var documentExporter: DocumentExporter? = null
     private var vpn: VpnBridge? = null
+    private var downloadTools: DownloadTools? = null
     private val screenAwakeChannelName = "com.meteor.kikoeruflutter/screen_awake"
     private val systemProxyChannelName = "com.meteor.kikoeruflutter/system_proxy"
     private val aiBenchmarkChannelName = "com.meteor.kikoeruflutter/ai_benchmark"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        DownloadTools.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        downloadTools = DownloadTools.register(this, flutterEngine.dartExecutor.binaryMessenger)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "hiraukan/download-page",
             DownloadPage.Factory(flutterEngine.dartExecutor.binaryMessenger)
@@ -94,6 +95,8 @@ class MainActivity : AudioServiceFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        downloadTools?.detachActivity()
+        downloadTools = null
         vpn?.dispose()
         vpn = null
         documentExporter?.dispose()
@@ -201,6 +204,7 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (downloadTools?.handleActivityResult(requestCode, resultCode, data) == true) return
         if (vpn?.handleActivityResult(requestCode, resultCode, data) == true) return
         if (subtitleDirectoryPicker?.handleActivityResult(requestCode, resultCode, data) == true) {
             return

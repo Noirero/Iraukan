@@ -9,9 +9,34 @@ String _t(BuildContext context, String id, String en) =>
 
 String archiveNotice(BuildContext context) => _t(
   context,
-  'ZIP/RAR diekstrak otomatis. Perlu ruang tambahan hingga 4 GiB, sisa minimum 256 MiB. Arsip tetap disimpan.',
-  'ZIP/RAR audio is extracted automatically. Allow up to 4 GiB extra, leaving 256 MiB free. The archive is kept.',
+  'ZIP/RAR diekstrak otomatis. Perlu ruang tambahan hingga 4 GiB, sisa minimum 256 MiB. Arsip tetap disimpan. Ikon sistem dan desktop.ini dilewati.',
+  'ZIP/RAR resources are extracted automatically. Allow up to 4 GiB extra, leaving 256 MiB free. The archive is kept. System icons and desktop.ini are skipped.',
 );
+
+String resourceFailure(BuildContext context, String state) {
+  String t(String id, String en) => _t(context, id, en);
+  return switch (state) {
+    'cancelled' => t('Dibatalkan.', 'Cancelled.'),
+    'password' => t('Arsip berpassword belum didukung.', 'Password-protected archives are not supported yet.'),
+    'volume' => t('Arsip multi-volume belum didukung.', 'Multi-volume archives are not supported.'),
+    'checksum' => t('RAR5 tanpa CRC belum didukung. Pilih folder hasil ekstraksi.',
+        'RAR5 without CRC is not supported. Choose the extracted folder.'),
+    'crc' => t('Pemeriksaan integritas arsip gagal (CRC atau checksum).', 'Archive integrity check failed (CRC or checksum).'),
+    'compression' => t('Varian kompresi ini belum didukung. Pilih folder hasil ekstraksi.',
+        'Unsupported compression variant. Choose the extracted folder.'),
+    'truncated' => t('Data arsip tidak lengkap.', 'The archive is incomplete.'),
+    'unsafe' => t('Nama file, jalur, atau tautan tidak aman.', 'Unsafe file name, path or link.'),
+    'audio' => t('Ada track yang tidak dapat dibaca sebagai audio.', 'A track could not be decoded as audio.'),
+    'limit' => t('Jumlah, ukuran, atau kedalaman file melebihi batas.', 'File count, size or nesting limit exceeded.'),
+    'space' => t('Ruang kurang. Sisakan 256 MiB setelah ekstraksi.', 'Not enough space. Leave 256 MiB free after extraction.'),
+    'storage' => t('Periksa akses dan ruang folder unduhan.', 'Check download folder access and space.'),
+    'folder' => t('Folder tidak dapat dibaca. Pilih lagi.', 'Cannot read the folder. Choose it again.'),
+    'empty' => t('Tidak ada audio yang didukung.', 'No supported audio found.'),
+    'busy' => t('Tunggu proses sebelumnya selesai.', 'Wait for the previous operation to finish.'),
+    _ => t('Format arsip tidak dapat dibaca. Pilih folder hasil ekstraksi.',
+        'Cannot read this archive format. Choose the extracted folder.'),
+  };
+}
 
 class ArchiveAction extends StatelessWidget {
   const ArchiveAction(this.queue, this.task, {super.key});
@@ -93,15 +118,7 @@ class ArchiveAction extends StatelessWidget {
                 child: Text(t('Hapus arsip asli', 'Delete original archive'))),
           ]);
         }
-        final message = switch (state) {
-          'cancelled' => t('Ekstraksi dibatalkan.', 'Extraction cancelled.'),
-          'password' => t('Arsip berpassword belum didukung.', 'Password-protected archives are not supported yet.'),
-          'volume' => t('Arsip multi-volume belum didukung.', 'Multi-volume archives are not supported.'),
-          'checksum' => t('RAR5 tanpa CRC belum didukung.', 'RAR5 without CRC is not supported.'),
-          'limit' || 'space' => t('Batas arsip atau ruang aman terlampaui.', 'Archive or safe storage limit exceeded.'),
-          'empty' => t('Tidak ada audio yang didukung.', 'No supported audio found.'),
-          _ => t('Arsip rusak, tidak aman, atau audio tidak valid.', 'Corrupt or unsafe archive, or invalid audio.'),
-        };
+        final message = resourceFailure(context, state);
         return Column(mainAxisSize: MainAxisSize.min, children: [
           Text('$message ${t("Arsip tetap disimpan.", "The archive is kept.")}'),
           retry,

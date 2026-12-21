@@ -9,6 +9,19 @@ import 'package:crypto/crypto.dart';
 class EroVoiceFile {
   static const audio = {'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'opus'};
   static const archives = {'zip', 'rar', '7z'};
+  static const images = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'};
+  static const texts = {'txt', 'md', 'lrc', 'srt', 'vtt'};
+
+  static bool resource(String path) {
+    if (path.length > 1024 || RegExp(r'[\\:\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]').hasMatch(path)) {
+      return false;
+    }
+    final parts = path.split('/');
+    if (parts.length > 32 || parts.any((s) => s.trim().isEmpty || s == '.' || s == '..')) return false;
+    final ext = extension(parts.last);
+    return parts.last.contains('.') && (audio.contains(ext) || images.contains(ext) || texts.contains(ext));
+  }
+
   static bool accountHost(String host) =>
       RegExp(r'(^|\.)asmr(\.one|-[123]00\.com)$').hasMatch(host);
 
@@ -54,15 +67,38 @@ class EroVoiceFile {
 
   // File hosts sometimes serve a login page or playlist as octet-stream.
   // Check the format on disk, including restored tasks, before offering Play.
-  static Future<bool> valid(File file, String name, {int? expectedBytes, bool incoming = false}) async {
+  static Future<bool> valid(File file, String name, {
+    int? expectedBytes, bool incoming = false, bool localResource = false,
+  }) async {
     try {
       final handle = await file.open();
       try {
         final length = await handle.length();
         if (expectedBytes != null && expectedBytes > 0 && length != expectedBytes) return false;
         var bytes = await handle.read(512);
+        final ext = extension(name);
+        if (localResource && texts.contains(ext)) {
+          if (length == 0 || length > 2 * 1024 * 1024 || bytes.contains(0)) return false;
+          try {
+            if (incoming) utf8.decode(await file.readAsBytes());
+            return true;
+          } on FormatException {
+            return false;
+          }
+        }
         if (bytes.length < 12) return false;
         final header = latin1.decode(bytes);
+        if (localResource && images.contains(ext)) {
+          if (length > 16 * 1024 * 1024) return false;
+          return switch (ext) {
+            'png' => header.startsWith('\x89PNG\r\n\x1a\n') && header.startsWith('IHDR', 12),
+            'jpg' || 'jpeg' => header.startsWith('\xff\xd8\xff'),
+            'gif' => header.startsWith('GIF87a') || header.startsWith('GIF89a'),
+            'bmp' => header.startsWith('BM'),
+            'webp' => header.startsWith('RIFF') && header.startsWith('WEBP', 8),
+            _ => false,
+          };
+        }
         if (incoming && extension(name) == 'zip') {
           // A local header alone also matches truncated transfers. Require
           // the central directory and its end record without inflating data.
@@ -90,7 +126,13 @@ class EroVoiceFile {
           }
           final size = bytes.sublist(6, 10).fold<int>(0, (n, b) => (n << 7) | b);
           await handle.setPosition(10 + size + (bytes[3] == 4 && bytes[5] & 16 != 0 ? 10 : 0));
-          bytes = await handle.read(128);
+          // Some encoders leave zero padding *outside* the declared tag.
+          // Only tolerate that after native decoding confirmed an audio track.
+          bytes = await handle.read(localResource ? 65536 : 128);
+          if (localResource) {
+            final frame = bytes.indexWhere((b) => b != 0);
+            if (frame > 0) bytes = Uint8List.sublistView(bytes, frame);
+          }
         }
         return switch (extension(name)) {
           'zip' => header.startsWith('PK\x03\x04') && length >= 30,

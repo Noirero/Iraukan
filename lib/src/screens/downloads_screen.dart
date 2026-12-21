@@ -276,8 +276,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               onChanged: (_) => _toggleTaskSelection(task.id),
             )
           : _buildStatusIcon(task.status),
-      title: Text(task.fromBrowser ? task.fileName.replaceFirst(RegExp(r'^EroVoice/[a-f0-9]{16}-'), '') : task.fileName,
-          maxLines: task.fromBrowser ? 3 : 1, overflow: TextOverflow.ellipsis),
+      title: Text(task.resourcePath ??
+          (task.fromBrowser ? task.fileName.replaceFirst(RegExp(r'^EroVoice/[a-f0-9]{16}-'), '') : task.fileName),
+          maxLines: task.fromBrowser || task.resourcePath != null ? 3 : 1, overflow: TextOverflow.ellipsis),
       onTap: _isSelectionMode ? () => _toggleTaskSelection(task.id) : null,
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

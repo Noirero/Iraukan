@@ -490,7 +490,8 @@ void main() {
       return {'1.downloading':'track.mp3', '2.downloading':'copy.mp3'};
     });
     addTearDown(() => messenger.setMockMethodCallHandler(downloadTools, null));
-    await expectLater(service.extractAudio(archive, (_) {}), throwsFormatException);
+    await expectLater(service.extractAudio(archive, (_) {}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'invalid audio', 'audio')));
     expect(service.tasks, [archive]);
     bad = false;
     expect(await service.extractAudio(archive, (_) {}), 1);
@@ -501,6 +502,75 @@ void main() {
     service = DownloadService.resetForTesting(network);
     await service.initialize();
     expect(await service.getDownloadedFilePath(42, service.tasks.single.hash), endsWith('track.mp3'));
+    expect(network.requests, isEmpty);
+  });
+
+  test('Picked tree stages all tracks, keeps bonus folders, rejects escapes and survives restart offline', () async {
+    await restore([]);
+    const prefix = '作品/RJ01754181-EroVoice.us';
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var cancel = true, unsafe = true;
+    messenger.setMockMethodCallHandler(downloadTools, (call) async {
+      expect(call.method, 'pickFolder');
+      if (cancel) return null;
+      final dir = call.arguments['temp'];
+      final result = <String, String>{};
+      Future<void> add(String path, List<int> bytes) async {
+        final key = '${result.length + 1}.downloading';
+        await File('$dir/$key').writeAsBytes(bytes);
+        result[key] = path;
+      }
+      for (var i = 9; i > 0; i--) {
+        await add('$prefix/Audio/0$i.mp3', [
+          ...utf8.encode('ID3'), 4, 0, 0, 0, 0, 0, 0, ...List.filled(128, 0), ..._mp3, i,
+        ]);
+      }
+      await add('$prefix/Bonus/scenario.txt', utf8.encode('Bonus'));
+      await add('$prefix/Bonus/art.png', base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='));
+      await add(unsafe ? '../escape.txt' : '$prefix/Bonus/broken.jpg', [1, 2, 3]);
+      return result;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(downloadTools, null));
+    Future<int?> pick() => service.importEroVoiceFolder(workId: 1754181, workTitle: 'Album', progress: (_) {});
+    expect(await pick(), isNull);
+    cancel = false;
+    await expectLater(pick(), throwsA(isA<PlatformException>().having((e) => e.code, 'path', 'unsafe')));
+    expect(service.tasks, isEmpty);
+    unsafe = false;
+    expect(await pick(), 9);
+    expect(await pick(), 0);
+    final saved = service.tasks.map((t) => t.hash).toList();
+    await service.dispose();
+    service = DownloadService.resetForTesting(network);
+    await service.initialize();
+    expect(service.tasks.map((t) => t.hash), saved);
+    expect(saved, hasLength(11));
+    final disk = <String, String>{};
+    for (final task in service.tasks) {
+      expect(task.resourcePath, startsWith('$prefix/'));
+      final path = await service.getDownloadedFilePath(task.workId, task.hash);
+      expect(path, isNot(contains('作品')));
+      disk[task.hash!] = path!;
+    }
+    final restored = UnifiedFiles(
+      const ResolvedSourceTracks(
+        source: UnifiedSourceRef(source: UnifiedSourceKind.eroVoice, localId: '1754181',
+          detailUrl: 'https://e.erovoice.us/album'),
+        files: [], usedFallback: false,
+      ), const Work(id: 1754181, title: 'Album'), service, null, offline: disk,
+    ).localAudio();
+    final groups = restored.files.single['children'].single['children'] as List;
+    expect(groups.map((f) => f['title']), ['Audio', 'Bonus']);
+    expect(groups[1]['children'].map((f) => f['type']), ['image', 'text']);
+    expect(restored.tracks, hasLength(9));
+    for (var i = 0; i < 9; i++) {
+      final leaf = groups.first['children'][i];
+      expect(restored.trackIndices[leaf], i);
+      expect(restored.tracks[i].hash, leaf['hash']);
+      expect(restored.tracks[i].title, '0${i + 1}.mp3');
+      expect(restored.tracks[i].url, startsWith('file:'));
+    }
     expect(network.requests, isEmpty);
   });
 
