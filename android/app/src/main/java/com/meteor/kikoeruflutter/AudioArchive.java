@@ -15,6 +15,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.ArrayDeque;
@@ -27,6 +29,7 @@ import java.util.zip.CRC32;
 
 import me.zhanghai.android.libarchive.Archive;
 import me.zhanghai.android.libarchive.ArchiveEntry;
+import me.zhanghai.android.libarchive.ArchiveException;
 
 /** Never extract to archive paths. Even a nested archive gets only a
  * generated temporary file. Charge every expanded byte to the same budget. */
@@ -51,19 +54,29 @@ final class AudioArchive {
 
     static String reason(Throwable e) {
         if (e instanceof java.io.EOFException) return "truncated";
+        if (e instanceof CharacterCodingException) return "encoding";
+        if (e instanceof LinkageError) return "decoder";
         String text = String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT);
-        if (text.contains("password") || text.contains("passphrase") || text.contains("encrypt")) return "password";
+        if (text.contains("pathname cannot be converted")) return "encoding";
+        if (text.contains("truncated") || text.contains("failed to read full header")) return "truncated";
+        if (text.contains("multi-volume")) return "volume";
         if (text.contains("no space") || text.contains("enospc")) return "space";
+        if (e instanceof java.io.FileNotFoundException || e instanceof SecurityException) return "storage";
+        if (text.contains("password") || text.contains("passphrase") || text.contains("encrypt")) return "password";
         if (text.equals("checksum")) return "checksum";
         if (text.contains("crc") || text.contains("checksum")) return "crc";
+        if (text.contains("rar solid archive support unavailable")) return "rar4solid";
+        if (text.contains("declared dictionary size is not supported")) return "dictionary";
         if (text.contains("unsupported") || text.contains("not supported") || text.contains("unavailable")
-                || text.contains("solid") || text.contains("compression method")) return "compression";
-        return text.matches("cancelled|unsafe|limit|space|audio|empty|volume|compression|truncated|folder")
-                ? text : "invalid";
+                || text.contains("solid") || text.contains("compression method")
+                || text.contains("no support for rar vm")) return "compression";
+        if (text.matches("cancelled|unsafe|limit|space|audio|empty|volume|compression|truncated|folder|locked|storage"))
+            return text;
+        return e instanceof ArchiveException ? "decode" : "invalid";
     }
 
     Map<String, String> extract(File source) throws IOException {
-        if (!temp.isDirectory() || !source.isFile()) throw new IOException();
+        if (!temp.isDirectory() || !source.isFile()) throw new IOException("storage");
         read(source, source.getName(), "", 0);
         if (audioCount == 0) throw new IOException("empty");
         return files;
@@ -109,13 +122,18 @@ final class AudioArchive {
         if (depth > 3) throw new IOException("limit");
         boolean zip = name.toLowerCase(Locale.ROOT).endsWith(".zip");
         RarIndex checks = zip ? null : rarChecks(file);
+        boolean rar4 = !zip && checks.rar4;
         long reader = Archive.readNew();
         try {
             Archive.readSupportFilterNone(reader);
             if (zip) {
                 Archive.readSupportFormatZipSeekable(reader);
-            } else {
+            } else if (rar4) {
+                // WinRAR dual names decode through UTF-16BE. Request UTF-8
+                // bytes on this reader rather than the device's locale.
+                Archive.setCharset(reader, "UTF-8".getBytes(StandardCharsets.US_ASCII));
                 Archive.readSupportFormatRar(reader);
+            } else {
                 Archive.readSupportFormatRar5(reader);
             }
             Archive.readOpenFileName(reader, file.getAbsolutePath().getBytes(StandardCharsets.UTF_8), 65536);
@@ -123,12 +141,19 @@ final class AudioArchive {
             // 3.8.1 fails reading RR's service-only extra field even after
             // every file was decoded. Stop only at a verified QO/RR trailer.
             while (checks == null || !checks.recovery || !checks.crcs.isEmpty()) {
-                long entry = Archive.readNextHeader(reader);
+                long entry;
+                try {
+                    entry = Archive.readNextHeader(reader);
+                } catch (ArchiveException e) {
+                    // RAR5 can flag encryption and fail before returning an entry.
+                    if (Archive.readHasEncryptedEntries(reader) > 0) throw new IOException("password", e);
+                    throw e;
+                }
                 if (entry == 0) break;
                 if (++count > 4096) throw new IOException("limit");
                 if (ArchiveEntry.isEncrypted(entry) || Archive.readHasEncryptedEntries(reader) > 0)
                     throw new IOException("password");
-                String member = safePath(ArchiveEntry.pathnameUtf8(entry));
+                String member = safePath(rar4 ? rar4Path(entry) : ArchiveEntry.pathnameUtf8(entry));
                 if (ArchiveEntry.symlink(entry) != null || ArchiveEntry.hardlink(entry) != null)
                     throw new IOException("unsafe");
                 int type = ArchiveEntry.filetype(entry);
@@ -191,6 +216,13 @@ final class AudioArchive {
         } finally {
             Archive.free(reader);
         }
+    }
+
+    private static String rar4Path(long entry) throws IOException {
+        // pathnameUtf8() can still be null after a successful conversion.
+        byte[] bytes = ArchiveEntry.pathname(entry);
+        if (bytes == null) throw new CharacterCodingException();
+        return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
     }
 
     // A tree grant is not a disk path. Copy only the selected resources to
@@ -262,22 +294,69 @@ final class AudioArchive {
 
     private static final class RarIndex {
         final ArrayDeque<Long> crcs = new ArrayDeque<>();
-        boolean recovery;
+        boolean rar4, recovery;
     }
 
     // libarchive 3.8.1's stored-member path can return EOF without checking
-    // the data CRC. Index RAR5 headers independently, never unpack to paths.
+    // the data CRC. Index one CRC per file header, including directory entries.
+    private RarIndex rar4Checks(RandomAccessFile in) throws IOException {
+        RarIndex result = new RarIndex();
+        result.rar4 = true;
+        ByteBuffer header = ByteBuffer.allocate(65535).order(ByteOrder.LITTLE_ENDIAN);
+        long size = in.length();
+        for (int i = 0; i < 8192; i++) {
+            if (cancelled.getAsBoolean()) throw new IOException("cancelled");
+            long start = in.getFilePointer();
+            if (start == size && i > 0) return result; // RAR4 end marker is optional.
+            in.readFully(header.array(), 0, 7);
+            int type = header.get(2);
+            int flags = Short.toUnsignedInt(header.getShort(3));
+            int length = Short.toUnsignedInt(header.getShort(5));
+            if (length < 7) throw new IOException();
+            in.readFully(header.array(), 7, length - 7);
+            if (type == 0x73 || type == 0x74 || type == 0x7b) {
+                CRC32 crc = new CRC32();
+                crc.update(header.array(), 2, length - 2);
+                if ((short) crc.getValue() != header.getShort(0)) throw new IOException("crc");
+            }
+            if ((i == 0) != (type == 0x73)) throw new IOException();
+            if (type == 0x73) {
+                if (length < 13) throw new IOException();
+                if ((flags & 0x80) != 0) throw new IOException("locked");
+                if ((flags & 1) != 0) throw new IOException("volume");
+            }
+            if (type == 0x7b) {
+                if ((flags & 1) != 0) throw new IOException("volume");
+                return result;
+            }
+            long packed = 0;
+            boolean fileBlock = type == 0x74 || type == 0x7a; // Includes service data.
+            if (fileBlock || (flags & 0x8000) != 0) {
+                if (length < 11) throw new IOException();
+                packed = Integer.toUnsignedLong(header.getInt(7));
+            }
+            if (fileBlock && (flags & 0x100) != 0) {
+                if (length < 40) throw new IOException();
+                packed |= (long) header.getInt(32) << 32;
+            }
+            if (type == 0x74) {
+                if (length < 32) throw new IOException();
+                if ((flags & 3) != 0) throw new IOException("volume");
+                if ((flags & 4) != 0) throw new IOException("password");
+                if (result.crcs.size() >= 4096) throw new IOException("limit");
+                result.crcs.add(Integer.toUnsignedLong(header.getInt(16)));
+            }
+            if (packed < 0 || packed > size - start - length) throw new IOException("truncated");
+            in.seek(start + length + packed);
+        }
+        throw new IOException("limit");
+    }
+
     private RarIndex rarChecks(File file) throws IOException {
         try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
             if (in.readInt() != 0x52617221 || in.readUnsignedShort() != 0x1a07) throw new IOException();
             int version = in.readUnsignedByte();
-            if (version == 0) {
-                in.seek(10); // RAR4 main header flags
-                int flags = in.readUnsignedByte();
-                if ((flags & 0x80) != 0) throw new IOException("password");
-                if ((flags & 1) != 0) throw new IOException("volume");
-                return null;
-            }
+            if (version == 0) return rar4Checks(in);
             if (version != 1 || in.readUnsignedByte() != 0) throw new IOException();
             RarIndex result = new RarIndex();
             boolean declaredRecovery = false, trailerEligible = false;
@@ -289,12 +368,19 @@ final class AudioArchive {
                 if (length < 2 || length > 2_097_152) throw new IOException("limit");
                 long end = in.getFilePointer() + length;
                 long type = vint(in), flags = vint(in);
-                if ((flags & 24) != 0) throw new IOException("volume");
+                if ((flags & 24) != 0) {
+                    verifyHeader(in, start, end, headerCrc);
+                    throw new IOException("volume");
+                }
                 long extra = (flags & 1) != 0 ? vint(in) : 0;
                 long data = (flags & 2) != 0 ? vint(in) : 0;
                 if (data > in.length() - end) throw new IOException("truncated");
-                if (type == 4) throw new IOException("password");
+                if (type == 4) {
+                    verifyHeader(in, start, end, headerCrc);
+                    throw new IOException("locked");
+                }
                 if (type == 1) {
+                    verifyHeader(in, start, end, headerCrc);
                     long mainFlags = vint(in);
                     if ((mainFlags & 1) != 0) throw new IOException("volume");
                     declaredRecovery = (mainFlags & 8) != 0;
@@ -310,9 +396,9 @@ final class AudioArchive {
                     trailerEligible = declaredRecovery;
                 }
                 if (type == 5) {
+                    verifyHeader(in, start, end, headerCrc);
                     if ((vint(in) & 1) != 0) throw new IOException("volume");
                     if (data != 0 || extra != 0 || in.getFilePointer() != end) throw new IOException();
-                    verifyHeader(in, start, end, headerCrc);
                     return result;
                 }
                 if (result.recovery) throw new IOException();

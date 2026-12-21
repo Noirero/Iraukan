@@ -70,12 +70,17 @@ entries, 512 audio files, 4 GiB expanded, 256 MiB free reserve. Encrypted
 members, links, traversal and invalid audio fail the operation. Only after
 success can the user remove the Downloads copy; the picked source stays put.
 
-Single-volume fixtures cover stored RAR4/5, compressed and solid RAR5,
-including a Quick Open and recovery record trailer. libarchive 3.8.1
+Single-volume fixtures cover stored RAR4/5, compressed RAR4 with Windows
+Unicode names, and compressed solid RAR5. The RAR4 reader requests UTF-8
+and decodes the returned bytes strictly. Otherwise conversion from UTF-16BE
+can fail on the first header, before any audio is read. Retry a completed
+download with **Extract audio** after updating, without reopening the link.
+
+RAR5 fixtures also cover Quick Open and recovery records. libarchive 3.8.1
 fails on the recovery service record after decoding all files. Only a
 recognized trailing RR (optionally preceded by QO) and end marker with
 verified header CRCs can terminate the read early. Recovery data is not
-used for repair. All published RAR5 members require independent data CRC
+used for repair. Published RAR4 and RAR5 members require independent data CRC
 checks, including stored entries where the decoder can return EOF without
 checking. Multi-volume archives, solid RAR4, RAR5 dictionaries above
 64 MiB and audio with only a BLAKE2sp checksum are not supported.

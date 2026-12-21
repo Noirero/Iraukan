@@ -17,8 +17,16 @@ String resourceFailure(BuildContext context, String state) {
   String t(String id, String en) => _t(context, id, en);
   return switch (state) {
     'cancelled' => t('Dibatalkan.', 'Cancelled.'),
+    'locked' => t('Header arsip terenkripsi. Buka dengan kata sandi lalu pilih folder hasil ekstraksi.',
+        'Archive headers are encrypted. Unlock the archive and choose the extracted folder.'),
     'password' => t('Arsip berpassword belum didukung.', 'Password-protected archives are not supported yet.'),
     'volume' => t('Arsip multi-volume belum didukung.', 'Multi-volume archives are not supported.'),
+    'encoding' => t('Nama file di arsip tidak dapat dibaca. Pilih folder hasil ekstraksi.',
+        'Cannot decode a file name in the archive. Choose the extracted folder.'),
+    'rar4solid' => t('RAR4 solid belum didukung. Pilih folder hasil ekstraksi.',
+        'Solid RAR4 is not supported. Choose the extracted folder.'),
+    'dictionary' => t('Ukuran kamus kompresi RAR5 tidak didukung (maksimum 64 MiB). Pilih folder hasil ekstraksi.',
+        'Unsupported RAR5 dictionary size (64 MiB maximum). Choose the extracted folder.'),
     'checksum' => t('RAR5 tanpa CRC belum didukung. Pilih folder hasil ekstraksi.',
         'RAR5 without CRC is not supported. Choose the extracted folder.'),
     'crc' => t('Pemeriksaan integritas arsip gagal (CRC atau checksum).', 'Archive integrity check failed (CRC or checksum).'),
@@ -33,8 +41,12 @@ String resourceFailure(BuildContext context, String state) {
     'folder' => t('Folder tidak dapat dibaca. Pilih lagi.', 'Cannot read the folder. Choose it again.'),
     'empty' => t('Tidak ada audio yang didukung.', 'No supported audio found.'),
     'busy' => t('Tunggu proses sebelumnya selesai.', 'Wait for the previous operation to finish.'),
-    _ => t('Format arsip tidak dapat dibaca. Pilih folder hasil ekstraksi.',
-        'Cannot read this archive format. Choose the extracted folder.'),
+    'decoder' => t('Pembaca arsip tidak tersedia. Pilih folder hasil ekstraksi.',
+        'Archive reader unavailable. Choose the extracted folder.'),
+    'decode' => t('Pembaca berhenti saat membuka isi arsip. Pilih folder hasil ekstraksi.',
+        'The archive reader stopped while decoding an entry. Choose the extracted folder.'),
+    _ => t('Ekstraksi gagal. Penyebabnya belum diketahui. Pilih folder hasil ekstraksi.',
+        'Extraction failed for an unknown reason. Choose the extracted folder.'),
   };
 }
 

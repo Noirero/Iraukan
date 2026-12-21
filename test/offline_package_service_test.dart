@@ -33,6 +33,7 @@ import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/services/vpn_route.dart';
 import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
+import 'package:kikoeru_flutter/src/widgets/archive_action.dart';
 import 'package:kikoeru_flutter/src/widgets/file_selection_dialog.dart';
 import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -74,6 +75,9 @@ class _ScriptPicker extends FilePicker {
   }
 }
 final _mp3 = [0xff, 0xfb, 0x90, 0x64, ...List.filled(413, 0)];
+final _rar = zlib.decode(base64Decode(
+  'eJwLSixSlGJnOD+hmIGBlwECXimVMDSoMuSwMYAxM7s/azBIXMSAlWFJIwNDol55YlmQp5tbClA23DHMNS23REEAqIARCB3kGRga7BgYmBgEGFISSxId2BhGwSgYBaNgFIwCssAR22oGB3YGACwfE1s=',
+));
 
 AudioFile _file(String hash) => AudioFile(
   type: 'file',
@@ -286,9 +290,7 @@ void main() {
   test('Pixeldrain Range resumes only the same representation after reopening a work link', () async {
     await restore([]);
     const link = 'https://pixeldrain.com/api/file/demo?download&sig=temporary';
-    final data = zlib.decode(base64Decode(
-      'eJwLSixSlGJnOD+hmIGBlwECXimVMDSoMuSwMYAxM7s/azBIXMSAlWFJIwNDol55YlmQp5tbClA23DHMNS23REEAqIARCB3kGRga7BgYmBgEGFISSxId2BhGwSgYBaNgFIwCssAR22oGB3YGACwfE1s=',
-    ));
+    final data = _rar;
     network.serve = (request) {
       final partial = network.requests.length == 1;
       return ResponseBody.fromBytes(partial ? data.take(16).toList() : data.sublist(16),
@@ -503,6 +505,69 @@ void main() {
     await service.initialize();
     expect(await service.getDownloadedFilePath(42, service.tasks.single.hash), endsWith('track.mp3'));
     expect(network.requests, isEmpty);
+  });
+
+  testWidgets('Completed browser RAR retries offline after update and offers removal only after success', (t) async {
+    const id = 1490516;
+    late DownloadTask archive;
+    late File original;
+    var attempts = 0;
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(downloadTools, (call) async {
+      expect(call.method, 'extract');
+      expect(call.arguments['source'], original.path);
+      if (++attempts == 1) throw PlatformException(code: 'encoding');
+      final dir = call.arguments['temp'];
+      await File('$dir/1.downloading').writeAsBytes(_mp3);
+      await File('$dir/2.downloading').writeAsString('Notes');
+      return {'1.downloading': '作品/音声/01.mp3', '2.downloading': '作品/特典/info.txt'};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(downloadTools, null));
+    Future<void> extract(String expected) async {
+      service.queueExtraction(archive);
+      final job = service.archiveProgress(archive)!;
+      final end = Completer<String>();
+      void check() {
+        if (!{'queued', 'running'}.contains(job.value.state)) end.complete(job.value.state);
+      }
+      job.addListener(check);
+      expect(await end.future.timeout(const Duration(seconds: 5)), expected);
+      job.removeListener(check);
+      expect(await original.readAsBytes(), _rar);
+      expect(network.requests, hasLength(1));
+    }
+
+    await t.runAsync(() async {
+      await restore([]);
+      network.bytes = _rar;
+      network.release.complete();
+      final done = service.tasksStream.firstWhere((tasks) => tasks.firstOrNull?.canExtract == true);
+      await service.addBrowserDownload(workId: id, workTitle: 'Album', name: '作品.rar',
+          url: 'https://pixeldrain.com/api/file/demo', size: _rar.length);
+      final task = (await done.timeout(const Duration(seconds: 5))).single;
+      original = File((await service.getDownloadedFilePath(id, task.hash))!);
+      await service.dispose();
+      network.offline = true;
+      service = DownloadService.resetForTesting(network);
+      await service.initialize();
+      archive = service.tasks.single;
+      expect(archive.downloadUrl, isEmpty);
+      await extract('encoding');
+      expect(service.tasks, [archive]);
+    });
+    for (final locale in ['en', 'id']) {
+      await t.pumpWidget(MaterialApp(locale: Locale(locale), supportedLocales: S.supportedLocales,
+          localizationsDelegates: S.localizationsDelegates, home: Scaffold(body: ArchiveAction(service, archive))));
+      await t.pumpAndSettle();
+      expect(find.textContaining(locale == 'id' ? 'Nama file' : 'Cannot decode a file name'), findsOneWidget);
+      expect(find.text(locale == 'id' ? 'Ekstrak audio' : 'Extract audio'), findsOneWidget);
+      expect(find.text(locale == 'id' ? 'Hapus arsip asli' : 'Delete original archive'), findsNothing);
+    }
+    await t.runAsync(() => extract('done'));
+    await t.pumpAndSettle();
+    expect(find.text('Hapus arsip asli'), findsOneWidget);
+    expect(service.tasks.map((task) => task.resourcePath), [null, '作品/音声/01.mp3', '作品/特典/info.txt']);
+    expect(service.tasks.every((task) => task.workId == id && task.status == _done), isTrue);
   });
 
   test('Picked tree stages all tracks, keeps bonus folders, rejects escapes and survives restart offline', () async {

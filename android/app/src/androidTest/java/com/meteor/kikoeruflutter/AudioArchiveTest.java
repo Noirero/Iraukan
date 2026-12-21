@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Base64;
 import java.util.Map;
+import java.util.zip.CRC32;
 import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -65,9 +66,43 @@ public class AudioArchiveTest {
         byte[] nested = zip("folder/disc.zip", zip("disc/album.rar", rar));
         assertTrue(extract(nested, "zip", false).containsValue("folder/disc.zip/disc/album.rar/a.wav"));
         rar[10] |= 1;
+        reject(zip("bad-flags.rar", rar), false, "crc");
+        CRC32 header = new CRC32();
+        header.update(rar, 9, 11);
+        rar[7] = (byte) header.getValue();
+        rar[8] = (byte) (header.getValue() >> 8);
         reject(zip("part1.rar", rar), false, "volume");
         reject(nested, true, "cancelled");
         reject(zip("more.zip", zip("more.zip", nested)), false, "limit");
+    }
+
+    @Test public void windowsRar4KeepsUnicodeFoldersAndChecksCompressedFiles() throws Exception {
+        // Synthetic RAR 6.24 -ma4 -m3, with Win32 dual names (lossy ANSI
+        // plus Unicode). Silent MPEG frames, text, one pixel and desktop.ini.
+        String fixture = "eNoLSixSlGJnOD+hmIGBlwECPvwtOTDJj0EOyNQVZWBger8/bNmirKmxssaaDApAQXv7GCAyMNTLLTBmYFgV438wJIbh8/RVHyJiGAwYDBlW6THkMhQwAOU+pBvK8TRwvzm5xoht34cdyZmsyg+l+YxeJf95V3+FgcHiV8MHTqBdoQyyQGM9gJjJ1CXaF2KXAZJdmXlp+XolFSVw2yqLVlUExjBkMuQxrEpjyGfQYyhhWFUBJMBWCjKcftP5RKNRcBGXiUD2/7SMsvzVr77PU6/QWjgv4OUDoI1BDC5Aw0GYydiYqxBso4Euko2JRSV6BXnp6BYmMhQxrCoBWlcAsjkdYl1ngJ87L5cUF1Azr6eHSxCQZgRhDhYguVWGhwlIcXu6OIZU3EpO+cHPwMjKyKgu8TgNFNaern4u65wSmuZzgMNBHeQAkKseO2o9RQuHlNTi7JL8Ar3MvEy4s1IYVqUyFDNkg7yfD3SUHjBIVuUBCbDDeB099k3YvWERy+Eb1V/PnZBmPLJ3ohHju3mrXq9YY+avz3B63o9z+k8Vti8veTDJggEGQM5lANktYiDMIAALEdSIBhvfxk+KPnAIgvWVlAL16WHTxwnVB9UEVn3EtprBgZ0BAN4IxuI=";
+        byte[] rar = new InflaterInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(fixture))).readAllBytes();
+        Map<String,String> files = extract(rar, "rar", false);
+        assertEquals(3, files.size());
+        assertTrue(files.containsValue("作品/音声/01.mp3"));
+        assertTrue(files.containsValue("作品/特典/info.txt"));
+        assertTrue(files.containsValue("作品/特典/art.png"));
+        assertEquals(files, extract(java.util.Arrays.copyOf(rar, rar.length - 7), "rar", false));
+        reject(zip("partial.rar", java.util.Arrays.copyOf(rar, 350)), false, "truncated");
+        for (int offset : new int[]{20, 350}) { // Header CRC, then stored image data.
+            byte[] broken = rar.clone();
+            broken[offset] ^= 1;
+            reject(zip("broken.rar", broken), false, "crc");
+        }
+        // RAR 6.24 -ma4 -s with the same silent track and text.
+        reject(zip("solid.rar", Base64.getDecoder().decode("UmFyIRoHADvQcwgADQAAAAAAAADT03SAkCsALQAAAC0VAAAD779WpqJqlV0dMwYAgIEAADAxLm1wMwDwZzEeENAAj+TK7VFVBVNVCU1DAEgN8wDoYiOND8v3ifkTcmF7V/656zzzxAAAMnwAYq50kJAtAAoAAABIAAAAAzVEW02iapVdHTMIAICBAABpbmZvLnR4dADwZzEe+hOnkZU1e97P4cQ9ewBABwA=")), false, "rar4solid");
+    }
+
+    @Test public void encryptedRarHeadersAndFilesHaveDistinctReasons() throws Exception {
+        // RAR4 and RAR5 with encrypted headers (-hp) or encrypted files (-p).
+        reject(zip("headers5.rar", Base64.getDecoder().decode("UmFyIRoHAQBXyve0IQQAAAEPFH6fHD7XvJTqxMgACW2g/iOoMi/CJLUZjET0kMfM6q35eLQNrniiE8ffd1O6wbk8klNFtBH4AxJr4JGRGSqmfNvmg2X5q5CiTdSSZf2JtHUWWz/kez9BiQYX3RUirDPxZq5ybPuwau/mxwRY5yK+MEq6eJuoYdG+/7pFTSFITuQoYyUp3qYlThuhSmCISXkpwjMZu4/b0xyOYit1aClG84bnhZi+EEmUXzT2kD6TXMziMSCinzUXwP+393MJznd4mVDHE8Jp90+5PcHa2mAE2WEEg66aTC/+OxyeZJ9W39B7K1tga66LFv9IuUDD9Rb1glSXaB18kof18yTC")), false, "locked");
+        reject(zip("headers.rar", Base64.getDecoder().decode("UmFyIRoHAM6Zc4AADQAAAAAAAABykC0AgdrmjfITItVcpI2mZbE9bAWliur35tXSHm0z4zP4Kta5+2J8/VnXaHwczuDPZ1RXu4+DH3WhR0EGY1KJ+ISAkobLTBp7UZEyZ3SRV7uaf2nJB0R+5dbzDC1OHQ31f/cAypdSoHKQLQCB2uaNrN7dzGcw22ehJq9R7ceEAg==")), false, "locked");
+        reject(zip("file.rar", Base64.getDecoder().decode("UmFyIRoHAM+QcwAADQAAAAAAAAAIJHQklDsAIAAAAC0VAAAD779WpqJqlV0dMw4AgIEAAEFcQXVkaW9cMDEubXAzsLZk7ht4028A8GcxHq1IvpkIpm4Bee7oDMBrT0u9lF77i5B5neSKpwdzela9xD17AEAHAA==")), false, "password");
+        reject(zip("file5.rar", Base64.getDecoder().decode("UmFyIRoHAQDz4YLrCwEFBwAGAQGAgIAArcwMDVICAzGgAAStKoCDAo1jOjqAAwEOQS9BdWRpby8wMS5tcDMwAQADD9acwP3B9JCKvOWgeITsQs8Bnkcgl5PzmdXcrBmWYldvmq+D01acK0PPFJLBFt87WTPO9kTTn73YcjvBFn+mIQq1/eikISqdWvaAi3cdd1ZRAwUEAA==")), false, "password");
     }
 
     @Test public void compressedSolidRarKeepsNineTracksAndBonusFolders() throws Exception {
@@ -82,8 +117,8 @@ public class AudioArchiveTest {
         assertTrue(files.containsValue(root + "Bonus/art.png"));
         assertTrue(files.containsValue(root + "Bonus/scenario.txt"));
         assertTrue(files.containsValue(root + "Information.v5.txt"));
-        assertEquals("compression", AudioArchive.reason(new IOException("RAR solid archive support unavailable.")));
-        assertEquals("compression", AudioArchive.reason(new IOException("Declared dictionary size is not supported.")));
+        assertEquals("dictionary", AudioArchive.reason(new IOException("Declared dictionary size is not supported.")));
+        assertEquals("compression", AudioArchive.reason(new IOException("Unsupported compression method for RAR file.")));
     }
 
     @Test public void recoveryRecordDoesNotInvalidateCompleteAudioOrHideBrokenHeaders() throws Exception {
