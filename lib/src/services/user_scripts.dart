@@ -4,79 +4,148 @@ import 'dart:io';
 import 'browser_transfer.dart';
 import 'ero_voice_file.dart';
 
+class ScriptProblem extends FormatException {
+  const ScriptProblem(this.id, String en, [this.line]) : super(en);
+  final String id;
+  final int? line;
+
+  String explain(bool indonesian) {
+    final prefix = line == null ? '' : '${indonesian ? "Baris" : "Line"} $line: ';
+    return '$prefix${indonesian ? id : message}';
+  }
+}
+
 /// Deliberately small metadata dialect: a literal HTTPS origin and an
 /// exact path or a trailing wildcard. Never broaden an unsupported match.
 class UserScript {
-  UserScript._(this.source, this.name, this.matches, this.excludes, this.grants, this.when, this.unsupported);
-  final String source, name, when;
+  UserScript._(this.source, this.bytes, this.name, this.namespace, this.version, this.description,
+      this.matches, this.excludes, this.grants, this.when, this.unsupported, this.skipped,
+      this.updateUrl, this.downloadUrl, this.origin, this.updated);
+  final String source, name, namespace, version, description, when;
+  final int bytes;
+  final String? updateUrl, downloadUrl;
+  final Uri? origin;
+  final DateTime? updated;
   final List<String> matches, excludes, grants, unsupported;
+  final List<ScriptProblem> skipped;
   bool enabled = false;
   final muted = <String>{};
-  static const limit = 256 * 1024;
+  static const limit = 1024 * 1024;
+  static const totalLimit = 3 * limit;
+  static const maxCount = 12;
+  static const tooLarge = ScriptProblem('Ukuran melebihi 1 MiB per script.', 'Script exceeds 1 MiB.');
   static const _apis = {'none', 'GM_addStyle', 'GM_info', 'GM.addStyle', 'GM.info'};
   static const _timings = {'document-start', 'document-end', 'document-idle'};
 
-  static UserScript parse(String source) {
-    if (source.length > limit || utf8.encode(source).length > limit || source.contains('\x00')) {
-      throw const FormatException();
+  void checkInstall(List<UserScript> scripts, {UserScript? replacing}) {
+    final others = scripts.where((s) => s != replacing);
+    if (others.any((s) => s.source == source || (s.name == name && s.namespace == namespace))) {
+      throw const ScriptProblem('Script dengan @name dan @namespace ini sudah ada. Buka Ubah atau Perbarui.',
+          'This @name and @namespace are already installed. Use Edit or Update.');
     }
-    final lines = const LineSplitter().convert(source.trim());
-    final end = lines.indexWhere((line) => line.trim() == '// ==/UserScript==');
-    if (lines.isEmpty ||
-        lines.first.trim() != '// ==UserScript==' ||
-        end < 2 ||
-        lines.skip(end + 1).join().trim().isEmpty) {
-      throw const FormatException();
+    if (others.length >= maxCount || others.fold(bytes, (n, s) => n + s.bytes) > totalLimit) {
+      throw const ScriptProblem('Batas WebView: 12 script dan total 3 MiB. Hapus satu script dahulu.',
+          'WebView budget: 12 scripts and 3 MiB total. Remove a script first.');
     }
-    final fields = <String, List<String>>{};
-    for (final line in lines.skip(1).take(end - 1)) {
-      if (line.trim().isEmpty) continue;
-      final field = RegExp(r'^//\s+@(\S+)(?:\s+(.+))?$').firstMatch(line.trim());
-      if (field == null) throw const FormatException();
-      (fields[field[1]!] ??= []).add(field[2]?.trim() ?? '');
+  }
+
+  static UserScript parse(String source, {Uri? origin, DateTime? updated}) {
+    if (source.length > limit) throw tooLarge;
+    final bytes = utf8.encode(source).length;
+    if (bytes > limit) throw tooLarge;
+    if (source.contains('\x00')) {
+      throw const ScriptProblem('Gunakan teks UTF-8 tanpa karakter NUL.', 'Use UTF-8 text without NUL characters.');
     }
-    final name = fields['name']?.singleOrNull;
-    final matches = {...?fields['match'], ...?fields['include']}.toList();
-    final excludes = {...?fields['exclude'], ...?fields['exclude-match']}.toList();
-    final grants = fields['grant'] ?? [];
-    final when = (fields['run-at'] ?? ['document-end']).singleOrNull;
-    if (name == null ||
-        name.isEmpty ||
-        name.length > 120 ||
-        matches.isEmpty ||
-        matches.length + excludes.length > 32 ||
-        grants.length > 32 ||
-        grants.any((g) => !RegExp(r'^[a-zA-Z0-9_.$-]{1,96}$').hasMatch(g)) ||
-        when == null ||
-        !_timings.contains(when) ||
-        RegExp(r'[\x00-\x1f\u202a-\u202e\u2066-\u2069]').hasMatch(name)) {
-      throw const FormatException();
-    }
-    for (final match in [...matches, ...excludes]) {
-      final uri = Uri.tryParse(match);
-      if (uri == null ||
-          match.length > 1024 ||
-          !RegExp(r'^https://(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+/[^*?#\\\s]*\*?$').hasMatch(match) ||
-          uri.host.endsWith('.local') ||
-          uri.host.endsWith('.localhost') ||
-          EroVoiceFile.accountHost(uri.host) ||
-          uri.toString() != match) {
-        throw const FormatException();
+    final fields = <String, String>{};
+    final matches = <String>{}, excludes = <String>{}, grants = <String>{}, unsupported = <String>{};
+    final skipped = <ScriptProblem>[];
+    var started = false, ended = false, body = false, number = 0;
+    final field = RegExp(r'^//\s*@(\S+)(?:\s+(.+))?$');
+    final pattern = RegExp(r'^https://(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+/[^*?#\\\s]*\*?$');
+    for (final raw in LineSplitter.split(source)) {
+      number++;
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      if (!started) {
+        if (!RegExp(r'^//\s*==UserScript==$').hasMatch(line)) {
+          throw ScriptProblem('Harus diawali // ==UserScript==.', 'Expected // ==UserScript==.', number);
+        }
+        started = true;
+        continue;
+      }
+      if (ended) {
+        body = true;
+        break;
+      }
+      if (RegExp(r'^//\s*==/UserScript==$').hasMatch(line)) {
+        ended = true;
+        continue;
+      }
+      final item = field.firstMatch(line);
+      if (item == null) {
+        if (line.startsWith('//') && !line.contains('@')) continue;
+        throw ScriptProblem('Gunakan // @field nilai.', 'Use // @field value.', number);
+      }
+      final key = item[1]!;
+      final value = item[2]?.trim() ?? '';
+      if (key.length > 64 || RegExp(r'[\x00-\x1f\u202a-\u202e\u2066-\u2069]').hasMatch('$key$value')) {
+        throw ScriptProblem('Metadata berisi karakter kontrol atau kunci terlalu panjang.',
+            'Control character or oversized metadata key.', number);
+      }
+      if (const {'match', 'include', 'exclude', 'exclude-match'}.contains(key)) {
+        final exclude = key.startsWith('exclude');
+        final uri = Uri.tryParse(value);
+        if (uri == null || value.length > 1024 || !pattern.hasMatch(value) || uri.host.length > 253 ||
+            uri.host.split('.').any((s) => s.length > 63 || s.startsWith('-') || s.endsWith('-')) ||
+            uri.host.endsWith('.local') || uri.host.endsWith('.localhost') ||
+            EroVoiceFile.accountHost(uri.host) || uri.toString() != value) {
+          final shown = value.split(RegExp(r'[?#]')).first;
+          final label = shown.length > 120 ? '${shown.substring(0, 120)}…' : shown;
+          final issue = ScriptProblem(
+              '@$key "$label": gunakan domain HTTPS persis selain akun, * hanya di akhir jalur. Ubah atau hapus pola ini.',
+              '@$key "$label": use a literal non-account HTTPS host, * only at the path end. Edit or remove this pattern.',
+              number);
+          // Ignoring an exclusion would silently broaden access.
+          if (exclude || skipped.length >= 32) throw issue;
+          skipped.add(issue);
+          continue;
+        }
+        (exclude ? excludes : matches).add(value);
+        if (matches.length + excludes.length > 128) {
+          throw ScriptProblem('Maksimal 128 pola domain dan jalur.', 'At most 128 URL patterns.', number);
+        }
+      } else if (key == 'grant') {
+        if (!RegExp(r'^[a-zA-Z0-9_.$-]{1,96}$').hasMatch(value) || grants.length >= 64) {
+          throw ScriptProblem('@grant tidak valid atau lebih dari 64 API.', 'Invalid @grant or over 64 APIs.', number);
+        }
+        grants.add(value);
+        if (!_apis.contains(value)) unsupported.add(value);
+      } else if (const {'require', 'resource', 'connect', 'inject-into'}.contains(key)) {
+        unsupported.add('@$key');
+      } else if (const {'name', 'namespace', 'description', 'version', 'run-at', 'updateURL', 'downloadURL'}.contains(key)) {
+        if (fields.containsKey(key)) throw ScriptProblem('@$key ganda.', 'Duplicate @$key.', number);
+        if ((key == 'name' && (value.isEmpty || value.length > 120)) || value.length > 2048) {
+          throw ScriptProblem('@$key kosong atau terlalu panjang.', 'Empty or oversized @$key.', number);
+        }
+        if (key == 'run-at' && !_timings.contains(value)) {
+          throw ScriptProblem('@run-at: pilih document-start, document-end, atau document-idle.',
+              '@run-at: choose document-start, document-end or document-idle.', number);
+        }
+        fields[key] = value;
       }
     }
-    final unsupported = [
-      for (final api in grants)
-        if (!_apis.contains(api)) api,
-      for (final key in fields.keys)
-        if (const {
-          'require',
-          'resource',
-          'connect',
-          'inject-into',
-        }.contains(key))
-          '@$key',
-    ];
-    return UserScript._(source, name, matches, excludes, grants, when, unsupported);
+    if (!started) throw const ScriptProblem('Script kosong.', 'Empty script.');
+    if (!ended) throw const ScriptProblem('Penutup // ==/UserScript== tidak ada.', 'Missing // ==/UserScript==.');
+    if (!body) throw const ScriptProblem('Tidak ada kode setelah metadata.', 'No code after metadata.');
+    if (!fields.containsKey('name')) throw const ScriptProblem('Tambahkan @name.', 'Add @name.');
+    if (matches.isEmpty) {
+      if (skipped.isNotEmpty) throw skipped.first;
+      throw const ScriptProblem('Tambahkan @match atau @include.', 'Add @match or @include.');
+    }
+    return UserScript._(source, bytes, fields['name']!, fields['namespace'] ?? '', fields['version'] ?? '',
+        fields['description'] ?? '', matches.toList(), excludes.toList(), grants.toList(),
+        fields['run-at'] ?? 'document-end', unsupported.toList(), skipped, fields['updateURL'],
+        fields['downloadURL'], origin, updated);
   }
 
   Iterable<String> get hosts => matches.map((m) => Uri.parse(m).host).toSet();
@@ -92,25 +161,23 @@ class UserScript {
     return matches.any(covers) && !excludes.any(covers);
   }
 
-  Iterable<Map<String, String>> rules() sync* {
+  Iterable<Map<String, Object>> rules() sync* {
     if (!enabled || unsupported.isNotEmpty) return;
-    for (final host in hosts.where((host) => !muted.contains(host))) {
-      List<String> paths(List<String> patterns) => patterns
-          .where((m) => Uri.parse(m).host == host)
-          .map((m) => Uri.parse(m).path)
-          .toList();
+    final allowedHosts = hosts.where((host) => !muted.contains(host)).toList();
+    if (allowedHosts.isNotEmpty) {
+      // One copy per script across the platform channel, even for many sites.
       // Keep the imported source a string until the frame/path guard passes.
       // The page CSP may refuse compilation. No privileged JS/native bridge.
       yield {
-        'host': host,
+        'hosts': allowedHosts,
         'code':
             '''
 (() => {
   const allowed = () => {
-    if (window !== top || location.origin !== "https://$host") return false;
-    const path = location.pathname;
+    if (window !== top || !${jsonEncode(allowedHosts.map((h) => 'https://$h').toList())}.includes(location.origin)) return false;
+    const path = location.origin + location.pathname;
     const covers = p => p.endsWith("*") ? path.startsWith(p.slice(0,-1)) : path === p;
-    return ${jsonEncode(paths(matches))}.some(covers) && !${jsonEncode(paths(excludes))}.some(covers);
+    return ${jsonEncode(matches)}.some(covers) && !${jsonEncode(excludes)}.some(covers);
   };
   if (!allowed()) return;
   const compile = Function;
@@ -125,7 +192,7 @@ class UserScript {
         else document.addEventListener("DOMContentLoaded",add,{once:true});
         return node;
       };
-      const info = Object.freeze({script:{name:${jsonEncode(name)}}});
+      const info = Object.freeze({script:${jsonEncode({'name': name, 'namespace': namespace, 'version': version, 'description': description})}});
       const GM = Object.freeze({
         ${grants.contains('GM.addStyle') ? 'addStyle: async css => style(css),' : ''}
         ${grants.contains('GM.info') ? 'info,' : ''}
@@ -146,11 +213,16 @@ class UserScript {
     }
   }
 
-  Map<String, Object> toJson() => {'source': source, 'enabled': enabled, 'muted': muted.toList()};
+  Map<String, Object> toJson() => {
+    'source': source, 'enabled': enabled, 'muted': muted.toList(),
+    if (origin != null) 'origin': origin.toString(),
+    if (updated != null) 'updated': updated!.toUtc().toIso8601String(),
+  };
 
   static List<UserScript> restore(String raw) => [
-    for (final data in (jsonDecode(raw) as List).take(12))
-      parse(data['source'] as String)
+    for (final data in (jsonDecode(raw) as List).take(maxCount))
+      parse(data['source'] as String, origin: data['origin'] == null ? null : Uri.tryParse(data['origin']),
+          updated: DateTime.tryParse(data['updated'] ?? ''))
         ..enabled = data['enabled'] == true
         ..muted.addAll((data['muted'] as List).cast<String>()),
   ];

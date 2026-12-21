@@ -30,7 +30,8 @@ import androidx.webkit.WebViewFeature;
 
 import java.util.Arrays;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 
@@ -221,7 +222,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
         }
     }
 
-    void install(List<Map<String, String>> rules) {
+    void install(List<Map<String, Object>> rules) {
         for (ScriptHandler script : scripts) script.remove();
         scripts.clear();
         if (rules == null || rules.isEmpty()) return;
@@ -229,11 +230,15 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             channel.invokeMethod("unsupportedScripts", null);
             return;
         }
-        for (Map<String, String> rule : rules) {
-            String host = rule.get("host");
-            if (host == null || !host.equals(DownloadOrigin.host("https://" + host))) continue;
-            scripts.add(WebViewCompat.addDocumentStartJavaScript(tab, rule.get("code"),
-                    Collections.singleton("https://" + host)));
+        for (Map<String, Object> rule : rules) {
+            Set<String> origins = new HashSet<>();
+            for (Object host : (List<?>) rule.get("hosts")) {
+                String origin = "https://" + host;
+                if (host instanceof String && host.equals(DownloadOrigin.host(origin))) origins.add(origin);
+            }
+            if (!origins.isEmpty()) {
+                scripts.add(WebViewCompat.addDocumentStartJavaScript(tab, (String) rule.get("code"), origins));
+            }
         }
     }
 

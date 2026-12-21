@@ -120,6 +120,7 @@ class EroVoiceBrowser extends StatefulWidget {
 class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   MethodChannel? _channel;
   List<UserScript> _scripts = [];
+  bool _scriptsReady = false;
   bool _canScript = true;
   late Uri _location = Uri.parse(widget.url);
   late VpnPhase _phase = VpnController.instance.phase;
@@ -183,12 +184,13 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     if (mounted && phase == _phase && !ok) setState(() => _unavailable = true);
   }
 
-  List<Map<String, String>> get _rules => _scripts.expand((s) => s.rules()).toList();
+  List<Map<String, Object>> get _rules => _scripts.expand((s) => s.rules()).toList();
 
   Future<void> _created(int id) async {
     if (!mounted) return;
     try {
       _scripts = await UserScript.load();
+      _scriptsReady = true;
     } catch (_) {
       if (mounted) _message(_t('Script gagal dibaca.', 'Could not read scripts.'));
     }
@@ -200,6 +202,10 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   }
 
   Future<void> _changeScripts({bool mute = false}) async {
+    if (!_scriptsReady) {
+      _message(_t('Script belum dapat dibaca. Buka lagi tab.', 'Scripts unavailable. Reopen the tab.'));
+      return;
+    }
     if (mute) {
       for (final script in _scripts) {
         if (script.hosts.contains(_host)) script.muted.add(_host);

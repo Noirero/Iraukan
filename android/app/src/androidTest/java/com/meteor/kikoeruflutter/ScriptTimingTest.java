@@ -61,7 +61,7 @@ public final class ScriptTimingTest {
 
     @Test public void documentStartEndAndIdleRespectLocalPageAndExclusions() throws Exception {
         assertEquals("routes", InstrumentationRegistry.getArguments().getString("disposable"));
-        CompletableFuture<List<Map<String,String>>> ready = new CompletableFuture<>();
+        CompletableFuture<List<Map<String,Object>>> ready = new CompletableFuture<>();
         runner.runOnMainSync(() -> {
             engine = new FlutterEngine(runner.getTargetContext(), null, false);
             MethodChannel probe = new MethodChannel(engine.getDartExecutor(), "test/routes");
@@ -72,7 +72,7 @@ public final class ScriptTimingTest {
             engine.getDartExecutor().executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault());
         });
         try {
-            List<Map<String,String>> rules = ready.get(30, TimeUnit.SECONDS);
+            List<Map<String,Object>> rules = ready.get(30, TimeUnit.SECONDS);
             assertEquals(3, rules.size());
             runner.runOnMainSync(() -> {
                 page = new DownloadPage(runner.getTargetContext(), new MethodChannel(DownloadPageTest.MESSENGER, "test"));

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
 import 'package:dio/dio.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +22,7 @@ import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/cache_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/browser_transfer.dart';
+import 'package:kikoeru_flutter/src/services/script_source.dart';
 import 'package:kikoeru_flutter/src/services/user_scripts.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' show KikoeruApiService;
 import 'package:kikoeru_flutter/src/services/log_service.dart';
@@ -44,6 +46,33 @@ const _running = DownloadStatus.downloading;
 const _done = DownloadStatus.completed;
 const _paused = DownloadStatus.paused;
 const _failed = DownloadStatus.failed;
+const _script = '''// ==UserScript==
+// @name Example
+// @namespace fixture
+// @description Local metadata
+// @version 1
+// @match https://files.test/*
+// @grant GM_info
+// @downloadURL https://other.test/code.user.js
+// @updateURL https://other.test/code.meta.js
+// ==/UserScript==
+void 0;
+''';
+
+class _ScriptPicker extends FilePicker {
+  @override
+  Future<FilePickerResult?> pickFiles({
+    FileType type = FileType.any, List<String>? allowedExtensions, String? dialogTitle,
+    String? initialDirectory, Function(FilePickerStatus)? onFileLoading,
+    bool? allowCompression, bool? allowMultiple, bool? withData,
+    int? compressionQuality, bool? withReadStream, bool? lockParentWindow,
+    bool? readSequential,
+  }) async {
+    expect(withReadStream, isTrue);
+    final data = utf8.encode(_script);
+    return FilePickerResult([PlatformFile(name: 'fixture.user.js', size: data.length, readStream: Stream.value(data))]);
+  }
+}
 final _mp3 = [0xff, 0xfb, 0x90, 0x64, ...List.filled(413, 0)];
 
 AudioFile _file(String hash) => AudioFile(
@@ -473,6 +502,142 @@ void main() {
     await service.initialize();
     expect(await service.getDownloadedFilePath(42, service.tasks.single.hash), endsWith('track.mp3'));
     expect(network.requests, isEmpty);
+  });
+
+  test('Large script metadata audit: explicit scope, blocked APIs, duplicate, line and UTF-8 limits', () {
+    final text = _script.replaceFirst('// @grant', '''// @match *://*.example.org/*
+// @include https://cdn.test/music/*
+// @grant GM_xmlhttpRequest
+// @require https://cdn.test/lib.js
+// @grant''');
+    final script = UserScript.parse('$text//${'x' * 600000}')..enabled = true;
+    expect(script.namespace, 'fixture');
+    expect(script.version, '1');
+    expect(script.description, 'Local metadata');
+    expect(script.updateUrl, 'https://other.test/code.meta.js');
+    expect(script.downloadUrl, 'https://other.test/code.user.js');
+    expect(script.hosts, ['files.test', 'cdn.test']);
+    expect(script.unsupported, ['GM_xmlhttpRequest', '@require']);
+    expect(script.rules(), isEmpty);
+    expect(script.skipped.single.explain(true), contains('Baris 7: @match "*://*.example.org/*"'));
+    expect(() => UserScript.parse(_script).checkInstall([script]), throwsA(isA<ScriptProblem>()));
+    expect(() => UserScript.parse('$_script${'文' * 360000}'), throwsA(UserScript.tooLarge));
+    expect(() => UserScript.parse(text.replaceFirst('@match *', '@exclude *')),
+        throwsA(isA<ScriptProblem>().having((e) => e.explain(false), 'issue', contains('Line 7: @exclude'))));
+    expect(() => UserScript.parse(_script.replaceFirst('@version', '@name')),
+        throwsA(isA<ScriptProblem>().having((e) => e.line, 'duplicate name', 5)));
+    final multi = UserScript.parse(text.replaceAll(RegExp(r'// @(grant GM_xmlhttpRequest|require .*)\n'), ''))
+      ..enabled = true;
+    expect(multi.rules().single['hosts'], ['files.test', 'cdn.test']);
+    multi.muted.add('files.test');
+    expect(UserScript.restore(jsonEncode([multi])).single.rules().single['hosts'], ['cdn.test']);
+  });
+
+  test('Script sources refuse account, private, signed, wrong ID, oversize and redirected responses', () async {
+    for (final url in ['http://example.org/a', 'https://asmr.one/a', 'https://127.0.0.1/a',
+      'https://a:b@cdn.test/a', 'https://cdn.test/a?token=secret', 'https://cdn.test/session/id/a.user.js']) {
+      expect(() => ScriptSource.publicUrl(url), throwsFormatException);
+    }
+    Future<Dio> client() async => Dio()..httpClientAdapter = network;
+    network.serve = (_) => ResponseBody.fromString('{"id":2,"code_url":"https://other.test/test.user.js"}', 200);
+    await expectLater(ScriptSource.fetch('https://greasyfork.org/scripts/1', client), throwsFormatException);
+    expect(network.requests.single.uri.host, 'api.greasyfork.org');
+    const link = 'https://files.test/code.user.js';
+    network.serve = (_) => ResponseBody.fromString('', 302, headers: {'location': ['https://asmr.one/']});
+    await expectLater(ScriptSource.fetch(link, client), throwsFormatException);
+    network.serve = (_) => ResponseBody.fromBytes(Uint8List(UserScript.limit + 1), 200);
+    await expectLater(ScriptSource.fetch(link, client), throwsA(UserScript.tooLarge));
+    expect(network.requests, hasLength(3));
+  });
+
+  for (final add in ['New script', 'Add from user sharing', 'Import from URL', 'Import from file', 'Install from GreasyFork']) {
+    testWidgets('Manual script: $add previews before installation', (t) async {
+      final scripts = <UserScript>[];
+      const url = 'https://files.test/a.user.js';
+      const fork = 'https://update.greasyfork.org/scripts/5/script.user.js';
+      FilePicker.platform = _ScriptPicker();
+      network.serve = (req) => ResponseBody.fromString(req.uri.host == 'api.greasyfork.org'
+          ? '{"id":5,"code_url":"$fork"}' : _script, 200);
+      await t.pumpWidget(MaterialApp(home: UserScriptsScreen(
+        scripts: scripts, createClient: () async => Dio()..httpClientAdapter = network,
+      )));
+      Future<void> tap(Finder finder) async {
+        await t.ensureVisible(finder);
+        await t.pumpAndSettle();
+        await t.tap(finder);
+        await t.pumpAndSettle();
+      }
+      await tap(find.text('Add script'));
+      expect(find.textContaining('1 MiB'), findsWidgets);
+      await tap(find.text(add));
+      if (add != 'Import from file') {
+        if (add == 'New script') expect(t.widget<TextField>(find.byType(TextField)).controller!.text, contains('@match'));
+        await t.enterText(find.byType(TextField), switch (add) {
+          'Import from URL' => url,
+          'Install from GreasyFork' => 'https://greasyfork.org/en/scripts/5-fixture',
+          _ => _script,
+        });
+        await tap(find.text('Preview'));
+      }
+      expect(scripts, isEmpty);
+      expect(find.textContaining('${utf8.encode(_script).length} byte'), findsOneWidget);
+      await tap(find.text('Install disabled'));
+      expect(scripts.single.enabled, isFalse);
+      expect(network.requests.every((r) => !r.followRedirects && !r.headers.containsKey('Cookie') &&
+          !r.headers.containsKey('Authorization')), isTrue);
+      if (add == 'Install from GreasyFork') {
+        expect(network.requests.map((r) => r.uri.toString()), ['https://api.greasyfork.org/scripts/5.json', fork]);
+      } else if (add == 'Import from URL') {
+        expect(network.requests.single.uri.toString(), url);
+        await tap(find.text('Sites, APIs and source'));
+        await tap(find.byType(CheckboxListTile));
+        expect(scripts.single.muted, {'files.test'});
+        scripts.single.enabled = true;
+        network.serve = (_) => ResponseBody.fromString(_script.replaceFirst('@version 1', '@version 2')
+            .replaceFirst('@match', '@match https://next.test/*\n// @match').replaceFirst('GM_info', 'GM_download'), 200);
+        await tap(find.byTooltip('Update'));
+        expect(t.widget<TextField>(find.byType(TextField)).controller!.text, url);
+        await tap(find.text('Preview'));
+        for (final change in ['Example · 1', 'Example · 2', 'https://next.test/*', 'Unsupported: GM_download']) {
+          expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining(change)), findsOneWidget);
+        }
+        expect(scripts.single.version, '1');
+        await tap(find.text('Save and disable'));
+        final copy = UserScript.restore(jsonEncode(scripts)).single;
+        expect(copy.origin.toString(), url);
+        expect(copy.updated, isNotNull);
+        expect(copy.muted, {'files.test'});
+        expect(copy.enabled, isFalse);
+        expect(copy.version, '2');
+        expect(network.requests, hasLength(2));
+      } else {
+        expect(network.requests, isEmpty);
+      }
+    });
+  }
+
+  testWidgets('Dark script manager searches and opens actions with large Indonesian text', (t) async {
+    t.view.physicalSize = const Size(350, 700);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(MaterialApp(
+      theme: ThemeData.dark(), locale: const Locale('id'), supportedLocales: S.supportedLocales,
+      localizationsDelegates: S.localizationsDelegates,
+      home: MediaQuery(data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+          child: UserScriptsScreen(scripts: [UserScript.parse(_script)])),
+    ));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField), 'missing');
+    await t.pumpAndSettle();
+    expect(find.text('Tidak ada hasil.'), findsOneWidget);
+    await t.enterText(find.byType(TextField), 'FILES.test');
+    await t.pumpAndSettle();
+    expect(find.text('Example'), findsOneWidget);
+    await t.ensureVisible(find.text('Tambah script'));
+    await t.tap(find.text('Tambah script'));
+    await t.pumpAndSettle();
+    expect(find.text('Script baru'), findsOneWidget);
+    expect(t.takeException(), isNull);
   });
 
   testWidgets('Script consent shows scope, exclusions and source; unsupported grants stay disabled', (t) async {

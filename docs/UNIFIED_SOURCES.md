@@ -75,9 +75,23 @@ members without a data CRC are unsupported. Stored RAR5 CRC is checked
 separately because the decoder can return EOF without verifying it.
 
 The isolated Android link browser has an optional **User Scripts** menu.
-Import `.user.js` manually, inspect the source, then enable. Only literal
+Create a script, paste shared code or a link, pick a `.user.js` file, or
+preview a direct HTTPS `.user.js` URL or GreasyFork script page. A page
+resolves via the public JSON API to the same ID on `update.greasyfork.org`.
+Requests use the download route without account headers, cookies or redirects.
+Install and edits start disabled. Updates require a manual preview of both
+versions, including origins, domains and grants. The original URL is offered
+first; local scripts may suggest a direct `@downloadURL` or `@updateURL`.
+The user must submit the URL. Source and site preferences live in private
+no-backup storage, outside portable exports, since code can include secrets.
+
+Only literal
 HTTPS `@match`/`@include` hosts with exact paths or a terminal `*` are supported.
-`@exclude` and `@exclude-match` take precedence, with the same syntax.
+The preview lists omitted positive patterns. Invalid `@exclude` and
+`@exclude-match` rules block installation rather than broadening access.
+Limits bound parsing and WebView injection: 1 MiB per script, 3 MiB and 12
+scripts total, 128 accepted patterns, 32 omitted patterns and 64 grants per
+script. Each enabled script crosses the platform channel once for all its sites.
 The indicator counts enabled matching rules once per script, not successful
 executions. The user can inspect source before granting all listed domains.
 Start/end/idle correspond to document start, DOMContentLoaded and a task
