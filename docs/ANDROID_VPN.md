@@ -1,7 +1,7 @@
-# Iraukan VPN on Android
+# Hiraukan VPN on Android
 
-Open **Preferences → Iraukan VPN** next to Proxy, or open advanced login settings.
-Iraukan does not operate VPN servers. Import a WireGuard `.conf` from your
+Open **Preferences → Hiraukan VPN** next to Proxy, or open advanced login settings.
+Hiraukan does not operate VPN servers. Import a WireGuard `.conf` from your
 provider or copy its contents and choose **Paste config manually**. For Proton,
 see the [official download instructions](https://protonvpn.com/support/wireguard-configurations).
 The label is yours to edit; the country code shown next to the IP is an exit
@@ -28,7 +28,7 @@ location reported by Cloudflare, not a guarantee about the server.
   including HLS, and pauses pending and active downloads. Resume manually.
   Existing origin, redirect and credential rules still apply.
 - The Android process is bound to the VPN network. Before enabling app traffic,
-  Iraukan requires the matching VPN network, a successful HTTPS request to
+  Hiraukan requires the matching VPN network, a successful HTTPS request to
   `www.cloudflare.com/cdn-cgi/trace` on that network and an increase in the
   current tunnel's received bytes. Cloudflare sees the public IP. No account
   headers or config are supplied. Checks run on connection, about once a
@@ -39,6 +39,9 @@ location reported by Cloudflare, not a guarantee about the server.
   Ordinary loss of the bound network leaves the process pinned to the disconnected
   network. An on-device intent marker keeps the app gate closed after process
   death until retry, a new selection, or an explicit **Turn off VPN**.
+  The switch shows On only for a verified connection. Failure is distinct
+  from Off: the guard is still closed. The foreground notification keeps the
+  name **VPN Iraukan** and changes from Connecting to Connected after proof.
   This is an app-level guard, not Android's system-wide lockdown. External
   browser links and the original document provider are outside the app.
 

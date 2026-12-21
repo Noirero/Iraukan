@@ -20,6 +20,17 @@ public final class IraukanVpnService extends GoBackend.VpnService {
     private static volatile IraukanVpnService active;
     static IraukanVpnService current() { return active; }
     private final CountDownLatch destroyed = new CountDownLatch(1);
+    private Notification.Builder notification;
+
+    private Notification status(boolean connected) {
+        boolean id = "id".equals(getResources().getConfiguration().getLocales().get(0).getLanguage());
+        return notification.setContentText(connected ? (id ? "Tersambung" : "Connected")
+                : (id ? "Menyambung…" : "Connecting…")).build();
+    }
+
+    void verified() {
+        if (active == this) startForeground(8642, status(true));
+    }
 
     static void start(android.content.Context app) throws Exception {
         ready = new CompletableFuture<>();
@@ -54,10 +65,11 @@ public final class IraukanVpnService extends GoBackend.VpnService {
                 builder = new Notification.Builder(this, CHANNEL);
             } else builder = new Notification.Builder(this);
             Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            startForeground(8642, builder.setSmallIcon(android.R.drawable.ic_lock_lock)
+            notification = builder.setSmallIcon(android.R.drawable.ic_lock_lock)
                     .setContentTitle("VPN Iraukan · WireGuard")
                     .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
-                    .setOngoing(true).build());
+                    .setOnlyAlertOnce(true).setOngoing(true);
+            startForeground(8642, status(false));
             active = this;
             pending.complete(this);
         } catch (RuntimeException e) {

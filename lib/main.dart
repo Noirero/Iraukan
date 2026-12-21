@@ -395,8 +395,8 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
         final id = Localizations.localeOf(ctx).languageCode == 'id';
         rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
           content: Text(id
-              ? 'VPN gagal. Unduhan dijeda. Browser tautan unduhan bisa terhubung langsung.'
-              : 'VPN failed. Downloads paused. The download browser may connect directly.'),
+              ? 'VPN gagal. Unduhan dijeda. Coba lagi atau matikan perlindungan VPN.'
+              : 'VPN failed. Downloads paused. Retry or turn off VPN protection.'),
           action: SnackBarAction(
             label: 'VPN',
             onPressed: () => _navigator.currentState?.push(MaterialPageRoute(builder: (_) => const VpnScreen())),

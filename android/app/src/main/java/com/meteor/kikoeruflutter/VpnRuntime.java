@@ -51,6 +51,7 @@ final class VpnRuntime {
     private String failure = "interrupted";
     private boolean revoked;
     private volatile IraukanVpnService owner;
+    private volatile HttpsURLConnection verification;
     private String ip, country;
     private long checked, verifiedAt;
 
@@ -151,6 +152,8 @@ final class VpnRuntime {
     // Android revokes this service when another VPN takes over. Do not turn
     // ordinary network loss, failed verification or permission denial into Off.
     void revoked(IraukanVpnService service) {
+        // Don't wait for the heartbeat's read timeout on a dead route.
+        HttpsURLConnection pending = verification;
         worker.execute(() -> {
             if (owner != service) return;
             try {
@@ -161,6 +164,9 @@ final class VpnRuntime {
                 fail("service");
             }
         });
+        if (owner == service && pending != null) {
+            try { pending.disconnect(); } catch (RuntimeException ignored) { /* teardown already queued */ }
+        }
     }
 
     void startService() throws Exception {
@@ -189,6 +195,7 @@ final class VpnRuntime {
                 throw new VpnProfile.Invalid("route");
             check();
             if (session == next) {
+                owner.verified();
                 heartbeat = worker.scheduleWithFixedDelay(() -> {
                     if (session == next) {
                         check();
@@ -216,6 +223,7 @@ final class VpnRuntime {
             long before = required ? backend.getStatistics(session).totalRx() : 0;
             URL url = new URL("https://www.cloudflare.com/cdn-cgi/trace");
             connection = (HttpsURLConnection) network.openConnection(url, Proxy.NO_PROXY);
+            if (required) verification = connection;
             connection.setUseCaches(false);
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(8000);
@@ -242,6 +250,7 @@ final class VpnRuntime {
             if (store.required()) fail("check");
             else failure = "check";
         } finally {
+            verification = null;
             if (connection != null) connection.disconnect();
         }
     }
