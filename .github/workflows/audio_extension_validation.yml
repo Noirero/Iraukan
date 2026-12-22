@@ -12,6 +12,7 @@ on:
       - 'lib/src/extensions/**'
       - 'lib/src/sources/**'
       - 'lib/src/screens/audio_extensions_screen.dart'
+      - 'lib/src/screens/unified_work_detail_screen.dart'
       - 'lib/src/screens/settings_screen.dart'
       - 'lib/src/providers/auth_provider.dart'
       - 'lib/main.dart'

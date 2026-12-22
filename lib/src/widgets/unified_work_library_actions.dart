@@ -15,10 +15,13 @@ class UnifiedWorkLibraryActions extends ConsumerWidget {
     super.key,
     required this.work,
     this.explicitRemoval = false,
+    this.markButton,
+    this.primary,
   });
 
   final Work work;
   final bool explicitRemoval;
+  final Widget? markButton, primary;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -31,6 +34,56 @@ class UnifiedWorkLibraryActions extends ConsumerWidget {
         .where((item) => collectionNotifier.contains(item.id, work))
         .length;
     final scheme = Theme.of(context).colorScheme;
+    final liked = mark?.isFavorite == true;
+    final toggle = markState.isLoading ? null :
+        () => ref.read(localWorkMarksProvider.notifier).setFavorite(work, !liked);
+    final favorite = liked
+        ? FilledButton.tonalIcon(
+            onPressed: toggle,
+            icon: const Icon(Icons.favorite_rounded),
+            label: Text(explicitRemoval
+                ? (copy.isId ? 'Hapus Favorit' : 'Remove favorite')
+                : copy.favorited),
+          )
+        : OutlinedButton.icon(
+            onPressed: toggle,
+            icon: const Icon(Icons.favorite_border_rounded),
+            label: Text(copy.favorite),
+          );
+    final rate = markState.isLoading ? null : () => _showRating(context, ref, copy);
+    final star = Icon(mark?.rating == null ? Icons.star_border_rounded : Icons.star_rounded);
+    final rating = Text(mark?.rating == null ? copy.rating : copy.ratingValue(mark!.rating!));
+    final collection = Text(memberships == 0 ? copy.collections : copy.collectionCount(memberships));
+    void collect() => _showCollections(context, ref, copy);
+    if (markButton != null) {
+      final large = MediaQuery.textScalerOf(context).scale(14) > 19;
+      final compact = TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        textStyle: Theme.of(context).textTheme.labelMedium,
+        iconSize: 18,
+      );
+      final tools = [
+        TextButton.icon(style: compact, onPressed: rate, icon: star, label: rating),
+        markButton!,
+        TextButton.icon(style: compact, onPressed: collect,
+          icon: const Icon(Icons.folder_copy_outlined), label: collection),
+      ];
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (primary == null || large) ...[
+          favorite,
+          if (primary != null) primary!,
+        ] else
+          Row(children: [
+            Expanded(child: favorite),
+            const SizedBox(width: 8),
+            Expanded(child: primary!),
+          ]),
+        if (large)
+          Wrap(alignment: WrapAlignment.spaceEvenly, children: tools)
+        else
+          Row(children: [for (final tool in tools) Expanded(child: tool)]),
+      ]);
+    }
 
     return Card(
       elevation: 0,
@@ -79,50 +132,12 @@ class UnifiedWorkLibraryActions extends ConsumerWidget {
               spacing: 8,
               runSpacing: 8,
               children: [
-                mark?.isFavorite == true
-                    ? FilledButton.tonalIcon(
-                        onPressed: markState.isLoading
-                            ? null
-                            : () => ref
-                                .read(localWorkMarksProvider.notifier)
-                                .setFavorite(work, false),
-                        icon: const Icon(Icons.favorite_rounded),
-                        label: Text(explicitRemoval
-                            ? (copy.isId ? 'Hapus Favorit' : 'Remove favorite')
-                            : copy.favorited),
-                      )
-                    : OutlinedButton.icon(
-                        onPressed: markState.isLoading
-                            ? null
-                            : () => ref
-                                .read(localWorkMarksProvider.notifier)
-                                .setFavorite(work, true),
-                        icon: const Icon(Icons.favorite_border_rounded),
-                        label: Text(copy.favorite),
-                      ),
+                favorite,
+                OutlinedButton.icon(onPressed: rate, icon: star, label: rating),
                 OutlinedButton.icon(
-                  onPressed: markState.isLoading
-                      ? null
-                      : () => _showRating(context, ref, copy),
-                  icon: Icon(
-                    mark?.rating == null
-                        ? Icons.star_border_rounded
-                        : Icons.star_rounded,
-                  ),
-                  label: Text(
-                    mark?.rating == null
-                        ? copy.rating
-                        : copy.ratingValue(mark!.rating!),
-                  ),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => _showCollections(context, ref, copy),
+                  onPressed: collect,
                   icon: const Icon(Icons.folder_copy_outlined),
-                  label: Text(
-                    memberships == 0
-                        ? copy.collections
-                        : copy.collectionCount(memberships),
-                  ),
+                  label: collection,
                 ),
               ],
             ),

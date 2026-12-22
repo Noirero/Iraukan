@@ -1,5 +1,21 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'library_display_provider.dart' show LibraryChoice;
+
+enum DetailStyle {
+  classic('Klasik', 'Classic'),
+  hero('Hero', 'Hero'),
+  shelf('Rak', 'Shelf'),
+  wave('Gelombang', 'Wave'),
+  card('Kartu', 'Card');
+
+  const DetailStyle(this.id, this.en);
+  final String id, en;
+}
+
+final detailStyleProvider = NotifierProvider<LibraryChoice<DetailStyle>, DetailStyle>(
+  () => LibraryChoice('extension_detail_style', DetailStyle.values),
+);
 
 /// 作品详情页显示设置
 class WorkDetailDisplaySettings {

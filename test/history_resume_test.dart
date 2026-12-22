@@ -32,6 +32,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/widgets/history_work_card.dart';
 import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
+import 'package:kikoeru_flutter/src/widgets/unified_work_library_actions.dart';
 import 'package:kikoeru_flutter/src/widgets/continue_listening_section.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -353,7 +354,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(UnifiedWorkDetailScreen), findsOneWidget);
         expect(
-          find.descendant(of: find.byType(AppBar), matching: find.byIcon(Icons.replay)),
+          find.descendant(of: find.byType(UnifiedWorkLibraryActions), matching: find.byIcon(Icons.replay)),
           findsOneWidget,
         );
         expect(api.requests, isEmpty);

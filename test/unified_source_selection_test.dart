@@ -22,6 +22,9 @@ import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/recommendation_provider.dart';
 import 'package:kikoeru_flutter/src/sources/catalog_filter.dart';
 import 'package:kikoeru_flutter/src/providers/subtitle_controller_provider.dart';
+import 'package:kikoeru_flutter/src/providers/work_detail_display_provider.dart';
+import 'package:kikoeru_flutter/src/providers/library_display_provider.dart';
+import 'package:kikoeru_flutter/src/screens/settings_hub_screen.dart';
 import 'package:kikoeru_flutter/src/screens/unified_work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/screens/user_scripts_screen.dart';
 import 'package:kikoeru_flutter/src/services/audio_file_url_resolver.dart';
@@ -49,6 +52,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
+import 'package:kikoeru_flutter/src/widgets/extension_detail_header.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fixtures/detail_pages.dart';
@@ -325,6 +329,7 @@ void main() {
   setUp(() async {
     await LocalWorkMarkService.instance.save([]);
     SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
     registry.clear();
     register(work, [one, second]);
     register(other, [one]);
@@ -409,9 +414,18 @@ void main() {
   }
 
   Future<void> choose(WidgetTester t, String name) async {
-    await t.tap(find.widgetWithText(ChoiceChip, name));
+    final picker = find.byKey(const ValueKey('detail-source-picker'));
+    if (picker.evaluate().isNotEmpty) {
+      await t.tap(picker);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      await t.tap(find.widgetWithText(ListTile, name));
+    } else {
+      await t.tap(find.widgetWithText(ChoiceChip, name));
+    }
     await t.pump();
-    await t.pump(const Duration(milliseconds: 250));
+    await t.pump(const Duration(milliseconds: 350));
+    await t.pump();
   }
 
   void only(UnifiedSourceKind kind) {
@@ -455,6 +469,202 @@ void main() {
   }
 
   const tryReader = 'Coba pembaca publik (Jina)';
+  testWidgets('detail styles preview without committing; Apply persists after restart', (t) async {
+    t.view.physicalSize = const Size(360, 760);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(const ProviderScope(child: MaterialApp(
+      locale: Locale('id'), supportedLocales: S.supportedLocales,
+      localizationsDelegates: S.localizationsDelegates, home: SettingsHubScreen(),
+    )));
+    await t.pumpAndSettle();
+    final setting = find.text('Gaya halaman detail');
+    await t.scrollUntilVisible(setting, 220, scrollable: find.byType(Scrollable).first);
+    await t.pumpAndSettle();
+    final container = ProviderScope.containerOf(t.element(setting), listen: false);
+    expect(container.read(detailStyleProvider), DetailStyle.classic);
+    await t.tap(setting);
+    await t.pumpAndSettle();
+    for (final style in DetailStyle.values) {
+      await t.tap(find.widgetWithText(ChoiceChip, style.id));
+      await t.pumpAndSettle();
+      expect(t.widget<ExtensionDetailHeader>(find.byType(ExtensionDetailHeader)).style, style);
+      expect(container.read(detailStyleProvider), DetailStyle.classic);
+      expect(t.takeException(), isNull);
+    }
+    await t.tap(find.text('Batal'));
+    await t.pumpAndSettle();
+    expect(container.read(detailStyleProvider), DetailStyle.classic);
+    await t.tap(setting);
+    await t.pumpAndSettle();
+    await t.tap(find.widgetWithText(ChoiceChip, 'Gelombang'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Terapkan'));
+    await t.pumpAndSettle();
+    await t.pumpWidget(const SizedBox());
+    final restored = ProviderContainer();
+    addTearDown(restored.dispose);
+    expect(restored.read(detailStyleProvider), DetailStyle.wave);
+  });
+
+  testWidgets('all five external styles keep real actions, accessible source choices and full art', (t) async {
+    only(second);
+    final player = _Playback();
+    a.detail = () async => work.copyWith(
+      title: 'Long title ' * 8, name: 'Circle', images: ['https://media.invalid/wide.jpg'],
+    );
+    await show(t, work, narrow: true, english: true, playback: player);
+    await t.pumpAndSettle();
+    final header = find.byType(ExtensionDetailHeader);
+    final container = ProviderScope.containerOf(t.element(header), listen: false);
+    for (final style in DetailStyle.values) {
+      container.read(detailStyleProvider.notifier).select(style);
+      await t.pumpAndSettle();
+      expect(t.widget<ExtensionDetailHeader>(header).style, style);
+      expect(find.byType(DetailBox), findsNWidgets(2));
+      expect(find.textContaining('RJ123456'), findsOneWidget);
+      expect(find.text('Save in Hiraukan'), findsNothing);
+      final covers = t.widgetList<CachedNetworkImage>(find.byType(CachedNetworkImage));
+      expect(covers.where((image) => image.fit == BoxFit.contain), hasLength(1));
+      expect(covers.where((image) => image.fit == BoxFit.cover), hasLength(style == DetailStyle.wave ? 1 : 0));
+      expect(find.bySemanticsLabel(RegExp('Choose source')), findsWidgets);
+      for (final label in ['Listen', 'Favorite', 'Rate', 'Collections', 'track JapaneseASMR']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      expect(find.textContaining('Continue listening'), findsNothing);
+      expect(find.byTooltip('Download files'), findsNothing);
+      expect(find.text('Description'), findsNothing);
+      expect(find.textContaining('Tags ('), findsNothing);
+      expect(t.takeException(), isNull);
+    }
+    await t.tap(find.text('Listen'));
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.title, 'track JapaneseASMR');
+    await t.tap(find.byIcon(Icons.more_vert));
+    await t.pumpAndSettle();
+    expect(find.text('Detail page style'), findsOneWidget);
+    expect(find.text('Library selector style'), findsOneWidget);
+    expect(find.text('Local work layout'), findsOneWidget);
+    await t.tap(find.text('Detail page style'));
+    await t.pumpAndSettle();
+    expect(find.text('Preview for all sources except ASMR.one.'), findsOneWidget);
+    await t.ensureVisible(find.text('Cancel'));
+    await t.tap(find.text('Cancel'));
+    await t.pumpAndSettle();
+    expect(container.read(detailStyleProvider), DetailStyle.card);
+    await t.tap(find.byKey(const ValueKey('detail-source-picker')));
+    await t.pumpAndSettle();
+    expect(find.widgetWithText(ListTile, 'Automatic'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'JapaneseASMR'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'ASMR.one'), findsNothing);
+    expect(find.widgetWithText(ListTile, 'EroVoice'), findsNothing);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('extension menu shares all three settings and boxed content survives style changes', (t) async {
+    only(second);
+    a.detail = () async => work.copyWith(
+      title: '[RJ123456] RJ123456 Rain',
+      name: 'Studio',
+      description: 'Rain on a summer night. ' * 26,
+      tags: [for (var n = 1; n <= 8; n++) Tag(id: n, name: 'Genre $n')],
+    );
+    await show(t, work);
+    t.view.physicalSize = const Size(360, 2200);
+    await t.pumpAndSettle();
+    Future<void> menu(String title) async {
+      await t.tap(find.byIcon(Icons.more_vert));
+      await t.pumpAndSettle();
+      expect(find.text('Tag karya lokal'), findsNothing);
+      await t.tap(find.text(title));
+      await t.pumpAndSettle();
+    }
+    for (final (title, option) in [
+      ('Gaya pemilih Koleksi', 'Dua rak'),
+      ('Mode tampilan karya lokal', 'Daftar'),
+    ]) {
+      await menu(title);
+      await t.tap(find.text(option).last);
+      await t.pumpAndSettle();
+    }
+    for (final style in DetailStyle.values) {
+      await menu('Gaya halaman detail');
+      await t.tap(find.widgetWithText(ChoiceChip, style.id));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Terapkan'));
+      await t.pumpAndSettle();
+      expect(t.widget<ExtensionDetailHeader>(find.byType(ExtensionDetailHeader)).style, style);
+      expect(find.text('Rain'), findsOneWidget);
+      expect(find.textContaining('RJ123456'), findsOneWidget);
+      expect(find.text('Simpan di Hiraukan'), findsNothing);
+      expect(find.byType(DetailBox), findsNWidgets(4));
+      expect(find.byKey(const ValueKey('detail-source-picker')), findsOneWidget);
+      expect(t.getCenter(find.text('Favorit')).dy, closeTo(t.getCenter(find.text('Dengarkan')).dy, 1));
+      final image = find.descendant(of: find.byType(ExtensionDetailHeader),
+          matching: find.byIcon(Icons.graphic_eq));
+      final source = find.byKey(const ValueKey('detail-source-picker'));
+      final title = find.text('Rain');
+      switch (style) {
+        case DetailStyle.classic:
+          expect(t.getCenter(image).dx, lessThan(t.getTopLeft(title).dx));
+          expect(t.getTopLeft(source).dy, greaterThan(t.getCenter(image).dy));
+        case DetailStyle.shelf:
+          expect(t.getCenter(image).dx, lessThan(t.getTopLeft(source).dx));
+        case DetailStyle.hero:
+          expect(t.getCenter(source).dy, lessThan(t.getCenter(image).dy));
+          expect(t.getCenter(image).dy, lessThan(t.getTopLeft(title).dy));
+        case DetailStyle.wave:
+          expect(image, findsNWidgets(2));
+          final frame = t.getRect(find.byType(DetailBox).first);
+          for (final art in [image.first, image.last]) {
+            expect(frame.contains(t.getTopLeft(art)), isTrue);
+            expect(frame.contains(t.getBottomRight(art)), isTrue);
+          }
+        case DetailStyle.card:
+          expect(t.getTopLeft(find.text('1 trek')).dy, greaterThan(t.getBottomLeft(image).dy));
+      }
+      expect(find.text('Baca selengkapnya'), findsOneWidget);
+      expect(find.text('Genre 8'), findsNothing);
+      expect(t.takeException(), isNull);
+    }
+    await t.tap(find.text('Baca selengkapnya'));
+    await t.pumpAndSettle();
+    expect(find.text('Tampilkan lebih sedikit'), findsOneWidget);
+    await t.tap(find.text('Tampilkan lebih sedikit'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Lihat semua'));
+    await t.pumpAndSettle();
+    expect(find.text('Genre 8'), findsOneWidget);
+    Navigator.pop(t.element(find.text('Genre 8')));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Perluas'));
+    await t.pumpAndSettle();
+    expect(find.text('Genre 8'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+    final restored = ProviderContainer();
+    addTearDown(restored.dispose);
+    expect(restored.read(detailStyleProvider), DetailStyle.card);
+    expect(restored.read(librarySelectorProvider), LibrarySelector.shelves);
+    expect(restored.read(libraryLayoutProvider), LibraryLayout.list);
+  });
+
+  testWidgets('ASMR.one keeps its existing layout even with a saved external style', (t) async {
+    await StorageService.setString('extension_detail_style', 'wave');
+    await show(t, work);
+    await t.pumpAndSettle();
+    expect(find.byType(ExtensionDetailHeader), findsNothing);
+    expect(find.byType(DetailBox), findsNothing);
+    expect(find.byIcon(Icons.more_vert), findsNothing);
+    expect(find.byKey(const ValueKey('detail-source-picker')), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, 'ASMR.one'), findsOneWidget);
+    expect(find.text('track ASMR.one'), findsOneWidget);
+    await choose(t, second.label);
+    expect(t.widget<ExtensionDetailHeader>(find.byType(ExtensionDetailHeader)).style, DetailStyle.wave);
+    await choose(t, one.label);
+    expect(find.byType(ExtensionDetailHeader), findsNothing);
+    expect(find.text('track ASMR.one'), findsOneWidget);
+  });
+
   testWidgets('RJ01712946 Automatic offers Jina for a saved public link with catalog punctuation', (t) async {
     const target = Work(
       id: 1712946, title: 'Fixture', sourceId: 'RJ01712946', duration: 5086,
@@ -659,6 +869,9 @@ void main() {
     await t.tap(find.text(tryReader));
     await t.pumpAndSettle();
     expect(find.text('Putar semua (8)'), findsOneWidget);
+    expect(find.textContaining('RJ01790699'), findsOneWidget);
+    expect(find.text('8 trek'), findsOneWidget);
+    expect(find.text('Dengarkan'), findsOneWidget);
     expect(find.text(tryReader), findsNothing);
     final files = t.widget<UnifiedResourceFiles>(find.byType(UnifiedResourceFiles)).files;
     expect(files.resolved.source, readerRef);
@@ -871,7 +1084,7 @@ void main() {
     await show(t, work, adapter: HentaiAsmrSourceAdapter(dio: dio), playback: player);
     expect(find.text('track JapaneseASMR'), findsOneWidget);
     requests.clear();
-    await t.tap(find.widgetWithText(ChoiceChip, kind.label));
+    await choose(t, kind.label);
     await t.pumpAndSettle();
     expect(find.textContaining('HentaiASMR menolak akses langsung (HTTP 403)'), findsOneWidget);
     expect(find.textContaining('private response'), findsNothing);
@@ -1066,8 +1279,7 @@ void main() {
     expect(find.text('Circle: Studio A  |  Pengisi suara: Nara'), findsOneWidget);
     expect(find.text('12:30  ·  R15'), findsOneWidget);
     expect(find.text('Tanggal rilis: 2026-09-10'), findsOneWidget);
-    await t.tap(find.text('Tag (4)'));
-    await t.pumpAndSettle();
+    expect(find.text('Genre / Tag (4)'), findsOneWidget);
     for (final label in ['Menjilat telinga', 'Bisikan', 'Relaksasi', 'Ear Cleaning']) {
       expect(find.text(label), findsOneWidget);
     }
@@ -1093,13 +1305,9 @@ void main() {
     expect(find.textContaining('Subtitle · Jepang'), findsOneWidget);
     expect(find.text('Tanggal rilis: 2026-09-08'), findsOneWidget);
     expect(find.byTooltip('Putar a_nk0'), findsOneWidget);
-    expect(find.textContaining('The rain falls'), findsNothing);
-    await t.tap(find.text('Deskripsi'));
-    await t.pumpAndSettle();
+    expect(find.text('Deskripsi'), findsOneWidget);
     expect(find.text((netInfo['g'] as String).split('<br>').last), findsOneWidget);
-    await t.tap(find.text('Deskripsi'));
-    await t.pumpAndSettle();
-    expect(find.textContaining('The rain falls'), findsNothing);
+    expect(find.text('Baca selengkapnya'), findsNothing);
     await t.tap(find.text('Lanjutkan mendengarkan\na_nk0 · 00:45'));
     await t.pumpAndSettle();
     expect(playback.position, const Duration(seconds: 45));
@@ -1291,11 +1499,13 @@ void main() {
     queue.emit(DownloadStatus.completed);
     await t.pumpAndSettle();
     expect(find.text('Tersedia offline'), findsOneWidget);
+    expect(find.text('Offline 1/1'), findsOneWidget);
     queue.paths.clear();
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pumpAndSettle();
     expect(find.text('Tersedia offline'), findsNothing);
+    expect(find.text('Offline 1/1'), findsNothing);
     expect(find.text('Belum diunduh'), findsOneWidget);
     expect(find.byTooltip('Unduh file'), findsOneWidget);
   });
@@ -1382,7 +1592,7 @@ void main() {
       await t.pumpAndSettle();
       expect(
         find.descendant(
-          of: find.widgetWithText(Card, 'Rainfall'),
+          of: find.descendant(of: find.byType(UnifiedResourceFiles), matching: find.widgetWithText(Card, 'Rainfall')),
           matching: find.text(label),
         ),
         findsOneWidget,
@@ -1495,11 +1705,9 @@ void main() {
     expect(playback.currentTrack!.sourceTrackId, 'chapter-4');
     expect(playback.currentTrack!.startOffset, const Duration(minutes: 10));
     expect(playback.position, const Duration(seconds: 45));
-    await t.tap(find.text('Tag (3)'));
-    await t.pumpAndSettle();
+    expect(find.text('Genre / Tag (3)'), findsOneWidget);
     expect(find.text('Stereo'), findsOneWidget);
-    await t.tap(find.text('Deskripsi'));
-    await t.pumpAndSettle();
+    expect(find.text('Deskripsi'), findsOneWidget);
     expect(find.text('A quiet evening.'), findsOneWidget);
   });
 
@@ -1518,7 +1726,7 @@ void main() {
       expect(find.text('Koleksi'), findsOneWidget);
       expect(
         t.getTopLeft(find.text('Favorit')).dy,
-        greaterThan(t.getTopLeft(find.text('Resource Files')).dy),
+        lessThan(t.getTopLeft(find.text('Resource Files')).dy),
       );
       await t.tap(find.byIcon(Icons.bookmark_border));
       await t.pumpAndSettle();
@@ -1609,20 +1817,19 @@ void main() {
       );
       expect(t.widget<Text>(find.text(title.trim())).style!.fontSize, 16);
       expect(find.textContaining('Subtitle · Japanese'), findsOneWidget);
-      expect(find.textContaining('★ 4.5  ·  ¥400  ·  70 sold'), findsOneWidget);
+      expect(find.bySemanticsLabel('Rating 4.5'), findsOneWidget);
+      expect(find.text('¥400  ·  70 sold'), findsOneWidget);
       expect(
         find.text('Circle: Circle One  |  Voice Actors: Performer'),
         findsOneWidget,
       );
       expect(find.text('Release Date: 2026-08-02'), findsOneWidget);
-      expect(find.text('Notes'), findsNothing);
-      await t.tap(find.text('Description'));
-      await t.pumpAndSettle();
+      expect(find.text('Description'), findsOneWidget);
       expect(find.text('Notes'), findsOneWidget);
-      await t.tap(find.text('Description'));
-      await t.pumpAndSettle();
-      expect(find.text('Notes'), findsNothing);
-      await t.tap(find.text('Tags (15)'));
+      expect(find.text('Read more'), findsNothing);
+      expect(find.text('Genre / Tags (15)'), findsOneWidget);
+      expect(find.text('Genre 14'), findsNothing);
+      await t.tap(find.text('Expand'));
       await t.pumpAndSettle();
       expect(find.text('Genre 14'), findsOneWidget);
       expect(find.byTooltip('Download files'), findsNothing);
@@ -1634,6 +1841,8 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text(title.trim()), findsOneWidget);
       expect(find.textContaining('Long track title'), findsOneWidget);
+      await t.scrollUntilVisible(find.textContaining('Showing the previous list'), 350,
+          scrollable: find.byType(Scrollable).first);
       expect(find.textContaining('Showing the previous list'), findsOneWidget);
       expect(find.textContaining('private'), findsNothing);
     },
@@ -1905,7 +2114,7 @@ void main() {
       expect(find.text('Tersedia offline'), findsNWidgets(2));
       for (final file in ['readme.txt', 'extra.png']) {
         final button = find.descendant(
-          of: find.widgetWithText(Card, file),
+          of: find.widgetWithText(Row, file),
           matching: find.byType(IconButton),
         );
         final open = t.widget<IconButton>(button).onPressed!;
@@ -2234,7 +2443,7 @@ void unsafeWindow;
       'Sumber: EroVoice · Khusus unduhan',
       'Tidak bisa diputar langsung dari EroVoice.',
       'Tanggal rilis: 2026-09-02',
-      'Tag (2)',
+      'Genre / Tag (2)',
       'Deskripsi',
       'Rain.mp3',
       'Garden.zip',
@@ -2251,16 +2460,18 @@ void unsafeWindow;
     expect(find.textContaining('Pengisi suara: Nara'), findsOneWidget);
     expect(find.byTooltip('Terjemahkan nama folder dan file'), findsOneWidget);
     expect(find.text('Belum diunduh'), findsNWidgets(2));
+    expect(find.text('Dengarkan'), findsNothing);
+    expect(find.text('Unduh'), findsOneWidget);
     expect(find.byIcon(Icons.play_arrow), findsNothing);
     expect(
       t.getTopLeft(find.text('Favorit')).dy,
-      greaterThan(t.getTopLeft(find.text('Garden.zip')).dy),
+      lessThan(t.getTopLeft(find.text('Garden.zip')).dy),
     );
     expect(
       t.getTopLeft(find.byTooltip('Unduh file')).dx,
-      lessThan(t.getTopLeft(find.byIcon(Icons.bookmark_border)).dx),
+      lessThan(t.getTopLeft(find.byIcon(Icons.more_vert)).dx),
     );
-    await t.tap(find.byTooltip('Unduh file'));
+    await t.tap(find.text('Unduh'));
     await t.pumpAndSettle();
     await t.tap(find.widgetWithText(CheckboxListTile, 'Garden.zip'));
     await t.pump();
@@ -2396,7 +2607,7 @@ void unsafeWindow;
     await t.tap(find.text('Bonus'));
     await t.pumpAndSettle();
     for (final name in ['art.png', 'scenario.txt']) {
-      final button = find.descendant(of: find.widgetWithText(Card, name), matching: find.byType(IconButton));
+      final button = find.descendant(of: find.widgetWithText(Row, name), matching: find.byType(IconButton));
       final open = t.widget<IconButton>(button).onPressed!;
       await t.runAsync(() async {
         routes.nextDialog = Completer<void>();
@@ -2556,6 +2767,8 @@ void unsafeWindow;
     b.tracks = () async => throw StateError('provider unavailable');
     await show(t, work);
     final manualCalls = a.calls;
+    expect(find.text('Pilih sumber lain'), findsOneWidget);
+    expect(find.text('Otomatis'), findsOneWidget);
     await choose(t, 'Otomatis');
     expect(await UnifiedSourcePreferences.loadPreferredSource(), isNull);
     expect(find.text('track ASMR.one'), findsOneWidget);
