@@ -40,6 +40,7 @@ import '../sources/unified_source_provider.dart';
 import '../sources/unified_source_registry.dart';
 import '../utils/local_file_url.dart';
 import '../utils/source_request_headers.dart';
+import '../widgets/extension_detail_header.dart';
 import '../widgets/global_audio_player_wrapper.dart';
 import '../widgets/review_progress_dialog.dart';
 import '../widgets/unified_resource_files.dart';
@@ -159,6 +160,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   void didUpdateWidget(UnifiedWorkDetailScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.work != oldWidget.work || widget.historySource != oldWidget.historySource) {
+      _chooseDownloads = widget.chooseDownloads;
       _hydratedBundle = null;
       _preferredSource = null;
       _fromHistory = false;
@@ -697,6 +699,57 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     await load;
   }
 
+  Future<void> _pickSource(UnifiedWorkBundle bundle, UnifiedSourceKind? selected, UnifiedFiles? files) async {
+    final generation = _generation;
+    final service = ref.read(unifiedSourceServiceProvider);
+    final choices = bundle.sources.map((s) => s.source).toSet();
+    final result = await showModalBottomSheet<({UnifiedSourceKind? source})>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (sheet) {
+        Widget option(UnifiedSourceKind? kind, String subtitle, {bool enabled = true}) => ListTile(
+          enabled: enabled,
+          selected: selected == kind,
+          leading: Icon(kind == null ? Icons.auto_awesome : kind.isDownloadOnly
+              ? Icons.file_download_outlined : Icons.headphones),
+          title: Text(kind?.label ?? _text('Otomatis', 'Automatic')),
+          subtitle: Text(subtitle),
+          trailing: selected == kind ? const Icon(Icons.check) : null,
+          onTap: () => Navigator.pop(sheet, (source: kind)),
+        );
+        String capability(UnifiedSourceKind kind) {
+          if (kind.isDownloadOnly) return _text('Khusus unduhan', 'Download only');
+          if (!service.availableForPlayback(bundle, kind)) return _text('Tidak tersedia', 'Unavailable');
+          if (kind == _source?.source) {
+            if (_loadingTracks) return _text('Memeriksa file…', 'Checking files…');
+            return [
+              if (_tracks.isNotEmpty) _text('Audio tersedia', 'Audio available')
+              else _text('Audio belum tersedia', 'Audio unavailable'),
+              if (files?.canChoose == true) _text('Unduh', 'Download'),
+            ].join(' · ');
+          }
+          return kind.canDownload
+              ? _text('Cek audio dan unduhan', 'Check audio and downloads')
+              : _text('Cek audio', 'Check audio');
+        }
+        return SafeArea(child: ListView(shrinkWrap: true, children: [
+          ListTile(title: Text(_text('Pilih sumber', 'Choose source'),
+              style: Theme.of(sheet).textTheme.titleLarge)),
+          option(null, bundle.canPlay
+              ? _text('Coba sumber audio yang tersedia', 'Try available audio sources')
+              : _text('Khusus unduhan', 'Download only')),
+          for (final kind in choices)
+            option(kind, capability(kind),
+                enabled: kind.isDownloadOnly || service.availableForPlayback(bundle, kind)),
+        ]));
+      },
+    );
+    if (result == null || !_active(generation)) return;
+    await _select(result.source);
+  }
+
   void _message(String message) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 
@@ -869,18 +922,16 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   Widget build(BuildContext context) {
     final bundle = _bundle;
     final source = _source;
+    final external = source != null && source.source != UnifiedSourceKind.asmrOne;
     final work = _detail ?? (source == null ? widget.work : _catalog(source));
     final s = S.of(context);
     final auth = ref.watch(authProvider);
     final style = Theme.of(context).textTheme;
     final loading = ref.watch(localWorkMarksProvider).isLoading;
     final status = ref.read(localWorkMarksProvider.notifier).markFor(work)?.status;
-    final code = work.sourceId?.trim();
-    final label = code != null && code.isNotEmpty && !code.contains('://')
-        ? code
-        : (source?.localId.contains('://') == false
-              ? source!.localId
-              : _text('Detail karya', 'Work details'));
+    final code = [work.sourceId?.trim(), source?.localId].whereType<String>()
+        .where((id) => id.isNotEmpty && !id.contains('://')).firstOrNull;
+    final label = code ?? _text('Detail karya', 'Work details');
     final title = work.title
         .trim()
         .replaceFirst(
@@ -962,6 +1013,31 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         only ? 'Rating ${work.age!.trim()}' : work.age!.trim(),
       if (only || _readerDownloadsOnly) downloadOnly,
     ];
+    final sourceText = [
+      '${_text("Sumber", "Source")}: ${only ? source!.source.label : manual?.label ?? auto}',
+      if (only) downloadOnly,
+      if (source != null && manual == null && !only) source.source.label,
+      if (source != null && !only &&
+          (transcript != null || (!net && (activeSubtitle || work.hasSubtitle == true)) ||
+              files?.hasSubtitle == true))
+        [s.subtitleBadge, ...net ? languages.map(_subtitleLanguage).toSet() : languages].join(' · '),
+    ].join(' · ');
+    final pickSource = external && bundle != null
+        ? () => _pickSource(bundle, only ? source.source : manual, files)
+        : null;
+    final sourceRow = Row(children: [
+      Expanded(child: Text(sourceText, style: style.labelLarge)),
+      if (pickSource != null) const Icon(Icons.expand_more),
+      IconButton(onPressed: _refresh, tooltip: refresh, icon: const Icon(Icons.refresh)),
+      if (source != null)
+        IconButton(
+          onPressed: () => _openSource(source),
+          tooltip: '${_text("Buka", "Open")} ${source.source.label}',
+          icon: const Icon(Icons.open_in_new),
+        ),
+    ]);
+    final offlineCount = only ? _tracks.length : !external || _offline.isEmpty ? 0 :
+        _tracks.where((track) => _offline.containsKey(files?.taskHash(track.hash))).length;
     // Only already resolved recommendations for a verified native mirror
     // apply here. External tag and actor IDs are not Kikoeru IDs.
     final filter = ref.watch(catalogFilterProvider);
@@ -1025,49 +1101,53 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
             children: sections([
-              _cover(work),
-              const SizedBox(height: 12),
-              Text(
-                title.isEmpty ? work.title : title,
-                style: style.titleMedium?.copyWith(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-              if (details.isNotEmpty)
-                Padding(padding: const EdgeInsets.only(top: 6), child: Text(details.join('  ·  '))),
+              if (external) ...[
+                ExtensionDetailHeader(
+                  style: ref.watch(detailStyleProvider),
+                  cover: (fit) => _artwork(work, fit, auth),
+                  title: title.isEmpty ? work.title : title,
+                  code: code == null ? '' : '${_text("Kode", "Code")}: $code',
+                  credits: _credits(work),
+                  summary: [
+                    if (details.isNotEmpty) details.join('  ·  '),
+                    if (_tracks.isNotEmpty)
+                      '${_tracks.length} ${_text("trek", _tracks.length == 1 ? "track" : "tracks")}',
+                    if (offlineCount > 0) 'Offline $offlineCount/${_tracks.length}',
+                  ],
+                ),
+              ] else ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: AspectRatio(aspectRatio: 16 / 9, child: ColoredBox(
+                    color: Theme.of(context).colorScheme.surfaceContainerLow,
+                    child: _artwork(work, BoxFit.contain, auth),
+                  )),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  title.isEmpty ? work.title : title,
+                  style: style.titleMedium?.copyWith(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                if (details.isNotEmpty)
+                  Padding(padding: const EdgeInsets.only(top: 6), child: Text(details.join('  ·  '))),
+              ],
               if (_loadingDetail) const LinearProgressIndicator(),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      [
-                        '${_text("Sumber", "Source")}: ${only ? source!.source.label : manual?.label ?? auto}',
-                        if (only) downloadOnly,
-                        if (source != null && manual == null && !only) source.source.label,
-                        if (source != null &&
-                            !only &&
-                            (transcript != null ||
-                                (!net && (activeSubtitle || work.hasSubtitle == true)) ||
-                                files?.hasSubtitle == true))
-                          [
-                            s.subtitleBadge,
-                            ...net ? languages.map(_subtitleLanguage).toSet() : languages,
-                          ].join(' · '),
-                      ].join(' · '),
-                      style: style.labelLarge,
+              if (pickSource != null)
+                Card.outlined(
+                  clipBehavior: Clip.antiAlias,
+                  margin: const EdgeInsets.symmetric(vertical: 12),
+                  child: Semantics(
+                    button: true,
+                    label: _text('Pilih sumber', 'Choose source'),
+                    child: InkWell(
+                      key: const ValueKey('detail-source-picker'),
+                      onTap: pickSource,
+                      child: Padding(padding: const EdgeInsetsDirectional.only(start: 14), child: sourceRow),
                     ),
                   ),
-                  IconButton(
-                    onPressed: _refresh,
-                    tooltip: refresh,
-                    icon: const Icon(Icons.refresh),
-                  ),
-                  if (source != null)
-                    IconButton(
-                      onPressed: () => _openSource(source),
-                      tooltip: '${_text("Buka", "Open")} ${source.source.label}',
-                      icon: const Icon(Icons.open_in_new),
-                    ),
-                ],
-              ),
+                )
+              else
+                sourceRow,
               if (only)
                 Text(
                   _text(
@@ -1075,7 +1155,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     'Direct playback is unavailable from EroVoice.',
                   ),
                 ),
-              if (bundle != null && (bundle.sources.length > 1 || _preferredSource != null))
+              if (!external && bundle != null && (bundle.sources.length > 1 || _preferredSource != null))
                 Wrap(
                   spacing: 6,
                   runSpacing: 4,
@@ -1105,6 +1185,20 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     'Your choice: ${_preferredSource!.label}. Unavailable here. Your preference is saved.',
                   ),
                 ),
+              if (external && (only || _readerDownloadsOnly) && files != null)
+                StreamBuilder<List<DownloadTask>>(
+                  stream: files.queue.tasksStream,
+                  builder: (context, _) {
+                    final canChoose = files.canChoose;
+                    if (!canChoose && !files.hasPages) return const SizedBox.shrink();
+                    final generation = _generation;
+                    return FilledButton.icon(
+                      onPressed: canChoose ? () => files.choose(context, () => _active(generation)) : _showResources,
+                      icon: Icon(canChoose ? Icons.file_download_outlined : Icons.folder_open_outlined),
+                      label: Text(canChoose ? _text('Unduh', 'Download') : _text('Pilih tautan unduhan', 'Choose download link')),
+                    );
+                  },
+                ),
               if (resume != null && files != null) ...[
                 const SizedBox(height: 8),
                 FilledButton.icon(
@@ -1115,9 +1209,15 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     '${_tracks[resume.index].title} · ${unifiedTime(resume.position)}',
                   ),
                 ),
-              ],
+              ] else if (external && !only && !_readerDownloadsOnly && files != null && _tracks.isNotEmpty)
+                FilledButton.icon(
+                  onPressed: () => _play(files, 0, all: true),
+                  icon: const Icon(Icons.headphones),
+                  label: Text(_text('Dengarkan', 'Listen')),
+                ),
+              if (external) UnifiedWorkLibraryActions(work: work),
               const SizedBox(height: 12),
-              if (source != null) ..._metadata(work),
+              if (source != null) ..._metadata(work, showCredits: !external),
               if (_detailError)
                 Text(_text('Detail belum dapat diperbarui.', 'Could not refresh details.')),
               const SizedBox(height: 12),
@@ -1188,6 +1288,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                   icon: const Icon(Icons.refresh),
                   label: Text(s.retry),
                 ),
+              if (pickSource != null && (_trackError || _detailError || unreadable) && bundle!.sources.length > 1)
+                Wrap(alignment: WrapAlignment.center, children: [
+                  TextButton(onPressed: pickSource,
+                    child: Text(_text('Pilih sumber lain', 'Choose another source'))),
+                  if (manual != null || only)
+                    TextButton(onPressed: () => _select(null), child: Text(auto)),
+                ]),
               if (source != null) ...[
                 if (unreadable)
                   TextButton.icon(
@@ -1195,8 +1302,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                     icon: const Icon(Icons.open_in_new),
                     label: Text(_text('Buka EroVoice', 'Open EroVoice')),
                   ),
-                const SizedBox(height: 12),
-                UnifiedWorkLibraryActions(work: work),
+                if (!external) ...[
+                  const SizedBox(height: 12),
+                  UnifiedWorkLibraryActions(work: work),
+                ],
               ],
               if (related.isNotEmpty) ...[
                 Text(_text('Karya terkait', 'Related Works'), style: style.titleMedium),
@@ -1235,8 +1344,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     return (index: index, position: latest.position);
   }
 
-  Widget _cover(Work work) {
-    final auth = ref.watch(authProvider);
+  Widget _artwork(Work work, BoxFit fit, AuthState auth) {
     final url =
         (_source == null
             ? null
@@ -1245,24 +1353,15 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                 AudioFileUrlResolver.serverUri(auth.host) != null
             ? work.getCoverImageUrl(auth.host!, token: auth.token)
             : null);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: AspectRatio(
-        aspectRatio: 16 / 9,
-        child: ColoredBox(
-          color: Theme.of(context).colorScheme.surfaceContainerLow,
-          child: url == null
-              ? const Icon(Icons.graphic_eq, size: 64)
-              : CachedNetworkImage(
-                  key: ValueKey(url),
-                  imageUrl: url,
-                  httpHeaders: sourceImageHeadersFor(url),
-                  fit: BoxFit.contain,
-                  errorWidget: (_, __, ___) => const Icon(Icons.broken_image_outlined),
-                ),
-        ),
-      ),
-    );
+    return url == null
+        ? const Icon(Icons.graphic_eq, size: 64)
+        : CachedNetworkImage(
+            key: ValueKey(url),
+            imageUrl: url,
+            httpHeaders: sourceImageHeadersFor(url),
+            fit: fit,
+            errorWidget: (_, __, ___) => const Icon(Icons.broken_image_outlined),
+          );
   }
 
   String _subtitleLanguage(String value) => switch (value.toLowerCase()) {
@@ -1272,7 +1371,17 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     _ => value,
   };
 
-  List<Widget> _metadata(Work work) {
+  String _credits(Work work) {
+    final circle = work.name?.trim() ?? '';
+    final voices = work.vas?.map((v) => v.name.trim()).where((name) => name.isNotEmpty).toSet();
+    return [
+      if (circle.isNotEmpty) 'Circle: $circle',
+      if (voices != null && voices.isNotEmpty)
+        '${_text("Pengisi suara", "Voice Actors")}: ${voices.join(", ")}',
+    ].join('  |  ');
+  }
+
+  List<Widget> _metadata(Work work, {required bool showCredits}) {
     final circle = work.name?.trim() ?? '';
     final voices = (work.vas ?? <Va>[])
         .map((v) => v.name.trim())
@@ -1290,14 +1399,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final description = work.description?.trim() ?? '';
     final release = work.release?.trim() ?? '';
     return [
-      if (circle.isNotEmpty || voices.isNotEmpty)
-        Text(
-          [
-            if (circle.isNotEmpty) 'Circle: $circle',
-            if (voices.isNotEmpty)
-              '${_text("Pengisi suara", "Voice Actors")}: ${voices.join(", ")}',
-          ].join('  |  '),
-        ),
+      if (showCredits && (circle.isNotEmpty || voices.isNotEmpty)) Text(_credits(work)),
       if (tags.isNotEmpty)
         ExpansionTile(
           key: ValueKey((_source, 'tags')),
