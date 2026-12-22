@@ -2,6 +2,25 @@ import 'package:flutter/material.dart';
 
 import '../providers/work_detail_display_provider.dart';
 
+class DetailBox extends StatelessWidget {
+  const DetailBox({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Card.outlined(
+      margin: const EdgeInsets.only(bottom: 10),
+      color: colors.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      child: Padding(padding: const EdgeInsets.all(12), child: child),
+    );
+  }
+}
+
 /// The picker and the live page use the same layouts. Only the page loads artwork.
 class ExtensionDetailHeader extends StatelessWidget {
   const ExtensionDetailHeader({
@@ -9,14 +28,21 @@ class ExtensionDetailHeader extends StatelessWidget {
     required this.style,
     required this.cover,
     required this.title,
-    required this.code,
     required this.credits,
+    required this.source,
+    this.actions,
+    this.tracks,
+    this.rating,
     this.summary = const [],
   });
 
   final DetailStyle style;
   final Widget Function(BoxFit) cover;
-  final String title, code, credits;
+  final String title, credits;
+  final Widget source;
+  final Widget? actions;
+  final String? tracks;
+  final double? rating;
   final List<String> summary;
 
   @override
@@ -24,31 +50,61 @@ class ExtensionDetailHeader extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     Widget art(double ratio, {BoxFit fit = BoxFit.contain}) => ClipRRect(
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(12),
       child: AspectRatio(
         aspectRatio: ratio,
-        child: ColoredBox(color: colors.surfaceContainerLow, child: cover(fit)),
+        child: ColoredBox(color: colors.surfaceContainerHighest, child: cover(fit)),
       ),
     );
-    Widget info({bool centered = false}) {
+    final items = [if (tracks != null && style != DetailStyle.hero) tracks!, ...summary];
+    final stats = items.isEmpty && rating == null
+        ? const SizedBox.shrink()
+        : Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              alignment: style == DetailStyle.wave ? WrapAlignment.center : WrapAlignment.start,
+              children: [
+                for (final item in items)
+                  Text(item, style: theme.textTheme.labelMedium?.copyWith(color: colors.primary)),
+                if (rating != null)
+                  Semantics(
+                    container: true,
+                    label: 'Rating $rating',
+                    excludeSemantics: true,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.star_rounded, size: 16, color: colors.primary),
+                        const SizedBox(width: 3),
+                        Text(
+                          '$rating',
+                          style: theme.textTheme.labelMedium?.copyWith(color: colors.primary),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          );
+    Widget info({bool centered = false, bool withStats = false, bool withSource = false}) {
       final align = centered ? TextAlign.center : TextAlign.start;
       return Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: centered ? CrossAxisAlignment.center : CrossAxisAlignment.start,
         children: [
-          if (code.isNotEmpty)
-            Text(
-              code,
-              textAlign: align,
-              style: theme.textTheme.labelLarge?.copyWith(color: colors.primary),
-            ),
           if (title.isNotEmpty)
             Semantics(
               header: true,
               child: Text(
                 title,
                 textAlign: align,
-                style: theme.textTheme.titleMedium?.copyWith(fontSize: 16, fontWeight: FontWeight.bold),
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontSize: style == DetailStyle.hero ? 20 : 16,
+                  height: 1.25,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
           if (credits.isNotEmpty)
@@ -57,124 +113,118 @@ class ExtensionDetailHeader extends StatelessWidget {
               child: Text(
                 credits,
                 textAlign: align,
-                style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+                style: theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
               ),
             ),
+          if (withStats) stats,
+          if (withSource) ...[const SizedBox(height: 8), source],
         ],
       );
     }
 
-    Widget stacked(Widget image, {bool centered = false}) => Column(
-      crossAxisAlignment: centered ? CrossAxisAlignment.center : CrossAxisAlignment.stretch,
-      children: [
-        image,
-        const SizedBox(height: 12),
-        info(centered: centered),
-      ],
-    );
-    final header = switch (style) {
-      DetailStyle.classic => LayoutBuilder(
-        builder: (context, constraints) {
-          final scaled = MediaQuery.textScalerOf(context).scale(16);
-          if (constraints.maxWidth < 230 || scaled > 24) {
-            return stacked(Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: SizedBox(width: 144, child: art(1)),
-            ));
-          }
-          return Row(
+    Widget sideBySide(double fraction, double ratio, {bool shelf = false}) => LayoutBuilder(
+      builder: (context, constraints) {
+        final width = (constraints.maxWidth * fraction).clamp(64.0, 240.0);
+        final image = SizedBox(width: width, child: art(ratio));
+        final copy = info(withStats: style != DetailStyle.card, withSource: shelf);
+        if (constraints.maxWidth - width < MediaQuery.textScalerOf(context).scale(105)) {
+          return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(width: (constraints.maxWidth * .39).clamp(88, 260), child: art(1)),
-              const SizedBox(width: 14),
-              Expanded(child: info()),
-            ],
+            children: [image, const SizedBox(height: 8), copy],
           );
-        },
-      ),
-      DetailStyle.hero => stacked(art(16 / 9)),
-      DetailStyle.shelf => stacked(
-        Column(
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 200),
-              child: FractionallySizedBox(widthFactor: .88, child: art(.76)),
-            ),
-            Container(
-              height: 7,
-              decoration: BoxDecoration(
-                color: colors.secondaryContainer,
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
+            image,
+            const SizedBox(width: 12),
+            Expanded(child: copy),
           ],
+        );
+      },
+    );
+    Widget wave() => Row(
+      children: [
+        Expanded(
+          child: ExcludeSemantics(
+            child: ClipOval(child: art(1, fit: BoxFit.cover)),
+          ),
         ),
-        centered: true,
-      ),
-      DetailStyle.wave => stacked(
-        Row(
-          children: [
-            Expanded(
-              child: ExcludeSemantics(
-                child: ClipOval(child: art(1, fit: BoxFit.cover)),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: ExcludeSemantics(
-                child: Row(
-                  children: [
-                    for (final h in [12, 25, 40, 18, 52, 72, 34, 18, 48, 32, 12])
-                      Expanded(
-                        child: FractionallySizedBox(
-                          widthFactor: .5,
-                          child: Container(
-                            height: h.toDouble(),
-                            decoration: BoxDecoration(
-                              color: colors.primary,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                          ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: ExcludeSemantics(
+            child: Row(
+              children: [
+                for (final h in [12, 25, 40, 18, 52, 72, 34, 18, 48, 32, 12])
+                  Expanded(
+                    child: FractionallySizedBox(
+                      widthFactor: .5,
+                      child: Container(
+                        height: h.toDouble(),
+                        decoration: BoxDecoration(
+                          color: colors.primary,
+                          borderRadius: BorderRadius.circular(6),
                         ),
                       ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(child: art(1)),
-          ],
-        ),
-        centered: true,
-      ),
-      DetailStyle.card => stacked(art(2.2)),
-    };
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        header,
-        if (summary.isNotEmpty)
-          Container(
-            margin: const EdgeInsets.only(top: 12),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: colors.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Wrap(
-              spacing: 16,
-              runSpacing: 6,
-              alignment: WrapAlignment.spaceEvenly,
-              children: [for (final item in summary) Text(item, style: theme.textTheme.labelLarge)],
+                    ),
+                  ),
+              ],
             ),
           ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(child: art(1)),
       ],
     );
-    if (style != DetailStyle.card) return content;
-    return Card.outlined(
-      margin: EdgeInsets.zero,
-      color: colors.surfaceContainer,
-      child: Padding(padding: const EdgeInsets.all(16), child: content),
+    final hero = style == DetailStyle.hero;
+    final box = DetailBox(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (style == DetailStyle.classic) ...[
+            sideBySide(.39, 1.25),
+            const SizedBox(height: 8),
+            source,
+          ] else if (hero)
+            info(withStats: true)
+          else if (style == DetailStyle.shelf)
+            sideBySide(.34, .68, shelf: true)
+          else if (style == DetailStyle.wave) ...[
+            wave(),
+            const SizedBox(height: 10),
+            info(centered: true, withStats: true),
+            const SizedBox(height: 8),
+            source,
+          ] else ...[
+            sideBySide(.25, 1),
+            const Divider(height: 12),
+            if (items.isNotEmpty || rating != null) ...[stats, const SizedBox(height: 8)],
+            source,
+          ],
+          if (actions != null) ...[const SizedBox(height: 6), actions!],
+        ],
+      ),
+    );
+    if (!hero) return box;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(child: source),
+            if (tracks != null)
+              Container(
+                constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .28),
+                padding: const EdgeInsetsDirectional.only(start: 8),
+                child: Text(tracks!, style: theme.textTheme.labelLarge?.copyWith(color: colors.primary)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        art(16 / 9),
+        const SizedBox(height: 10),
+        box,
+      ],
     );
   }
 }
@@ -219,7 +269,13 @@ Future<DetailStyle?> previewDetailStyle(BuildContext context, DetailStyle curren
                 style: selected,
                 cover: (_) => Icon(Icons.landscape_outlined, size: 48, color: theme.colorScheme.primary),
                 title: id ? 'Judul karya' : 'Work title',
-                code: id ? 'Kode RJ' : 'RJ code',
+                source: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text(id ? 'Sumber' : 'Source'),
+                  trailing: const Icon(Icons.expand_more),
+                ),
+                tracks: id ? 'Trek' : 'Tracks',
                 credits: id ? 'Circle · Pengisi suara' : 'Circle · Voice actors',
               ),
               const SizedBox(height: 16),

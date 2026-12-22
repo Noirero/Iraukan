@@ -4,11 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
-import '../providers/library_display_provider.dart';
-import '../providers/work_detail_display_provider.dart';
-import '../widgets/extension_detail_header.dart';
-import '../widgets/radio_option_group.dart';
-import '../widgets/settings_option_dialog.dart';
+import '../widgets/detail_appearance_menu.dart';
 import 'about_screen.dart';
 import 'account_management_screen.dart';
 import 'app_lock_settings_screen.dart';
@@ -35,25 +31,6 @@ class SettingsHubScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = _Copy.of(context);
-    final id = Localizations.localeOf(context).languageCode == 'id';
-    final detailStyle = ref.watch(detailStyleProvider);
-    _Item choice<T extends Enum>(IconData icon, String title, NotifierProvider<LibraryChoice<T>, T> provider,
-        List<T> values, String Function(T) label) {
-      final current = ref.watch(provider);
-      return _Item(icon, title, label(current), () => showDialog<void>(
-        context: context,
-        builder: (_) => CommonOptionDialog<T>(
-          title: title,
-          icon: icon,
-          value: current,
-          options: [for (final v in values) RadioOption(value: v, title: Text(label(v)))],
-          onChanged: (value) {
-            ref.read(provider.notifier).select(value);
-            return true;
-          },
-        ),
-      ));
-    }
 
     return Scaffold(
       appBar: AppBar(
@@ -164,18 +141,8 @@ class SettingsHubScreen extends ConsumerWidget {
                 S.of(context).uiSettingsSubtitle,
                 () => _push(context, const UiSettingsScreen()),
               ),
-              _Item(Icons.view_quilt_outlined, id ? 'Gaya halaman detail' : 'Detail page style',
-                  id ? detailStyle.id : detailStyle.en, () async {
-                final style = await previewDetailStyle(context, detailStyle);
-                if (style != null && context.mounted) ref.read(detailStyleProvider.notifier).select(style);
-              }),
-              choice(Icons.view_week_outlined, id ? 'Gaya pemilih Koleksi' : 'Library selector style',
-                  librarySelectorProvider, LibrarySelector.values, (v) => id ? v.id : v.en),
-              choice(Icons.grid_view, id ? 'Mode tampilan karya lokal' : 'Local work layout',
-                  libraryLayoutProvider, LibraryLayout.values, (v) => id ? v.id : v.en),
-              choice(Icons.sell_outlined, id ? 'Tag karya lokal' : 'Local work tags',
-                  libraryTagsProvider, LibraryTags.values, (v) => v == LibraryTags.compact
-                      ? (id ? 'Ringkas' : 'Compact') : (id ? 'Tampilkan semua' : 'Show all')),
+              for (final item in appearanceChoices(context, ref, includeTags: true))
+                _Item(item.icon, item.title, item.value, item.open),
             ],
           ),
           _gap,
