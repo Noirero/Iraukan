@@ -1025,6 +1025,7 @@ class DownloadService {
     Map<String, dynamic>? workMetadata,
     String? coverUrl,
     String? relativePath, // 相对路径，用于按文件树组织
+    Map<String, dynamic>? chapters,
   }) {
     hash = hash?.trim();
     if (_isDisposing || hash == null || hash.isEmpty) {
@@ -1054,6 +1055,7 @@ class DownloadService {
       workTitle: workTitle,
       fileName: safeFileName,
       downloadUrl: downloadUrl,
+      chapters: chapters,
       hash: hash,
       sourceHost: sourceHost,
       totalBytes: totalBytes,
@@ -1090,6 +1092,7 @@ class DownloadService {
   };
 
   Future<EnqueueResult> _addTaskInternal({
+    Map<String, dynamic>? chapters,
     required int workId,
     required String workTitle,
     required String fileName,
@@ -1197,6 +1200,7 @@ class DownloadService {
       completedAt: cachedBytes == null ? null : DateTime.now(),
       createdAt: existingTask?.createdAt ?? DateTime.now(),
       workMetadata: workMetadata ?? existingTask?.workMetadata,
+      chapters: chapters ?? existingTask?.chapters,
     );
 
     if (existingTask == null) {

@@ -21,6 +21,7 @@ import 'package:kikoeru_flutter/src/sources/source_html_parser.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
+import 'package:kikoeru_flutter/src/sources/virtual_chapters.dart';
 import 'package:kikoeru_flutter/src/utils/source_request_headers.dart';
 
 import 'fixtures/detail_pages.dart';
@@ -688,6 +689,90 @@ void main() {
       ),
       'https://example.test/work-cover.jpg',
     );
+  });
+
+  test('RJ01778597 shape: nine synthetic chapter rows over one 1:40:01 stream', () async {
+    const ref = UnifiedSourceRef(
+      source: UnifiedSourceKind.japaneseAsmr, localId: 'RJ01778597', canonicalId: 'RJ01778597',
+      detailUrl: 'https://japaneseasmr.com/123456/',
+    );
+    const times = ['00:00:00','00:01:45','00:08:20','00:19:30','00:32:10','00:47:55','01:03:30','01:15:30','01:35:00'];
+    final page = '''
+      <title>Fixture [RJ01778597]</title>
+      <article><p>Total duration: 1:40:01</p>
+      <audio src="https://v.weeab0o.xyz/RJ01778597.m3u8"></audio>
+      Tracklist
+      ${[for (final (i, time) in times.indexed) '| $time | Part ${i+1} |'].join('\n')}
+      </article>
+    ''';
+    final files = await JapaneseAsmrSourceAdapter(dio: fixtureClient(page)).loadTracks(ref);
+    expect(files.map((f) => f['title']), [for (var i = 1; i <= 9; i++) 'Part $i']);
+    expect(files.map((f) => f['mediaStreamUrl']).toSet(), hasLength(1));
+    expect(files.map((f) => f['hash']).toSet(), hasLength(1));
+    expect(files.map((f) => f['sourceTrackId']).toSet(), hasLength(9));
+    final table = '<table>${[
+      for (final (i, time) in times.indexed) '<tr><td>$time</td><td>Part ${i+1}</td></tr>'
+    ].join()}</table>';
+    final html = JapaneseAsmrPageParser.chapters(table, totalDurationSeconds: 6001);
+    expect(files.map((f) => f['sourceTrackId']), html.map((c) => c.id));
+    expect(files.first['duration'], 105);
+    expect(files.last['startOffset'], 5700);
+    expect(files.last['duration'], 301);
+    expect(files.last['endOffset'], 6001);
+  });
+
+  test('shared tracklists reject ambiguous, broken and unrelated clocks', () {
+    final file = {'type':'audio', 'hash':'one', 'mediaStreamUrl':'https://example.test/a.mp3'};
+    for (final page in [
+      '', '00:00:00\n00:01:00', '00:00 Start', '00:01 Start\n00:20 Finish', '00:00 A\n00:15 B\n00:10 C',
+      '00:00 A\n00:15 B\n00:15 C', '00:00 A\n00:15 B\n00:60 C', '00:00 A\n00:30 B',
+      '00:00 A\n00:20 B\n00:99 C', '<aside>00:00 A<br>00:10 B</aside>',
+      'Track 1 00:12\nTrack 2 00:15', '00:00 A\nUnrelated\n00:10 B',
+    ]) {
+      expect(VirtualChapters.expand([file], page, 30), [file], reason: page);
+    }
+    const valid = '<p>00:00 Dawn<br>00:10 Day<br>00:10 Day</p>';
+    expect(VirtualChapters.expand([file,file], valid, 30), [file,file]);
+    final tracks = VirtualChapters.expand([file], valid, null);
+    expect(tracks.map((t) => t['title']), ['Dawn', 'Day']);
+    expect(tracks.last['duration'], isNull);
+    expect(tracks.first['duration'], 10);
+    expect(VirtualChapters.read('Tracklist\nDawn 00:00\nDay 00:10', 30), {0: 'Dawn', 10: 'Day'});
+  });
+
+  test('HentaiASMR uses only this article for its single downloadable stream', () async {
+    final adapter = HentaiAsmrSourceAdapter(dio: fixtureClient('''
+      <title>[RJ01790699] Rain</title>
+      <article><audio src="/rain.mp3" data-duration="600"></audio>
+      <p>00:00 Dawn<br>05:00 Noon</p></article>
+      <article>00:00 Unrelated<br>02:00 Bonus</article>
+    '''));
+    final files = await adapter.loadTracks(readerRef);
+    expect(files.map((f) => f['title']), ['Dawn', 'Noon']);
+    expect(files.map((f) => f['duration']), [300, 300]);
+    expect(files.map((f) => f['hash']).toSet(), hasLength(1));
+  });
+
+  test('single Opus file keeps transcript requests on its media ID and chapter-relative time', () async {
+    final dio = netClient(info: {
+      'g': 'Tracklist<br>00:00 Dawn<br>00:30 Day',
+      'h': [
+        {'a': 'Disc', 'b': [{'a':'m1','b':'Audio','c':60}]},
+      ],
+    }, transcript: (id) async {
+      expect(id, 'm1');
+      return {'b': [{'a':0,'b':'before'}, {'a':32,'b':'during'}, {'a':60,'b':'after'}]};
+    });
+    final files = await AsmrHentaiNetSourceAdapter(dio: dio).loadTracks(netRef);
+    final last = files.single['children'].last;
+    expect(last['title'], 'Day');
+    final subtitle = await SourceSubtitleService(dio: dio).load(AudioTrack(
+      title: last['title'], id: 'part', url: last['mediaStreamUrl'],
+      sourceWorkId: netRef.localId, sourceKey: netRef.source.id, sourceTrackId: last['sourceTrackId'],
+      startOffset: const Duration(seconds: 30), endOffset: const Duration(seconds: 60),
+    ));
+    expect(subtitle!.lyrics.single.startTime, const Duration(seconds: 2));
+    expect(subtitle.lyrics.single.text, 'during');
   });
 
   test('JapaneseASMR excludes page clocks but preserves saved chapter slots', () async {

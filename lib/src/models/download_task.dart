@@ -23,6 +23,8 @@ class DownloadTask extends Equatable {
   bool get needsBrowser =>
       fromBrowser && downloadUrl.isEmpty && status != DownloadStatus.completed;
   final String? hash;
+  // Logical cue sheet belongs to this file, never to another mirror of the work.
+  final Map<String, dynamic>? chapters;
   final int? totalBytes;
   final int downloadedBytes;
   final int? bytesPerSecond; // Current transfer only. Never restore a stale rate.
@@ -42,6 +44,7 @@ class DownloadTask extends Equatable {
     this.resourcePath,
     required this.downloadUrl,
     this.hash,
+    this.chapters,
     this.totalBytes,
     this.downloadedBytes = 0,
     this.bytesPerSecond,
@@ -96,6 +99,7 @@ class DownloadTask extends Equatable {
       resourcePath: resourcePath ?? this.resourcePath,
       downloadUrl: downloadUrl ?? this.downloadUrl,
       hash: hash ?? this.hash,
+      chapters: chapters,
       totalBytes: totalBytes ?? this.totalBytes,
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
       bytesPerSecond: (status ?? this.status) == DownloadStatus.downloading
@@ -119,6 +123,7 @@ class DownloadTask extends Equatable {
       // Host links may grant access via the path as well as the query.
       'downloadUrl': fromBrowser ? '' : downloadUrl,
       'hash': hash,
+      if (chapters != null) 'chapters': chapters,
       'totalBytes': totalBytes,
       'downloadedBytes': downloadedBytes,
       'status': status.name,
@@ -142,6 +147,7 @@ class DownloadTask extends Equatable {
       resourcePath: json['resourcePath'] is String ? json['resourcePath'] : null,
       downloadUrl: hash?.startsWith('ero_voice:browser:') == true ? '' : json['downloadUrl'] as String,
       hash: hash,
+      chapters: json['chapters'] is Map<String, dynamic> ? json['chapters'] : null,
       totalBytes: json['totalBytes'] as int?,
       downloadedBytes: json['downloadedBytes'] as int? ?? 0,
       status: DownloadStatus.values.firstWhere(
@@ -168,6 +174,7 @@ class DownloadTask extends Equatable {
         resourcePath,
         downloadUrl,
         hash,
+        chapters,
         totalBytes,
         downloadedBytes,
         bytesPerSecond,

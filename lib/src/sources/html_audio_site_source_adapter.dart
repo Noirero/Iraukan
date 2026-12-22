@@ -6,6 +6,7 @@ import '../models/work.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'virtual_chapters.dart';
 
 typedef HtmlCatalogUrlBuilder = String Function(String keyword, int page);
 typedef HtmlDetailUrlMatcher = bool Function(Uri uri);
@@ -253,7 +254,7 @@ class HtmlAudioSiteSourceAdapter implements UnifiedSourceAdapter {
     final canonical =
         ref.canonicalId ?? SourceHtmlParser.extractCanonicalId(html);
     final urls = await _resolvePlayableUrls(html, pageUri, canonical);
-    return urls.asMap().entries.map((entry) {
+    final files = urls.asMap().entries.map((entry) {
       return <String, dynamic>{
         'title': _mediaTitle(entry.value, entry.key),
         'type': 'audio',
@@ -261,6 +262,7 @@ class HtmlAudioSiteSourceAdapter implements UnifiedSourceAdapter {
         'mediaStreamUrl': entry.value,
       };
     }).toList(growable: false);
+    return VirtualChapters.expand(files, html, ref.durationSeconds);
   }
 
   Future<List<String>> _resolvePlayableUrls(

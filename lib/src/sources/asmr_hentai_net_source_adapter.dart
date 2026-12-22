@@ -9,6 +9,7 @@ import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'virtual_chapters.dart';
 
 class AsmrHentaiApiCodec {
   const AsmrHentaiApiCodec._();
@@ -398,11 +399,12 @@ class AsmrHentaiNetSourceAdapter
       title: info['b']?.toString() ?? '',
       summary: info['g'] is String ? info['g'] as String : null,
     );
-    return AsmrHentaiApiParser.buildTrackTree(
+    final files = AsmrHentaiApiParser.buildTrackTree(
       workId,
       info['h'],
       subtitleLanguage: notes.subtitleLanguage,
     );
+    return info['g'] is String ? VirtualChapters.expand(files, info['g'], ref.durationSeconds) : files;
   }
 
   @override

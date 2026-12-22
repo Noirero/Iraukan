@@ -11,6 +11,12 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../models/work.dart';
+import '../models/audio_tap_playlist_mode.dart';
+import '../models/download_task.dart';
+import '../providers/audio_provider.dart';
+import '../services/download_chapters.dart';
+import '../sources/unified_source_models.dart';
+import '../widgets/unified_resource_files.dart';
 import '../providers/auth_provider.dart';
 import '../providers/work_detail_display_provider.dart';
 import '../services/translation_service.dart';
@@ -33,6 +39,7 @@ import '../widgets/work_detail/work_detail_responsive_layout.dart';
 /// 不依赖网络请求，完全离线可用
 class OfflineWorkDetailScreen extends ConsumerStatefulWidget {
   final Work work;
+  final UnifiedSourceKind? source;
   final bool isOffline; // 标记是否为离线模式
   final String? localCoverPath; // 本地封面图片路径
   final String? localCoverRelativePath; // 本地封面相对作品目录路径
@@ -42,6 +49,7 @@ class OfflineWorkDetailScreen extends ConsumerStatefulWidget {
   const OfflineWorkDetailScreen({
     super.key,
     required this.work,
+    this.source,
     this.isOffline = true,
     this.localCoverPath,
     this.localCoverRelativePath,
@@ -358,6 +366,49 @@ class _OfflineWorkDetailScreenState
     );
   }
 
+  Iterable<Widget> _chapterRows() sync* {
+    final disk = ref.watch(unifiedDownloadsProvider);
+    final work = widget.work;
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    for (final task in disk.tasks) {
+      if (task.workId != work.id || task.chapters == null || task.status != DownloadStatus.completed) continue;
+      final source = UnifiedSourceKind.values.where((s) => s.id == task.chapters!['source']).firstOrNull;
+      if (source == null || source == UnifiedSourceKind.asmrOne || !source.canPlay || !source.canDownload ||
+          (widget.source != null && widget.source != source)) {
+        continue;
+      }
+      final provider = unifiedOfflineProvider((work.id, source));
+      final file = ref.watch(provider).valueOrNull?[task.hash];
+      if (file == null) continue;
+      final parts = localChapters(task, file);
+      for (final (index, part) in parts.indexed) {
+        yield ListTile(
+          leading: const Icon(Icons.play_arrow),
+          title: Text(part.title),
+          subtitle: Text([
+            '${id ? "Mulai" : "Starts"} ${unifiedTime(part.segmentStart)}',
+            if (part.segmentDuration case final length?) unifiedTime(length),
+          ].join(' · ')),
+          onTap: () async {
+            try {
+              final path = await disk.getDownloadedFilePath(work.id, task.hash);
+              if (!mounted) return;
+              if (path != file) {
+                ref.invalidate(provider);
+                return;
+              }
+              await ref.read(audioPlayerControllerProvider.notifier).playTracks(
+                parts, startIndex: index, work: work, playlistMode: AudioTapPlaylistMode.replaceQueue,
+              );
+            } catch (_) {
+              if (mounted) SnackBarUtil.showError(context, S.of(context).playbackFailed(part.title));
+            }
+          },
+        );
+      }
+    }
+  }
+
   Widget _buildBody() {
     final authState = ref.watch(authProvider);
     final host = authState.host ?? '';
@@ -405,6 +456,8 @@ class _OfflineWorkDetailScreenState
           ),
 
           WorkReleaseDateSection(release: work.release),
+
+          ..._chapterRows(),
 
           // 文件浏览器
           OfflineFileExplorerWidget(

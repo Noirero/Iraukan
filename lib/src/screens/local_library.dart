@@ -411,6 +411,7 @@ class _LibraryCard extends ConsumerWidget {
         MaterialPageRoute<void>(
           builder: (_) => OfflineWorkDetailScreen(
             work: audio.work,
+            source: audio.source,
             localCoverPath: audio.cover,
             localWorkDirPath: audio.directory,
             fileTree: children is List ? children : const [],

@@ -229,11 +229,17 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   }
 
   Future<void> _checkRoute() async {
-    if (_source?.source != UnifiedSourceKind.asmrOne) return;
+    final source = _source;
+    if (source == null || (source.source != UnifiedSourceKind.asmrOne && !_hasChapters(source))) return;
     final generation = _generation;
     final offline = await _offlineRoute();
     if (_active(generation) && offline != _localOnly) await _refresh();
   }
+
+  bool _hasChapters(UnifiedSourceRef source) => source.source.canDownload && source.source.canPlay &&
+      ref.read(unifiedDownloadsProvider).tasks.any((task) =>
+          task.workId == widget.work.id && task.status == DownloadStatus.completed &&
+          task.chapters?['source'] == source.source.id && task.chapters?['work'] == source.localId);
 
   void _showResources() {
     final target = _resources.currentContext;
@@ -307,7 +313,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (target == null) _trackError = true;
     });
     if (target == null) return;
-    if (target.source == UnifiedSourceKind.asmrOne) {
+    if (target.source == UnifiedSourceKind.asmrOne || _hasChapters(target) || _localOnly) {
       final offline = await _offlineRoute();
       if (!_active(generation)) return;
       if (offline || _localOnly) {
@@ -492,6 +498,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
           _reader = offer;
           _directFailure = _directMessage(failure, reader: reader);
         }
+      }
+      if (result == null && _resolved == null && _hasChapters(source)) {
+        _localOnly = true;
+        _updateLocalFiles();
       }
     });
     await Future.wait([
@@ -798,7 +808,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       }
       if (!current()) return;
       if ((files.resolved.source.source.isDownloadOnly || _localOnly) &&
-          offline.length != tracks.length) {
+          (offline.isEmpty || tracks.any((track) => !offline.containsKey(track.hash)))) {
         _checkDisk();
         _message(_text('File lokal berubah. Coba lagi.', 'Local files changed. Try again.'));
         return;
@@ -819,7 +829,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         ],
         startIndex: index,
         work: work,
-        playlistMode: resume == null && !all ? null : AudioTapPlaylistMode.replaceQueue,
+        playlistMode: resume != null || all ||
+            (tracks[index].isSegmented && tracks.where((t) => t.hash == tracks[index].hash).length > 1)
+            ? AudioTapPlaylistMode.replaceQueue : null,
       );
       final active = resume == null ? null : player.currentTrack;
       if (resume != null &&
@@ -917,6 +929,21 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (mounted) {
         _message(_text('Mark gagal disimpan. Coba lagi.', 'Could not save Mark. Try again.'));
       }
+      return;
+    }
+    if (!mounted || result.status == null || original != widget.work) return;
+    final active = ref.read(currentTrackProvider).valueOrNull;
+    if (active == null || active.workId != original.id || !active.isSegmented ||
+        active.sourceKey == UnifiedSourceKind.asmrOne.id ||
+        !_tracks.any((t) => t.hash == active.hash && _store.identityFor(t) == _store.identityFor(active))) {
+      return;
+    }
+    final position = ref.read(positionProvider).valueOrNull;
+    if (position == null || position <= Duration.zero) return;
+    try {
+      await _store.save(active, position, duration: active.segmentDuration ?? ref.read(durationProvider).valueOrNull);
+    } catch (_) {
+      if (mounted) _message(_text('Mark tersimpan, posisi gagal disimpan.', 'Mark saved, position not saved.'));
     }
   }
 
