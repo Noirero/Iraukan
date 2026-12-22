@@ -18,6 +18,41 @@ import 'age_rating_chip.dart';
 import 'work_bookmark_manager.dart';
 import 'privacy_blur_cover.dart';
 
+class WorkCardSurface extends StatelessWidget {
+  const WorkCardSurface({
+    super.key, required this.onTap, required this.onLongPress,
+    required this.cover, this.details, this.list = false,
+  });
+  final VoidCallback onTap, onLongPress;
+  final Widget cover;
+  final Widget? details;
+  final bool list;
+
+  @override
+  Widget build(BuildContext context) {
+    final artwork = AspectRatio(aspectRatio: 1.3, child: cover);
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      margin: EdgeInsets.zero,
+      elevation: 8,
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: list
+            ? Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Flexible(flex: 2, child: artwork),
+                Expanded(flex: 3, child: details!),
+              ])
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [artwork, ?details],
+              ),
+      ),
+    );
+  }
+}
+
 class EnhancedWorkCard extends ConsumerStatefulWidget {
   final Work work;
   final VoidCallback? onTap;
@@ -352,21 +387,10 @@ class _EnhancedWorkCardState extends ConsumerState<EnhancedWorkCard> {
     final ratingFontSize =
         displaySettings.scaleFontSize(isLandscape ? 13.0 : 9.0);
     final iconSize = isLandscape ? 14.0 : 12.0;
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      margin: const EdgeInsets.all(0),
-      elevation: 8,
-      child: InkWell(
-        onTap: cardOnTap,
-        onLongPress: _onLongPress,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 封面区域
-            AspectRatio(
-              aspectRatio: 1.3,
-              child: Stack(
+    return WorkCardSurface(
+      onTap: cardOnTap,
+      onLongPress: _onLongPress,
+      cover: Stack(
                 children: [
                   _buildCoverImage(context, host, token),
                   Positioned(
@@ -401,9 +425,7 @@ class _EnhancedWorkCardState extends ConsumerState<EnhancedWorkCard> {
                     ),
                 ],
               ),
-            ),
-            // 信息区域 - 自适应高度
-            Padding(
+      details: Padding(
               padding: const EdgeInsets.all(8.0),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -519,9 +541,6 @@ class _EnhancedWorkCardState extends ConsumerState<EnhancedWorkCard> {
                 ],
               ),
             ),
-          ],
-        ),
-      ),
     );
   }
 

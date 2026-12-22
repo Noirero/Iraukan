@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/local_collection.dart';
+import '../models/local_download_work.dart';
 import '../models/work.dart';
 import '../providers/local_collections_provider.dart';
 import '../sources/unified_source_registry.dart';
 import '../widgets/privacy_blur_cover.dart';
+import 'downloads_screen.dart';
 import 'local_collection_add_work_screen.dart';
 import 'unified_work_detail_screen.dart';
 import 'work_detail_screen.dart';
@@ -272,6 +274,10 @@ class LocalCollectionDetailScreen extends ConsumerWidget {
   }
 
   void _openWork(BuildContext context, Work work) {
+    if (work is LocalDownloadWork) {
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()));
+      return;
+    }
     if (_isUnifiedExternal(work)) {
       UnifiedSourceRegistry.instance.ensureFromWork(work);
       Navigator.of(context).push(

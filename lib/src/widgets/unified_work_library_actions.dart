@@ -14,9 +14,11 @@ class UnifiedWorkLibraryActions extends ConsumerWidget {
   const UnifiedWorkLibraryActions({
     super.key,
     required this.work,
+    this.explicitRemoval = false,
   });
 
   final Work work;
+  final bool explicitRemoval;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -85,7 +87,9 @@ class UnifiedWorkLibraryActions extends ConsumerWidget {
                                 .read(localWorkMarksProvider.notifier)
                                 .setFavorite(work, false),
                         icon: const Icon(Icons.favorite_rounded),
-                        label: Text(copy.favorited),
+                        label: Text(explicitRemoval
+                            ? (copy.isId ? 'Hapus Favorit' : 'Remove favorite')
+                            : copy.favorited),
                       )
                     : OutlinedButton.icon(
                         onPressed: markState.isLoading

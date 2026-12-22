@@ -1,3 +1,4 @@
+import 'local_download_work.dart';
 import 'work.dart';
 
 /// A Hiraukan-owned collection that is independent from any server account.
@@ -46,7 +47,7 @@ class LocalCollection {
       ),
       works: (json['works'] as List<dynamic>? ?? const <dynamic>[])
           .whereType<Map>()
-          .map((raw) => Work.fromJson(Map<String, dynamic>.from(raw)))
+          .map((raw) => LocalDownloadWork.restore(Map<String, dynamic>.from(raw)))
           .toList(growable: false),
     );
   }

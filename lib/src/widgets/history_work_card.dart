@@ -41,11 +41,13 @@ final _log = LogService.instance;
 class HistoryWorkCard extends ConsumerWidget {
   final HistoryRecord record;
   final VoidCallback? onTap;
+  final String? resumeLabel;
 
   const HistoryWorkCard({
     super.key,
     required this.record,
     this.onTap,
+    this.resumeLabel,
   });
 
   @override
@@ -77,6 +79,15 @@ class HistoryWorkCard extends ConsumerWidget {
                         '',
                   ),
                 )));
+    if (resumeLabel != null) {
+      if (!canResume || record.lastPositionMs <= 0) return const SizedBox.shrink();
+      return TextButton(
+        onPressed: () => isUnifiedExternal
+            ? _resumeUnifiedPlayback(context, ref, work, source)
+            : _resumePlayback(context, ref),
+        child: Text(resumeLabel!),
+      );
+    }
     final unifiedBundle = isUnifiedExternal
         ? UnifiedSourceRegistry.instance.ensureFromWork(
             work,

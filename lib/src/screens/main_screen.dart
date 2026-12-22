@@ -29,15 +29,16 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
   late final List<Widget> _screens;
   int _currentIndex = 0;
+  bool _libraryVisited = false;
 
   @override
   void initState() {
     super.initState();
-    _screens = const [
-      WorksScreen(key: PageStorageKey('works_screen')),
-      UnifiedSearchScreen(key: PageStorageKey('unified_search_screen')),
-      LibraryScreen(key: PageStorageKey('library_screen')),
-      SettingsHubScreen(key: PageStorageKey('settings_hub_screen')),
+    _screens = [
+      const WorksScreen(key: PageStorageKey('works_screen')),
+      const UnifiedSearchScreen(key: PageStorageKey('unified_search_screen')),
+      LibraryScreen(key: const PageStorageKey('library_screen'), onBrowse: () => _handleDestinationSelected(0)),
+      const SettingsHubScreen(key: PageStorageKey('settings_hub_screen')),
     ];
   }
 
@@ -87,7 +88,10 @@ class _MainScreenState extends ConsumerState<MainScreen> {
   void _handleDestinationSelected(int index) {
     if (_currentIndex == index) return;
 
-    setState(() => _currentIndex = index);
+    setState(() {
+      _currentIndex = index;
+      if (index == 2) _libraryVisited = true;
+    });
     if (index == _settingsTabIndex) {
       ref.read(settingsCacheRefreshTriggerProvider.notifier).state++;
     }
@@ -109,7 +113,9 @@ class _MainScreenState extends ConsumerState<MainScreen> {
           _screens.length,
           (index) => HeroMode(
             enabled: index == _currentIndex,
-            child: _screens[index],
+            child: index == 2 && !_libraryVisited
+                ? const SizedBox.shrink()
+                : _screens[index],
           ),
         ),
       ),

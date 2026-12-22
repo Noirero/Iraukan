@@ -1898,9 +1898,24 @@ class DownloadService {
   // Downloads also supports imported files without a remote hash. Index the
   // exact relative paths in this work, never a display title or basename.
   Future<bool> Function(String) offlineFileCheck(int workId, String workDir) {
-    final byPath = <String, DownloadTask?>{};
+    return _offlineFileCheck(_tasks.where((t) => t.workId == workId), workDir);
+  }
+
+  // Index all claims once for a library refresh, including unfinished tasks
+  // which may conflict with a completed download.
+  Future<bool> Function(String) Function(int, String) libraryFileChecks() {
+    final byWork = <int, List<DownloadTask>>{};
     for (final task in _tasks) {
-      if (task.workId != workId) continue;
+      (byWork[task.workId] ??= []).add(task);
+    }
+    return (id, root) => _offlineFileCheck(byWork[id] ?? const [], root, requireTask: true);
+  }
+
+  Future<bool> Function(String) _offlineFileCheck(
+    Iterable<DownloadTask> tasks, String workDir, {bool requireTask = false}
+  ) {
+    final byPath = <String, DownloadTask?>{};
+    for (final task in tasks) {
       final path = DownloadFilePathService.localPathForRelativePath(
         rootPath: workDir, relativePath: task.fileName,
       );
@@ -1910,7 +1925,7 @@ class DownloadService {
     return (path) async {
       if (path.endsWith('.downloading')) return File(path).exists();
       final task = byPath[path];
-      if (byPath.containsKey(path) && task == null) return false;
+      if (task == null && (requireTask || byPath.containsKey(path))) return false;
       return _completeFile(File(path), task);
     };
   }

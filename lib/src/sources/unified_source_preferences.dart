@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/work.dart';
+import '../services/storage_service.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
 import 'unified_source_registry.dart';
@@ -82,6 +83,23 @@ class UnifiedSourcePreferences {
   static Future<UnifiedWorkBundle?> loadBundle(Work work) async {
     final prefs = await SharedPreferences.getInstance();
     final records = _decodeBundleRecords(prefs.getString(_bundleCacheKey));
+    return _findBundle(work, records);
+  }
+
+  // Read the bounded mirror cache once for a local library refresh.
+  static Map<int, UnifiedWorkBundle> libraryBundles() {
+    final records = _decodeBundleRecords(StorageService.getString(_bundleCacheKey));
+    final result = <int, UnifiedWorkBundle>{};
+    for (final row in records) {
+      final id = row['workId'];
+      if (id is! int) continue;
+      final bundle = _findBundle(Work(id: id, title: ''), [row]);
+      if (bundle != null) result[id] = bundle;
+    }
+    return result;
+  }
+
+  static UnifiedWorkBundle? _findBundle(Work work, List<Map<String, dynamic>> records) {
     final canonical = SourceHtmlParser.canonicalMatchKey(
       work.sourceId ?? work.title,
     );
