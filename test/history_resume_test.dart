@@ -175,7 +175,7 @@ class _Disk extends Fake implements DownloadService {
   ];
   @override
   Future<String?> getDownloadedFilePath(int workId, String? hash) async =>
-      tasks.isNotEmpty && workId == _work.id && hash == 'ero_voice:local'
+      tasks.any((task) => task.workId == workId && task.hash == hash)
       ? '/device/rain.mp3'
       : null;
 }
@@ -442,6 +442,30 @@ void main() {
   });
 
   final negative = _work.copyWith(id: -77, sourceUrl: _urls[_japanese]);
+  testWidgets('History restores the offline chapter and relative seek without a network resolution', (tester) async {
+    final disk = _Disk();
+    addTearDown(disk.updates.close);
+    disk.tasks = [
+      DownloadTask(
+        id: 'cue', workId: negative.id, workTitle: 'Work', fileName: 'rain.mp3',
+        downloadUrl: '', hash: 'japanese_asmr:-77:key', createdAt: DateTime(2026),
+        status: DownloadStatus.completed,
+        chapters: const {
+          'source': 'japanese_asmr', 'work': 'RJ123456', 'media': 'shared',
+          'rows': [
+            {'id': 'chapter-1', 'title': 'Rain', 'start': 0, 'end': 258000},
+            {'id': 'chapter-2', 'title': 'Wind', 'start': 258000, 'end': 683000},
+          ],
+        },
+      ),
+    ];
+    await showCard(tester, negative, _saved, disk: disk);
+    await resume(tester);
+    expect(player.selected?.url, 'file:///device/rain.mp3');
+    expect(player.selected?.title, 'Wind');
+    expect(player.relative, const Duration(seconds: 42));
+    expect(adapters[_japanese]!.calls, 0);
+  });
   for (final chapter in [2, 3, 4]) {
     testWidgets('negative ID resumes chapter $chapter despite shared hash and titles', (
       tester,

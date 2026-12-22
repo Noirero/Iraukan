@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show SemanticsAction;
 import 'dart:math';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -205,6 +206,7 @@ class _Queue extends Fake implements DownloadService {
   List<DownloadTask> tasks = [];
   final paths = <String, String>{};
   final queued = <String>[];
+  Map<String, dynamic>? chapters;
   final urls = <String>[];
   final confirmed = <(int, String, String, int?)>[];
   MethodChannel? approved;
@@ -229,6 +231,7 @@ class _Queue extends Fake implements DownloadService {
       paths[hash];
   @override
   Future<EnqueueResult> addTask({
+    Map<String, dynamic>? chapters,
     required int workId,
     required String workTitle,
     required String fileName,
@@ -241,6 +244,7 @@ class _Queue extends Fake implements DownloadService {
     String? relativePath,
   }) async {
     queued.add('$workId:$fileName');
+    this.chapters = chapters;
     urls.add(downloadUrl);
     keys[fileName] = hash!;
     files[hash] = (fileName, downloadUrl);
@@ -252,6 +256,7 @@ class _Queue extends Fake implements DownloadService {
       for (final hash in paths.keys)
         DownloadTask(
           id: hash,
+          chapters: chapters,
           workId: work.id,
           workTitle: 'Work',
           fileName: files[hash]?.$1 ?? hash,
@@ -351,6 +356,8 @@ void main() {
     bool related = false,
     bool narrow = false,
     bool english = false,
+    AudioTrack? active,
+    Duration? elapsed,
     UnifiedSourceKind? history,
     void Function()? onApi,
     NavigatorObserver? routes,
@@ -382,8 +389,8 @@ void main() {
             audioPlayerControllerProvider.overrideWith((ref) => playback),
           if (backend != null)
             audioPlayerServiceProvider.overrideWithValue(backend),
-          currentTrackProvider.overrideWith((ref) => const Stream.empty()),
-          positionProvider.overrideWith((ref) => const Stream.empty()),
+          currentTrackProvider.overrideWith((ref) => active == null ? const Stream.empty() : Stream.value(active)),
+          positionProvider.overrideWith((ref) => elapsed == null ? const Stream.empty() : Stream.value(elapsed)),
           durationProvider.overrideWith((ref) => const Stream.empty()),
           currentTimedSubtitleProvider.overrideWithValue(null),
           sourceSubtitleServiceProvider.overrideWithValue(
@@ -1978,6 +1985,29 @@ void main() {
     },
   );
 
+  testWidgets('chapter names and start times remain readable at 200% with accessible play buttons', (t) async {
+    only(second);
+    const title = 'Second scene with a very long chapter name and additional credits 第二章';
+    final player = _Playback();
+    a.tracks = () async => [
+      for (var i = 0; i < 2; i++)
+        {
+          ...direct('one.mp3'), 'title': i == 0 ? 'First scene' : title, 'sourceTrackId': 'chapter-$i',
+          'startOffset': 3600 * i, 'endOffset': 3600 * (i + 1),
+        },
+    ];
+    await show(t, work, narrow: true, playback: player);
+    await t.pumpAndSettle();
+    expect(find.text('Mulai 1:00:00'), findsOneWidget);
+    final button = find.byTooltip('Putar $title');
+    expect(t.getSemantics(button).getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    await t.ensureVisible(button);
+    await t.tap(button);
+    await t.pumpAndSettle();
+    expect(player.currentTrack?.title, title);
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets(
     'JapaneseASMR chapter downloads group once and never queue a protected stream',
     (t) async {
@@ -2000,6 +2030,7 @@ void main() {
           },
       ];
       await show(t, work, playback: playback, queue: queue, english: true);
+      expect(find.text('Starts 01:40'), findsOneWidget);
       expect(find.byTooltip('Download files'), findsNothing);
       expect(
         find.textContaining('In-app downloads are unavailable'),
@@ -2029,6 +2060,43 @@ void main() {
       expect(playback.currentTrack?.url, 'file:///download/stream.mp3');
       expect(playback.currentTrack?.sourceTrackId, 'part-1');
       expect(playback.currentTrack?.startOffset, const Duration(seconds: 100));
+      expect(playback.mode, AudioTapPlaylistMode.replaceQueue);
+      await show(t, work, queue: queue, english: true, active: playback.currentTrack,
+          elapsed: const Duration(seconds: 17));
+      // The active-track animation keeps scheduling frames.
+      await t.pump(const Duration(milliseconds: 500));
+      expect(find.text('Playing'), findsOneWidget);
+      await t.tap(find.byIcon(Icons.bookmark_border));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+      await t.tap(find.text('Marked'));
+      await t.pump();
+      await t.tap(find.text('Confirm'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+      await t.pump();
+      expect(find.byTooltip('Mark · Marked'), findsOneWidget);
+      final saved = queue.tasks.single.toJson();
+      expect(saved['chapters'].toString(), isNot(contains('https://')));
+      queue.tasks = [DownloadTask.fromJson(saved)];
+      await t.pumpWidget(const SizedBox());
+      await t.pumpAndSettle();
+      a.tracks = () async => throw const SocketException('offline');
+      final reopened = _Playback();
+      await show(t, work, playback: reopened, queue: queue);
+      await t.pumpAndSettle();
+      expect(find.text('Mulai 01:40'), findsOneWidget);
+      expect(find.byTooltip('Mark · Ditandai'), findsOneWidget);
+      await t.tap(find.text('Lanjutkan mendengarkan\nScene 1 · 00:17'));
+      await t.pumpAndSettle();
+      expect(reopened.currentTrack?.sourceTrackId, 'part-1');
+      expect(reopened.position, const Duration(seconds: 17));
+      await t.tap(find.text('Scene 1'));
+      await t.pumpAndSettle();
+      expect(reopened.currentTrack?.url, 'file:///download/stream.mp3');
+      expect(reopened.currentTrack?.sourceTrackId, 'part-1');
+      expect(reopened.currentTrack?.startOffset, const Duration(seconds: 100));
+      expect(queue.queued, hasLength(1));
     },
   );
 

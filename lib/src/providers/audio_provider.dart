@@ -58,12 +58,15 @@ final playerStateProvider = StreamProvider<PlayerState>((ref) {
 
 // Position Provider
 final positionProvider = StreamProvider<Duration>((ref) {
+  ref.watch(currentTrackProvider);
   final service = ref.watch(audioPlayerServiceProvider);
   return _withInitialValue(service.position, service.positionStream);
 });
 
 // Duration Provider
 final durationProvider = StreamProvider<Duration?>((ref) {
+  // A chapter change doesn't change the native stream's duration.
+  ref.watch(currentTrackProvider);
   final service = ref.watch(audioPlayerServiceProvider);
   return _withInitialValue(service.duration, service.durationStream);
 });

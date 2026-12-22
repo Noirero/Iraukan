@@ -15,6 +15,7 @@ import '../models/work.dart';
 import '../providers/audio_provider.dart';
 import '../screens/ero_voice_browser.dart';
 import '../services/download_file_path_service.dart';
+import '../services/download_chapters.dart';
 import '../services/download_service.dart';
 import 'archive_action.dart';
 import '../services/ero_voice_file.dart';
@@ -208,7 +209,7 @@ class UnifiedFiles {
   final pageCounts = <String, int>{};
   bool get hasPages => pageCounts.isNotEmpty;
   String? taskHash(String? hash) =>
-      resolved.source.source == UnifiedSourceKind.asmrOne ? hash : downloads[hash]?.taskHash;
+      resolved.source.source == UnifiedSourceKind.asmrOne || offline.containsKey(hash) ? hash : downloads[hash]?.taskHash;
   bool hasSubtitle = false;
   final subtitleLanguages = <String>{};
 
@@ -216,6 +217,26 @@ class UnifiedFiles {
   ResolvedSourceTracks localAudio() {
     final rows = [...resolved.files];
     final source = resolved.source;
+    if (source.source.canPlay && source.source != UnifiedSourceKind.asmrOne) {
+      for (final task in queue.tasks) {
+        final path = offline[task.hash];
+        if (path == null || task.workId != work.id || task.chapters?['source'] != source.source.id ||
+            task.chapters?['work'] != source.localId) {
+          continue;
+        }
+        final parts = localChapters(task, path, detailUrl: source.detailUrl);
+        if (parts.isEmpty) continue;
+        final files = [
+          for (final part in parts)
+            {'type': 'audio', 'title': part.title, 'hash': task.hash, 'localOnly': true},
+        ];
+        return ResolvedSourceTracks(
+          source: source, files: files, tracks: parts, usedFallback: false,
+          trackIndices: Map<Map, int>.identity()..addEntries(files.indexed.map((e) => MapEntry(e.$2, e.$1))),
+        );
+      }
+      return resolved;
+    }
     final native = source.source == UnifiedSourceKind.asmrOne;
     final keys = {for (final item in downloads.values) item.hash: item.taskHash};
     final listed = keys.values.toSet();
@@ -435,6 +456,7 @@ class UnifiedFiles {
           fileName: path,
           downloadUrl: item.url,
           hash: item.taskHash,
+          chapters: downloadChapters(resolved.tracks, item.hash),
         );
         if (result == EnqueueResult.unavailable) failed++;
         if (resume && result == EnqueueResult.paused && existing != null && current()) {
@@ -657,6 +679,9 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                 );
               }
               final track = index == null ? null : tracks[index];
+              final chapter = track != null && track.isSegmented &&
+                  (track.segmentStart > Duration.zero ||
+                      (tracks.length > 1 && tracks[1].hash == track.hash && tracks[1].segmentStart > Duration.zero));
               final playing = index == playingIndex;
               final saved = track == null ? null : widget.progress[store.identityFor(track)];
               final elapsed = playing && seconds != null
@@ -695,7 +720,13 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                       Row(
                         children: [
                           Expanded(
-                            child: Text(title, style: Theme.of(context).textTheme.bodyLarge),
+                            child: chapter
+                                ? InkWell(
+                                    onTap: () => widget.onPlay(index!),
+                                    excludeFromSemantics: true,
+                                    child: Text(title, style: Theme.of(context).textTheme.bodyLarge),
+                                  )
+                                : Text(title, style: Theme.of(context).textTheme.bodyLarge),
                           ),
                           if (track != null || preview)
                             IconButton(
@@ -737,6 +768,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
                         Wrap(
                           spacing: 12,
                           children: [
+                            if (chapter) Text('${_textFor("Mulai", "Starts")} ${unifiedTime(track.segmentStart)}'),
                             if (total != null && total > Duration.zero) Text(unifiedTime(total)),
                             if (playing)
                               Text(_textFor('Sedang diputar', 'Playing'))

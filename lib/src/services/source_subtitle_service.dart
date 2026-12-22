@@ -40,7 +40,7 @@ class SourceSubtitleService {
     final workId = uri != null && uri.hasScheme
         ? uri.pathSegments.where((part) => part.isNotEmpty).lastOrNull ?? ''
         : localId;
-    final mediaId = track.sourceTrackId?.trim();
+    final mediaId = track.sourceTrackId?.trim().replaceFirst(RegExp(r'#offset-\d+$'), '');
     if (!RegExp(r'^RJ\d{1,10}$', caseSensitive: false).hasMatch(workId) ||
         mediaId == null ||
         !AsmrHentaiApiParser.validMediaId(mediaId)) {
@@ -98,7 +98,8 @@ class SourceSubtitleService {
           text.trim().isEmpty) {
         continue;
       }
-      final start = Duration(milliseconds: (seconds * 1000).round());
+      final start = Duration(milliseconds: (seconds * 1000).round()) - track.segmentStart;
+      if (start.isNegative) continue;
       if (logicalDuration != null && start >= logicalDuration) continue;
       points.add((start: start, text: text.trim()));
     }

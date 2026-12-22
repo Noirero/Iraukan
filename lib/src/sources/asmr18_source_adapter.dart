@@ -8,6 +8,7 @@ import 'html_audio_site_source_adapter.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'virtual_chapters.dart';
 
 class Asmr18Chapter {
   final String id;
@@ -86,6 +87,9 @@ class Asmr18PageParser {
       if (start == null) continue;
       final chapterTitle = text.substring(0, time.start).trim();
       if (chapterTitle.isNotEmpty && !_looksLikeChapterTitle(chapterTitle)) continue;
+      if (chapterTitle.isNotEmpty && titles[start]?.isNotEmpty == true && titles[start] != chapterTitle) {
+        return const {};
+      }
       // A timestamp-only control can precede the named link at the same time.
       if (titles[start]?.isNotEmpty != true) titles[start] = chapterTitle;
     }
@@ -103,7 +107,9 @@ class Asmr18PageParser {
     final legacy = markup == html ? titles : _chapterTitles(html);
     final slots = legacy.keys.toList()..sort();
     final ids = {for (final (i, start) in slots.indexed) start: i + 1};
-    final starts = titles.keys.where((s) => titles[s]!.isNotEmpty).toList()..sort();
+    final starts = titles.keys
+        .where((s) => titles[s]!.isNotEmpty && (totalDuration == null || s < totalDuration))
+        .toList()..sort();
     final declaredDurations = _declaredTrackDurations(markup);
     final number = RegExp(r'^(?:track\s*)?(\d+)(?=$|[\s_.])', caseSensitive: false);
     final result = <Asmr18Chapter>[];
@@ -438,7 +444,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     final (pageUri, html) = await _page(ref);
     final canonical = ref.canonicalId ?? Asmr18PageParser.canonicalId(html);
     final metadata = Asmr18PageParser.metadata(html);
-    final chapters = Asmr18PageParser.chapters(html, totalDuration: metadata.duration);
+    final chapters = Asmr18PageParser.chapters(html, totalDuration: metadata.duration ?? ref.durationSeconds);
     final media = await _resolveMediaCandidates(
       html,
       pageUri,
@@ -456,7 +462,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
     // Keep all of them. Chapter segmentation is only meaningful when the page
     // resolves to one continuous media stream.
     if (media.length > 1 || (media.single.slot != null && chapters.isEmpty)) {
-      return media.map((entry) {
+      final files = media.map((entry) {
         final url = entry.url;
         final mediaHash =
             'asmr18:${ref.localId}:media:${SourceHtmlParser.stableNegativeId(url).abs()}';
@@ -469,6 +475,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
           'headers': headers,
         };
       }).toList(growable: false);
+      return VirtualChapters.expand(files, html, metadata.duration ?? ref.durationSeconds);
     }
 
     final selectedMedia = media.single.url;
@@ -476,7 +483,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
         'asmr18:${ref.localId}:media:${SourceHtmlParser.stableNegativeId(selectedMedia).abs()}';
 
     if (chapters.isEmpty) {
-      return <dynamic>[
+      return VirtualChapters.expand(<dynamic>[
         <String, dynamic>{
           'title': _looksHls(selectedMedia)
               ? Asmr18PageParser.title(
@@ -492,7 +499,7 @@ class Asmr18SourceAdapter extends HtmlAudioSiteSourceAdapter {
           'mediaStreamUrl': selectedMedia,
           'headers': headers,
         },
-      ];
+      ], html, metadata.duration ?? ref.durationSeconds);
     }
 
     return chapters.map((chapter) {

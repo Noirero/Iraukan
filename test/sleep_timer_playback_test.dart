@@ -43,13 +43,14 @@ class _Player extends Fake implements AudioPlayer {
   @override
   Stream<PlayerState> get playerStateStream => states.stream;
   @override
-  Stream<Duration> get positionStream => const Stream.empty();
+  Stream<Duration> get positionStream => positions.stream;
+  final positions = StreamController<Duration>.broadcast();
   @override
   Stream<Duration?> get durationStream => const Stream.empty();
   @override
   Duration get duration => const Duration(minutes: 10);
   @override
-  Duration get position => Duration.zero;
+  Duration position = Duration.zero;
 
   void complete() {
     processingState = ProcessingState.completed;
@@ -72,6 +73,7 @@ class _Player extends Fake implements AudioPlayer {
   Future<void> seek(Duration? position, {int? index}) async {
     seeks++;
     await seeking?.future;
+    this.position = position ?? Duration.zero;
     processingState = ProcessingState.ready;
   }
 
@@ -93,7 +95,10 @@ class _Player extends Fake implements AudioPlayer {
   Future<void> setLoopMode(LoopMode mode) async {}
 
   @override
-  Future<void> dispose() => states.close();
+  Future<void> dispose() async {
+    await positions.close();
+    await states.close();
+  }
 }
 
 // Keep persistence out of these tests while exercising the real playback logic.
@@ -118,6 +123,43 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     await temp.delete(recursive: true);
+  });
+
+  testWidgets('active chapter advances without a reload or rewind; skips seek the shared stream', (t) async {
+    final player = _Player();
+    final service = _Service(player, queue: []);
+    final names = <String?>[];
+    service.currentTrackStream.listen((track) => names.add(track?.title));
+    final tracks = [
+      for (var i = 0; i < 9; i++)
+        AudioTrack(
+          id: 'p$i', sourceTrackId: 'p$i', title: 'Part $i', hash: 'same',
+          sourceKey: 'japanese_asmr', sourceWorkId: 'RJ01778597',
+          url: 'https://v.weeab0o.xyz/RJ01778597.m3u8',
+          startOffset: Duration(seconds: i * 60), endOffset: Duration(seconds: (i + 1) * 60),
+        ),
+    ];
+    await service.updateQueue(tracks, startIndex: 3);
+    expect(player.position.inSeconds, 180);
+    await service.seek(const Duration(seconds: 7));
+    expect(player.position.inSeconds, 187);
+    player.positions.add(player.position = const Duration(milliseconds: 239950));
+    await t.pump();
+    expect(service.currentIndex, 3);
+    player.positions.add(player.position = const Duration(milliseconds: 240180));
+    await t.pump();
+    expect(service.currentIndex, 4);
+    expect(service.position.inMilliseconds, 180);
+    expect(names.last, 'Part 4');
+    expect([player.loads, player.seeks, player.plays], [1, 2, 0]);
+    await service.skipToNext();
+    expect(player.position.inSeconds, 300);
+    await service.skipToPrevious();
+    expect(player.position.inSeconds, 240);
+    await service.skipToIndex(0);
+    expect(player.position, Duration.zero);
+    expect(player.loads, 1);
+    await service.dispose();
   });
 
   testWidgets('VPN interruption ignores a late end of stream during remote playback', (tester) async {

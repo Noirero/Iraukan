@@ -15,6 +15,7 @@ import 'labeled_audio_metadata.dart';
 import 'source_adapter.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'virtual_chapters.dart';
 
 part 'hentai_asmr_detail_reader.dart';
 
@@ -383,7 +384,9 @@ class HentaiAsmrSourceAdapter
   }
 
   @override
-  Future<Work> loadDetail(UnifiedSourceRef ref) async {
+  Future<Work> loadDetail(UnifiedSourceRef ref) async => (await loadPage(ref)).work;
+
+  Future<({Work work, List<dynamic> files})> loadPage(UnifiedSourceRef ref) async {
     final (base, html) = await _page(ref).onError<DioException>((error, _) {
       if (error.response?.statusCode == 403 &&
           HentaiDetailDenied._eligible(ref, error.requestOptions.uri)) {
@@ -401,7 +404,7 @@ class HentaiAsmrSourceAdapter
         description != null &&
         _cleanDetailTitle(description, canonical).toLowerCase() == title.toLowerCase();
 
-    return Work(
+    final work = Work(
       id: SourceHtmlParser.stableNegativeId('hentai:${canonical ?? ref.localId}'),
       title: title,
       name: metadata.circle ?? ref.circle,
@@ -416,6 +419,7 @@ class HentaiAsmrSourceAdapter
       description: repeatedTitle ? null : description,
       children: _audioFiles(html, base, ref),
     );
+    return (work: work, files: VirtualChapters.expand(trackFiles(work.children!), html, work.duration));
   }
 
   List<AudioFile> _audioFiles(String html, Uri base, UnifiedSourceRef ref) {
@@ -509,8 +513,10 @@ class HentaiAsmrSourceAdapter
 
   @override
   Future<List<dynamic>> loadTracks(UnifiedSourceRef ref) async {
+    // Only an explicit detail request can offer the public reader on 403.
     final (base, html) = await _page(ref);
-    return trackFiles(_audioFiles(html, base, ref));
+    final files = trackFiles(_audioFiles(html, base, ref));
+    return VirtualChapters.expand(files, html, LabeledAudioMetadata(html, source: kind.id).duration ?? ref.durationSeconds);
   }
 
   static List<dynamic> trackFiles(List<AudioFile> files) {

@@ -11,6 +11,7 @@ import '../providers/audio_provider.dart';
 import '../providers/history_provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/download_service.dart';
+import '../services/download_chapters.dart';
 import '../services/ero_voice_file.dart';
 import '../utils/local_file_url.dart';
 import '../utils/source_request_headers.dart';
@@ -556,16 +557,38 @@ class HistoryWorkCard extends ConsumerWidget {
     }
 
     try {
-      final service = ref.read(unifiedSourceServiceProvider);
-      final resolved = await service.resolveTracks(
+      List<AudioTrack>? local;
+      if (lastTrack.isSegmented && source?.canDownload == true && source != UnifiedSourceKind.asmrOne) {
+        final disk = ref.read(unifiedDownloadsProvider);
+        for (final task in disk.tasks) {
+          if (task.workId != work.id || task.status != DownloadStatus.completed ||
+              task.chapters?['source'] != source!.id || task.chapters?['work'] != lastTrack.sourceWorkId ||
+              (task.hash != lastTrack.hash && task.chapters?['media'] != lastTrack.hash)) {
+            continue;
+          }
+          String? path;
+          try {
+            path = await disk.getDownloadedFilePath(task.workId, task.hash);
+          } catch (_) {
+            // Storage may be unmounted. Resolve this mirror normally.
+          }
+          if (!context.mounted) return;
+          if (path == null) continue;
+          final parts = localChapters(task, path, detailUrl: lastTrack.sourcePath);
+          if (_resumeIndex(parts, lastTrack) != null) {
+            local = parts;
+            break;
+          }
+        }
+      }
+      final tracks = local ?? (await ref.read(unifiedSourceServiceProvider).resolveTracks(
         work,
         preferredSource:
             source ?? await UnifiedSourcePreferences.loadPreferredSource(),
         allowFallback: source == null,
         host: host,
         token: token,
-      );
-      final tracks = resolved.tracks;
+      )).tracks;
       final index = _resumeIndex(tracks, lastTrack);
       if (index == null) {
         throw StateError('The saved track could not be identified');

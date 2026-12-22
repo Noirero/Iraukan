@@ -90,7 +90,7 @@ class AudioPlayerService {
   bool _isSwitchingTrack = false; // Flag to indicate track switching state
 
   static const Duration _sessionCheckpointInterval = Duration(seconds: 5);
-  static const Duration _segmentEndTolerance = Duration(milliseconds: 120);
+  AudioTrack? _loadedTrack;
   final PlaybackSessionStore _playbackSessionStore =
       const SharedPreferencesPlaybackSessionStore();
   Future<void> _sessionWrite = Future.value();
@@ -321,6 +321,7 @@ class AudioPlayerService {
 
     // 预加载下一首：当前剩余时长低于阈值时，后台提前缓存队列中下一首
     _player.positionStream.listen((absolutePosition) {
+      if (_isSwitchingTrack) return;
       final logicalPosition = _logicalPosition(absolutePosition);
       if (_opusWatch != null && logicalPosition > Duration.zero) {
         _cancelOpusWatch();
@@ -337,7 +338,7 @@ class AudioPlayerService {
       if (_opusAttempt != null) {
         _opusStatus('state');
       }
-      if (state.playing && state.processingState == ProcessingState.completed) {
+      if (!_isSwitchingTrack && state.playing && state.processingState == ProcessingState.completed) {
         if (Platform.isMacOS) {
           // macOS: Use dedicated handler to prevent duplicate triggers
           if (!_completionHandled) {
@@ -476,6 +477,7 @@ class AudioPlayerService {
   }
 
   Future<void> clearQueue() async {
+    _loadedTrack = null;
     _loadGeneration++;
     _opusRange?.retire();
     _opusRange = null;
@@ -499,7 +501,16 @@ class AudioPlayerService {
   Future<void> _loadTrack(
     AudioTrack track, {
     bool emitCurrentTrack = true,
+    bool continuous = false,
   }) async {
+    final previous = _loadedTrack;
+    _loadedTrack = null;
+    final reuse = previous != null && previous.isSegmented && track.isSegmented &&
+        previous.hash != null && previous.hash == track.hash && previous.url == track.url &&
+        previous.workId == track.workId && previous.sourceKey == track.sourceKey &&
+        previous.sourceWorkId == track.sourceWorkId && mapEquals(previous.playbackHeaders, track.playbackHeaders) &&
+        _player.processingState == ProcessingState.ready && !_isSwitchingTrack &&
+        (_localSource || !VpnRoute.blocked);
     final localPath = LocalFileUrl.pathFromUrl(track.url);
     final useStreamingCache = AudioStreamStrategy.shouldUseCachingStream(track);
     final generation = ++_loadGeneration;
@@ -515,26 +526,28 @@ class AudioPlayerService {
 
     // 换曲目后清空预加载标记，让新的"下一首"可重新触发预取
     _prefetchedNextHash = null;
-    _cancelOpusWatch();
-    _opusAttempt = null;
-    _opusRange?.retire();
-    _opusRange = null;
-    _opusRetried = false;
+    if (!reuse) {
+      _cancelOpusWatch();
+      _opusAttempt = null;
+      _opusRange?.retire();
+      _opusRange = null;
+      _opusRetried = false;
+    }
     _sessionCompleted = false;
     _lastSessionPositionMs = 0;
 
-    _trackLoadingController.add(true);
+    if (!reuse) _trackLoadingController.add(true);
 
     // Set switching flag and update state to buffering immediately
     _isSwitchingTrack = true;
-    _updatePlaybackState();
+    if (!reuse) _updatePlaybackState();
 
     // Reset completion flag for new track (macOS specific)
     if (Platform.isMacOS) {
       _completionHandled = false;
     }
 
-    try {
+    Future<void> loadSource() async {
       // 清理上一首歌创建的临时文件
       await _cleanupTempPlaybackFile();
       await _hapticsService.stop();
@@ -642,6 +655,18 @@ class AudioPlayerService {
       }
 
       await _seekToSegmentStart(track);
+    }
+
+    try {
+      if (!reuse) {
+        await loadSource();
+      } else if (!continuous || previous.segmentEnd != track.segmentStart) {
+        // Seeking back on a natural boundary replays the audio since the
+        // last position event. Only explicit jumps need a seek.
+        await _player.seek(track.segmentStart);
+        _hapticsService.seek(track.segmentStart);
+      }
+      if (generation != _loadGeneration) throw PlayerInterruptedException('Track replaced');
 
       // Do not replace system Now Playing metadata until the source itself is
       // known to be usable. Metadata failure must not invalidate playable audio.
@@ -675,7 +700,7 @@ class AudioPlayerService {
     } finally {
       if (generation == _loadGeneration) {
         _isSwitchingTrack = false;
-        _trackLoadingController.add(false);
+        if (!reuse) _trackLoadingController.add(false);
         _updatePlaybackState();
       }
     }
@@ -686,6 +711,7 @@ class AudioPlayerService {
     }
     // Publish and persist only after the source is ready. A failed URL or a
     // missing local file must never become the app's current resumable track.
+    _loadedTrack = track;
     if (emitCurrentTrack) {
       _currentTrackController.add(track);
     }
@@ -727,8 +753,8 @@ class AudioPlayerService {
         _handlingTrackCompletion) {
       return;
     }
-    if (absolutePosition + _segmentEndTolerance < end) return;
-    unawaited(_handleTrackCompletion());
+    if (absolutePosition < end) return;
+    unawaited(_handleTrackCompletion(continuous: true));
   }
 
   // Update media item for system notification
@@ -800,7 +826,7 @@ class AudioPlayerService {
   }
 
   // Handle track completion logic
-  Future<void> _handleTrackCompletion() async {
+  Future<void> _handleTrackCompletion({bool continuous = false}) async {
     if (VpnRoute.blocked && !_localSource) return;
     if (!_player.playing || _sessionCompleted || _handlingTrackCompletion) {
       return;
@@ -808,6 +834,7 @@ class AudioPlayerService {
     _handlingTrackCompletion = true;
     try {
       final pauseGeneration = _pauseGeneration;
+      final generation = _loadGeneration;
       final completedTrack = currentTrack;
       if (completedTrack != null) {
         await TrackPlaybackProgressStore.instance.save(
@@ -817,6 +844,7 @@ class AudioPlayerService {
           completed: true,
         );
       }
+      if (generation != _loadGeneration || !identical(currentTrack, completedTrack)) return;
       _trackEndController.add(null);
       if (pauseGeneration != _pauseGeneration) return;
       if (_appLoopMode == LoopMode.one) {
@@ -830,7 +858,7 @@ class AudioPlayerService {
         unawaited(play());
       } else if (_currentIndex < _queue.length - 1) {
         // Has next track - play it
-        await _switchToIndexAndPlay(_currentIndex + 1);
+        await _switchToIndexAndPlay(_currentIndex + 1, continuous: continuous);
       } else if (_appLoopMode == LoopMode.all && _queue.isNotEmpty) {
         // List repeat - go back to first track
         await _switchToIndexAndPlay(0);
@@ -863,6 +891,7 @@ class AudioPlayerService {
 
     if (!hasNext) return;
     final nextTrack = _queue[_currentIndex + 1];
+    if (nextTrack.isSegmented && nextTrack.url == currentTrack?.url) return;
 
     final hash = nextTrack.hash;
     final url = nextTrack.url;
@@ -1123,6 +1152,7 @@ class AudioPlayerService {
   }
 
   Future<void> stop() async {
+    _loadedTrack = null;
     _cancelOpusWatch();
     _opusAttempt = null;
     _pauseGeneration++;
@@ -1183,13 +1213,15 @@ class AudioPlayerService {
     }
   }
 
-  Future<void> _switchToIndexAndPlay(int index) async {
+  Future<void> _switchToIndexAndPlay(int index, {bool continuous = false}) async {
     final pauseGeneration = _pauseGeneration;
     final previousIndex = _currentIndex;
     _currentIndex = index;
     try {
-      await _loadTrack(_queue[_currentIndex]);
-      if (pauseGeneration != _pauseGeneration) return;
+      final track = _queue[index];
+      await _loadTrack(track, continuous: continuous);
+      if (pauseGeneration != _pauseGeneration || !identical(currentTrack, track)) return;
+      if (continuous && _player.playing && _player.processingState == ProcessingState.ready) return;
       await play();
     } on PlayerInterruptedException {
       rethrow;

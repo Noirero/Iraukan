@@ -267,21 +267,20 @@ class UnifiedSourceService {
         if (reader != null && (reader.source != ref || !reader.matches(registry.bundleForWork(work)))) {
           throw const FormatException('Reader target changed');
         }
-        final detail = reader != null
-            ? await reader.read()
-            : adapter is HentaiAsmrSourceAdapter ? await adapter.loadDetail(ref) : null;
+        final page = reader != null
+            ? await reader.readPage()
+            : adapter is HentaiAsmrSourceAdapter ? await adapter.loadPage(ref) : null;
+        final detail = page?.work;
         // Explicit download anchors must bypass the MP3 playback heuristic.
-        if (reader != null && detail != null && detail.children?.firstOrNull?.type == 'download') {
+        if (reader != null && page != null && page.work.children?.firstOrNull?.type == 'download') {
           return ResolvedSourceTracks(
             source: ref,
-            detail: detail.copyWith(id: work.id),
-            files: [for (final file in detail.children!) file.toJson()],
+            detail: page.work.copyWith(id: work.id),
+            files: page.files,
             usedFallback: false,
           );
         }
-        final files = detail == null
-            ? await adapter.loadTracks(ref)
-            : HentaiAsmrSourceAdapter.trackFiles(detail.children ?? const []);
+        final files = page?.files ?? await adapter.loadTracks(ref);
         final usedFallback = attempted > 1 ||
             (preferredSource != null && ref.source != preferredSource);
         final indices = Map<Map, int>.identity();

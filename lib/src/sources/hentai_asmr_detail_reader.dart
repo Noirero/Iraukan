@@ -83,7 +83,9 @@ class HentaiDetailDenied implements Exception {
 
   void cancel() => _cancel.cancel();
 
-  Future<Work> read() async {
+  Future<Work> read() async => (await readPage()).work;
+
+  Future<({Work work, List<dynamic> files})> readPage() async {
     if (_used || _cancel.isCancelled) throw const FormatException('Expired reader offer');
     _used = true;
     _stage = HentaiReaderStage.request;
@@ -145,7 +147,7 @@ class HentaiDetailDenied implements Exception {
     return utf8.decode(bytes.takeBytes());
   }
 
-  Work _parse(String data) {
+  ({Work work, List<dynamic> files}) _parse(String data) {
     Never reject(HentaiReaderStage stage) {
       _stage = stage;
       throw const FormatException('Invalid public detail');
@@ -291,7 +293,7 @@ class HentaiDetailDenied implements Exception {
           mediaDownloadUrl: href,
         ));
       }
-      if (files.isNotEmpty) return detail();
+      if (files.isNotEmpty) return (work: detail(), files: [for (final file in files) file.toJson()]);
     }
     final scripts = doc.querySelectorAll('script').where((s) => s.text.contains('playlist.push'));
     final script = scripts.singleOrNull;
@@ -336,6 +338,11 @@ class HentaiDetailDenied implements Exception {
     if (setup.matchAsPrefix(text, offset) == null || text.indexOf('playlist.push', offset) != -1) {
       rejectStructure(HentaiReaderStage.setup);
     }
-    return detail();
+    return (
+      work: detail(),
+      files: VirtualChapters.expand(
+        HentaiAsmrSourceAdapter.trackFiles(files), article.outerHtml, source.durationSeconds,
+      ),
+    );
   }
 }

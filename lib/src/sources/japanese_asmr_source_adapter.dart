@@ -13,6 +13,7 @@ import 'japanese_asmr_verified_catalog.dart';
 import 'labeled_audio_metadata.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'virtual_chapters.dart';
 
 class JapaneseAsmrChapter {
   final String id;
@@ -196,9 +197,11 @@ class JapaneseAsmrPageParser {
 
   List<JapaneseAsmrChapter> _chapters(int? total) {
     final titles = <int, String>{};
+    var ambiguous = false;
     void add(String time, String label) {
       final start = _timestampSeconds(time);
       final title = label.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (start == null && title.isNotEmpty) ambiguous = true;
       if (start == null ||
           (total != null && start >= total) ||
           title.isEmpty ||
@@ -206,7 +209,7 @@ class JapaneseAsmrPageParser {
           !LabeledAudioMetadata.cleanText(title)) {
         return;
       }
-      titles.putIfAbsent(start, () => title);
+      if (titles.putIfAbsent(start, () => title) != title) ambiguous = true;
     }
 
     for (final row in _body.querySelectorAll('tr')) {
@@ -229,7 +232,21 @@ class JapaneseAsmrPageParser {
         }
       }
     }
-    if (titles.isEmpty) return const [];
+    if (ambiguous) return const [];
+    if (titles.length < 2) {
+      final rows = VirtualChapters.read(_raw, total);
+      final starts = rows.keys.toList();
+      return [
+        for (final (i, start) in starts.indexed)
+          JapaneseAsmrChapter(
+            id: 'offset-$start',
+            title: rows[start]!,
+            startSeconds: start,
+            endSeconds: i + 1 < starts.length ? starts[i + 1] : total,
+          ),
+      ];
+    }
+    if (!titles.containsKey(0)) return const [];
 
     // Progress used the rank of every raw clock, even those in scripts.
     // Preserve those IDs, but never use rejected clocks as boundaries.
