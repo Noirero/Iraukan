@@ -710,6 +710,11 @@ void main() {
     expect(files.map((f) => f['mediaStreamUrl']).toSet(), hasLength(1));
     expect(files.map((f) => f['hash']).toSet(), hasLength(1));
     expect(files.map((f) => f['sourceTrackId']).toSet(), hasLength(9));
+    final table = '<table>${[
+      for (final (i, time) in times.indexed) '<tr><td>$time</td><td>Part ${i+1}</td></tr>'
+    ].join()}</table>';
+    final html = JapaneseAsmrPageParser.chapters(table, totalDurationSeconds: 6001);
+    expect(files.map((f) => f['sourceTrackId']), html.map((c) => c.id));
     expect(files.first['duration'], 105);
     expect(files.last['startOffset'], 5700);
     expect(files.last['duration'], 301);

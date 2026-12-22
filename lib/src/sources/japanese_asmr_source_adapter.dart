@@ -233,20 +233,13 @@ class JapaneseAsmrPageParser {
       }
     }
     if (ambiguous) return const [];
-    if (titles.length < 2) {
+    if (titles.length < 2 || !titles.containsKey(0)) {
+      // The reader may return the very same table as Markdown. Keep the
+      // existing chapter IDs when switching between reader and HTML.
       final rows = VirtualChapters.read(_raw, total);
-      final starts = rows.keys.toList();
-      return [
-        for (final (i, start) in starts.indexed)
-          JapaneseAsmrChapter(
-            id: 'offset-$start',
-            title: rows[start]!,
-            startSeconds: start,
-            endSeconds: i + 1 < starts.length ? starts[i + 1] : total,
-          ),
-      ];
+      if (rows.isEmpty || titles.entries.any((e) => rows[e.key] != e.value)) return const [];
+      titles.addAll(rows);
     }
-    if (!titles.containsKey(0)) return const [];
 
     // Progress used the rank of every raw clock, even those in scripts.
     // Preserve those IDs, but never use rejected clocks as boundaries.
