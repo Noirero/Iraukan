@@ -190,7 +190,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     _directFailure = null;
     _offline = const {};
     _source = source;
-    _detail = null;
+    _detail = source == null ? null : UnifiedSourceRegistry.instance.cachedDetail(widget.work.id, source);
     _resolved = null;
     _progress = const {};
     _detailError = _trackError = false;
@@ -266,7 +266,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final generation = ++_generation;
     final history = widget.historySource;
     _restoring = true;
-    _switchTo(null);
+    // Paint the tapped row while saved mirrors and the preferred source load.
+    // A preview must never steer automatic playback or override history.
+    final catalog = UnifiedSourceRegistry.instance.catalogBundle(widget.work);
+    final preview = history == null
+        ? catalog?.sources.firstOrNull
+        : catalog?.sources.where((s) => s.source == history).firstOrNull;
+    _switchTo(preview?.source == UnifiedSourceKind.asmrOne ? null : preview);
     try {
       final bundle = await ref
           .read(unifiedSourceServiceProvider)
@@ -282,14 +288,20 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (_active(generation)) setState(() => _trackError = true);
       return;
     }
-    await _loadContent();
+    await _loadContent(initial: true);
   }
 
-  Future<void> _loadContent({UnifiedSourceKind? filesOnly}) async {
+  Future<void> _loadContent({
+    UnifiedSourceKind? filesOnly,
+    bool initial = false,
+    bool retryFiles = false,
+  }) async {
     if (_restoring) return _restorePreferenceAndLoad();
     _reader?.cancel();
     _reader = null;
-    final generation = ++_generation;
+    // Hydration and the first load belong to the same navigation, including
+    // a source picker opened before the saved preference arrived.
+    final generation = initial ? _generation : ++_generation;
     final bundle = _bundle;
     if (bundle == null || bundle.sources.isEmpty) {
       setState(() => _trackError = true);
@@ -297,10 +309,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     }
     final manual = filesOnly ?? _manualSource(bundle);
     final target = manual == null
-        ? (_source?.source.canPlay == true ? _source : null) ??
+        ? (!initial && _source?.source.canPlay == true ? _source : null) ??
               bundle.playableSources.firstOrNull ??
               bundle.sources.first
         : bundle.sources.where((s) => s.source == manual).firstOrNull;
+    final keepDetail = retryFiles && target == _source && !_loadingDetail && !_detailError &&
+        target?.source != UnifiedSourceKind.hentaiAsmr;
     setState(() {
       if (_source != target) _switchTo(target);
       if (target?.source == UnifiedSourceKind.eroVoice && _downloadList != null) {
@@ -309,7 +323,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       }
       _directFailure = null;
       _detailError = _trackError = false;
-      _loadingTracks = _loadingDetail = target != null;
+      _loadingTracks = target != null;
+      _loadingDetail = _loadingTracks && !keepDetail;
       if (target == null) _trackError = true;
     });
     if (target == null) return;
@@ -332,7 +347,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       }
     }
     await Future.wait([
-      if (target.source != UnifiedSourceKind.hentaiAsmr) _loadDetail(generation, target),
+      if (!keepDetail && target.source != UnifiedSourceKind.hentaiAsmr) _loadDetail(generation, target),
       _loadFiles(generation, target, manual),
     ]);
   }
@@ -343,6 +358,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final work = widget.work;
     final single = _bundle?.sources.length == 1;
     final same = work.sourceUrl == source.detailUrl || (single && work.sourceUrl == null);
+    final current = same && source.source != UnifiedSourceKind.asmrOne &&
+        UnifiedSourceRegistry.instance.isCatalogRow(work);
     // Old JapaneseASMR history can contain raw page text in tags and
     // descriptions. Only the current parser can establish these credits.
     if (single &&
@@ -356,8 +373,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     }
     return Work(
       id: work.id,
-      title: source.title ?? (same ? work.title : work.sourceId ?? source.source.label),
+      title: current ? work.title : source.title ?? (same ? work.title : work.sourceId ?? source.source.label),
       name: source.circle ?? (same ? work.name : null),
+      vas: current ? work.vas : null,
+      tags: current ? work.tags : null,
+      rateAverage: current ? work.rateAverage : null,
+      release: current ? work.release : null,
       duration: source.durationSeconds,
       images: source.coverUrl != null ? [source.coverUrl!] : (single && same ? work.images : null),
       sourceId: work.sourceId ?? source.canonicalId,
@@ -370,29 +391,33 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     try {
       final detail = await ref
           .read(unifiedSourceServiceProvider)
-          .resolveDetail(catalog, preferredSource: source.source, allowFallback: false);
+          .resolveDetail(catalog, preferredSource: source.source, allowFallback: false,
+              alreadyHydrated: _hydratedBundle != null && source.source != UnifiedSourceKind.asmrOne);
       if (!_active(generation) || _source != source) return;
       setState(() {
-        _detailError = identical(detail, catalog);
-        if (source.source == UnifiedSourceKind.eroVoice) {
-          _detail = _detailError ? null : detail;
-        } else if (!_detailError) {
+        _detailError = identical(detail, catalog) ||
+            (source.source != UnifiedSourceKind.asmrOne && detail.sourceUrl != source.detailUrl);
+        if (!_detailError) {
           final previous = _detail ?? catalog;
           final fromPage =
               source.source == UnifiedSourceKind.japaneseAsmr ||
-              source.source == UnifiedSourceKind.asmrHentaiNet;
+              source.source == UnifiedSourceKind.asmrHentaiNet ||
+              source.source == UnifiedSourceKind.eroVoice;
           _detail = detail.copyWith(
             name: detail.name ?? previous.name,
             release: detail.release ?? previous.release,
             duration: detail.duration ?? previous.duration,
-            vas: fromPage ? detail.vas : detail.vas ?? previous.vas,
-            tags: fromPage ? detail.tags : detail.tags ?? previous.tags,
+            vas: detail.vas ?? (fromPage ? catalog.vas : previous.vas),
+            tags: detail.tags ?? (fromPage ? catalog.tags : previous.tags),
+            rateAverage: source.source == UnifiedSourceKind.asmrOne ? detail.rateAverage :
+                detail.rateAverage ?? catalog.rateAverage,
             description: switch (source.source) {
               UnifiedSourceKind.asmrOne => detail.description ?? previous.description,
               _ => detail.description,
             },
             images: detail.images ?? previous.images,
           );
+          UnifiedSourceRegistry.instance.rememberDetail(source, _detail!);
         }
         _loadingDetail = false;
       });
@@ -430,6 +455,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (target.source.isDownloadOnly) {
         final downloads = await service.resolveDownloads(
           widget.work,
+          alreadyHydrated: _hydratedBundle != null,
           preferredSource: target.source,
           allowFallback: false,
         );
@@ -442,6 +468,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         final auth = ref.read(authProvider);
         result = await service.resolveTracks(
           widget.work,
+          alreadyHydrated: _hydratedBundle != null && target.source != UnifiedSourceKind.asmrOne,
           preferredSource: manual,
           allowFallback: manual == null,
           reader: reader,
@@ -453,7 +480,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     } on SourcePlaybackUnavailableException catch (error) {
       failure = error.lastError;
       // Keep real bonus files even if no audio URL survived validation.
-      if (_resolved == null) result = error.resources;
+      if (_resolved == null || error.resources?.detail != null) result = error.resources;
     } catch (error) {
       if (reader != null) failure = error;
       // Keep the current source's last readable tree on a failed refresh.
@@ -492,7 +519,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (direct) {
         _loadingDetail = false;
         _reader = null;
-        if (result?.detail != null) _detail = result!.detail;
+        if (result?.detail case final detail?) {
+          _detail = detail;
+          UnifiedSourceRegistry.instance.rememberDetail(source, detail);
+        }
         if (_trackError && (denied || manual != null || _bundle?.playableSources.length == 1)) {
           _resolved = null;
           _reader = offer;
@@ -666,9 +696,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     }
   }
 
-  Future<void> _refresh() {
+  Future<void> _refresh({bool retryFiles = false}) {
     _checkDisk();
-    return _loadContent(filesOnly: _source?.source.isDownloadOnly == true ? _source!.source : null);
+    return _loadContent(
+      filesOnly: _source?.source.isDownloadOnly == true ? _source!.source : null,
+      retryFiles: retryFiles && !_localOnly,
+    );
   }
 
   Future<void> _retryFile(String hash, bool resume) async {
@@ -690,7 +723,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   }
 
   Future<void> _select(UnifiedSourceKind? source) async {
-    if (source?.isDownloadOnly == true) return _loadContent(filesOnly: source);
+    if (source?.isDownloadOnly == true) {
+      _restoring = false;
+      return _loadContent(filesOnly: source);
+    }
     if (!_fromHistory &&
         _preferredSource == source &&
         !_restoring &&
@@ -1025,7 +1061,49 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         : children;
     final downloadOnly = _text('Khusus unduhan', 'Download only');
     final unreadable = only && !_loadingTracks &&
-        (_trackError || (files?.downloads.isEmpty == true && files?.hasPages != true));
+        (_trackError || (!_restoring && files?.downloads.isEmpty == true && files?.hasPages != true));
+    final disk = external && source.source.canDownload
+        ? ref.watch(unifiedOfflineProvider((work.id, source.source))) : null;
+    final pending = _restoring && !_trackError;
+    final detailsFailed = _text('Detail belum dapat diperbarui.', 'Could not refresh details.');
+    Widget retry(VoidCallback action) => TextButton.icon(
+      onPressed: action,
+      icon: const Icon(Icons.refresh),
+      label: Text(s.retry),
+    );
+    Widget progress(String label) => Semantics(
+      container: true,
+      liveRegion: true,
+      label: label,
+      excludeSemantics: true,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(children: [
+          const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 10),
+          Expanded(child: Text(label, style: style.bodySmall)),
+        ]),
+      ),
+    );
+    List<Widget> resourceSection(List<Widget> children) => external
+        ? [DetailBox(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children))]
+        : children;
+    Widget? detailStatus;
+    if (external && (_loadingDetail || pending)) {
+      detailStatus = progress(_text('Memuat deskripsi dan detail…', 'Loading description and details…'));
+    } else if (external && _detailError) {
+      detailStatus = Column(children: [
+        Text(detailsFailed),
+        retry(() {
+          if (_loadingDetail) return;
+          setState(() {
+            _detailError = false;
+            _loadingDetail = true;
+          });
+          unawaited(_loadDetail(_generation, source));
+        }),
+      ]);
+    }
     final manual = bundle == null ? null : _manualSource(bundle);
     final auto = _text('Otomatis', 'Automatic');
     final download = _text('Unduh file', 'Download files');
@@ -1254,7 +1332,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                 if (details.isNotEmpty)
                   Padding(padding: const EdgeInsets.only(top: 6), child: Text(details.join('  ·  '))),
               ],
-              if (_loadingDetail) const LinearProgressIndicator(),
+              if (!external && _loadingDetail) const LinearProgressIndicator(),
               if (!external) sourceRow,
               if (only)
                 Text(
@@ -1298,24 +1376,27 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                 continueButton,
               ],
               if (!external) const SizedBox(height: 12),
-              if (source != null) ..._metadata(work, showCredits: !external),
-              if (_detailError)
-                Text(_text('Detail belum dapat diperbarui.', 'Could not refresh details.')),
+              if (source != null) ..._metadata(work, showCredits: !external, status: detailStatus),
+              if (!external && _detailError) Text(detailsFailed),
               if (!external) const SizedBox(height: 12),
               if (only) SizedBox(key: _resources),
-              if (external)
-                DetailBox(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                  resources,
-                  if (only)
-                    EroVoicePicker(
-                      key: ValueKey(widget.work.id),
-                      work: widget.work,
-                      queue: ref.read(unifiedDownloadsProvider),
-                    ),
-                ]))
-              else resources,
-              if (_loadingTracks || (_restoring && !_trackError))
-                const Center(child: CircularProgressIndicator()),
+              ...resourceSection([
+              resources,
+              if (only)
+                EroVoicePicker(
+                  key: ValueKey(widget.work.id),
+                  work: widget.work,
+                  queue: ref.read(unifiedDownloadsProvider),
+                ),
+              if (_loadingTracks || pending)
+                external ? progress(_text('Memuat file…', 'Loading files…'))
+                    : const Center(child: CircularProgressIndicator()),
+              if (disk?.isLoading == true)
+                progress(_text('Memeriksa file lokal…', 'Checking local files…'))
+              else if (disk?.hasError == true) ...[
+                Text(_text('Status file lokal tidak tersedia.', 'Local file status unavailable.')),
+                retry(_checkDisk),
+              ],
               if (_trackError || unreadable)
                 Text(
                   _localOnly
@@ -1357,12 +1438,9 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                   child: Text(_text('Coba pembaca publik (Jina)', 'Try public reader (Jina)')),
                 ),
               ],
-              if (_trackError || _detailError || unreadable)
-                TextButton.icon(
-                  onPressed: _refresh,
-                  icon: const Icon(Icons.refresh),
-                  label: Text(s.retry),
-                ),
+              if (_trackError || (!external && _detailError) || unreadable)
+                retry(() => _refresh(retryFiles: external)),
+              ]),
               if (pickSource != null && (_trackError || _detailError || unreadable) && bundle!.sources.length > 1)
                 Wrap(alignment: WrapAlignment.center, children: [
                   TextButton(onPressed: pickSource,
@@ -1420,23 +1498,34 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   }
 
   Widget _artwork(Work work, BoxFit fit, AuthState auth) {
-    final url =
-        (_source == null
-            ? null
-            : work.images?.where((s) => AudioFileUrlResolver.httpUri(s) != null).firstOrNull) ??
-        (_source?.source == UnifiedSourceKind.asmrOne &&
-                AudioFileUrlResolver.serverUri(auth.host) != null
-            ? work.getCoverImageUrl(auth.host!, token: auth.token)
-            : null);
-    return url == null
-        ? const Icon(Icons.graphic_eq, size: 64)
-        : CachedNetworkImage(
-            key: ValueKey(url),
-            imageUrl: url,
-            httpHeaders: sourceImageHeadersFor(url),
-            fit: fit,
-            errorWidget: (_, __, ___) => const Icon(Icons.broken_image_outlined),
-          );
+    final source = _source;
+    const missing = Icon(Icons.graphic_eq, size: 64);
+    const broken = Icon(Icons.broken_image_outlined);
+    if (source == null) return missing;
+    String? image(Work item) =>
+        item.images?.where((s) => AudioFileUrlResolver.httpUri(s) != null).firstOrNull;
+    if (source.source == UnifiedSourceKind.asmrOne) {
+      final url = image(work) ?? (AudioFileUrlResolver.serverUri(auth.host) != null
+          ? work.getCoverImageUrl(auth.host!, token: auth.token) : null);
+      if (url == null) return missing;
+      return CachedNetworkImage(
+        key: ValueKey(url), imageUrl: url, httpHeaders: sourceImageHeadersFor(url),
+        fit: fit, errorWidget: (_, __, ___) => broken,
+      );
+    }
+    final thumb = image(_detail == null ? work : _catalog(source));
+    final url = image(work) ?? thumb;
+    if (url == null) return missing;
+    Widget art(String link, {Widget? preview}) => CachedNetworkImage(
+      key: ValueKey(link),
+      imageUrl: link,
+      httpHeaders: sourceImageHeadersFor(link),
+      fit: fit,
+      fadeInDuration: Duration.zero,
+      placeholder: preview == null ? null : (_, __) => preview,
+      errorWidget: (_, __, ___) => preview ?? broken,
+    );
+    return art(url, preview: thumb != null && thumb != url ? art(thumb) : null);
   }
 
   String _subtitleLanguage(String value) => switch (value.toLowerCase()) {
@@ -1456,7 +1545,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     ].join('  |  ');
   }
 
-  List<Widget> _metadata(Work work, {required bool showCredits}) {
+  List<Widget> _metadata(Work work, {required bool showCredits, Widget? status}) {
     final circle = work.name?.trim() ?? '';
     final voices = (work.vas ?? <Va>[])
         .map((v) => v.name.trim())
@@ -1477,7 +1566,10 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         !{work.title.trim(), circle, release, ...voices, ...tags}.contains(description);
     if (!showCredits) {
       return [
-        if (hasDescription) DetailDescription(description, key: ValueKey((_source, description))),
+        if (hasDescription)
+          DetailDescription(description, key: ValueKey((_source, description)), status: status)
+        else if (status != null)
+          DetailBox(child: status),
         if (tags.isNotEmpty) DetailTags(tags, key: ValueKey((_source, 'tags'))),
       ];
     }

@@ -441,9 +441,9 @@ class AsmrHentaiNetSourceAdapter
     _infoRequests[workId] = request;
     try {
       return await request;
-    } catch (_) {
+    } finally {
+      // Share the active detail/file request, then let a reopen fetch fresh data.
       _infoRequests.remove(workId);
-      rethrow;
     }
   }
 

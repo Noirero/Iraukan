@@ -155,10 +155,11 @@ class UnifiedSourceService {
 
   Future<Work> resolveDetail(
     Work work, {
+    bool alreadyHydrated = false,
     UnifiedSourceKind? preferredSource,
     bool allowFallback = true,
   }) async {
-    final bundle = await hydrateWork(
+    final bundle = (alreadyHydrated ? registry.bundleForWork(work) : null) ?? await hydrateWork(
       work,
       origin: allowFallback ? null : preferredSource,
     );
@@ -213,6 +214,7 @@ class UnifiedSourceService {
 
   Future<ResolvedSourceTracks> resolveTracks(
     Work work, {
+    bool alreadyHydrated = false,
     UnifiedSourceKind? preferredSource,
     bool allowFallback = true,
     String host = '',
@@ -223,7 +225,7 @@ class UnifiedSourceService {
     if (reader != null && (allowFallback || preferredSource != UnifiedSourceKind.hentaiAsmr)) {
       throw const FormatException('Reader requires a pinned HentaiASMR detail');
     }
-    final bundle = await hydrateWork(
+    final bundle = (alreadyHydrated ? registry.bundleForWork(work) : null) ?? await hydrateWork(
       work,
       origin: allowFallback ? null : preferredSource,
     );
@@ -292,9 +294,11 @@ class UnifiedSourceService {
           trackIndices: indices,
         );
         if (tracks.isEmpty) {
-          if (files.isNotEmpty) {
-            resources ??= ResolvedSourceTracks(
-              source: ref, files: files, usedFallback: usedFallback,
+          // A combined page can have valid metadata even without playable audio.
+          if ((files.isNotEmpty && (resources?.files.isEmpty ?? true)) ||
+              (resources == null && detail != null && (pinned || ref.source == reportFailureFor))) {
+            resources = ResolvedSourceTracks(
+              source: ref, detail: detail?.copyWith(id: work.id), files: files, usedFallback: usedFallback,
             );
           }
           lastError = StateError(
@@ -329,10 +333,11 @@ class UnifiedSourceService {
   /// to the audio fallback chain.
   Future<ResolvedSourceDownloads> resolveDownloads(
     Work work, {
+    bool alreadyHydrated = false,
     UnifiedSourceKind? preferredSource,
     bool allowFallback = true,
   }) async {
-    final bundle = await hydrateWork(work);
+    final bundle = (alreadyHydrated ? registry.bundleForWork(work) : null) ?? await hydrateWork(work);
     if (bundle == null) {
       throw StateError(
         'Unified source metadata is missing for ${work.displayId}',
