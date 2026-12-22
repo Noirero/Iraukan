@@ -1683,6 +1683,7 @@ setTimeout(() => {if(document.title !== "changed") process.exit(2);}, 10);
       expect(await service.getDownloadedFilePath(42, native.hash), isNull);
       expect(await service.getDownloadedFilePath(42, other.hash), isNull);
       expect(await service.offlineFileCheck(42, file.parent.path)(file.path), isFalse);
+      expect((await libraryDownloads(service, service.tasks)).any((d) => d.offline), isFalse);
       expect(await file.readAsBytes(), _mp3);
     });
   }

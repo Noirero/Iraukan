@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
+import '../models/local_download_work.dart';
 import '../models/local_work_mark.dart';
 import '../providers/auth_provider.dart';
 import '../providers/library_display_provider.dart';
@@ -23,6 +24,7 @@ import '../widgets/privacy_blur_cover.dart';
 import '../widgets/review_progress_dialog.dart';
 import '../widgets/unified_work_library_actions.dart';
 import '../widgets/virtualized_sliver_collection.dart';
+import 'downloads_screen.dart';
 import 'local_collections_screen.dart';
 import 'offline_work_detail_screen.dart';
 import 'unified_work_detail_screen.dart';
@@ -417,6 +419,10 @@ class _LibraryCard extends ConsumerWidget {
       );
       return;
     }
+    if (work is LocalDownloadWork) {
+      Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()));
+      return;
+    }
     final origin = UnifiedSourceRegistry.sourceForUrl(work.sourceUrl);
     final source = download
         ? origin?.canDownload == true
@@ -502,7 +508,7 @@ class _LibraryCard extends ConsumerWidget {
                         ),
                     ],
                   ),
-                if (entry.sources.any((s) => s.canDownload))
+                if (work is! LocalDownloadWork && entry.sources.any((s) => s.canDownload))
                   ListTile(
                     leading: const Icon(Icons.download_outlined),
                     title: Text(id ? 'Unduh file' : 'Download files'),
@@ -602,7 +608,7 @@ class _LibraryCard extends ConsumerWidget {
                       ),
               ),
             ),
-            if (!coverOnly && (work.sourceId != null || work.id > 0))
+            if (!coverOnly && work is! LocalDownloadWork && (work.sourceId != null || work.id > 0))
               Positioned(
                 top: 6,
                 left: 6,

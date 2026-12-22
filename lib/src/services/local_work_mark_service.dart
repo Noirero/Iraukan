@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../models/local_download_work.dart';
 import '../models/local_work_mark.dart';
 import '../models/work.dart';
 import '../sources/source_html_parser.dart';
@@ -22,12 +23,13 @@ class LocalWorkMarkService {
       return 'source:${id.substring(0, 2)}${id.substring(2).padLeft(6, '0')}';
     }
     // A provider's bare number is not a shared work code.
-    final source = UnifiedSourceRegistry.sourceForUrl(work.sourceUrl);
+    final source = work is LocalDownloadWork ? work.source : UnifiedSourceRegistry.sourceForUrl(work.sourceUrl);
     if (source != null) return 'id:${source.id}:${work.id}';
+    final uri = Uri.tryParse(work.sourceUrl ?? '');
+    if (uri != null && uri.host.isNotEmpty && uri.host != 'www.dlsite.com' && uri.host != 'dlsite.com') {
+      return 'id:${uri.host}:${work.id}:${uri.path}';
+    }
 
-    // Unified-source Work.id values are deterministic and provider-order
-    // independent. Using them before sourceUrl also avoids persisting signed or
-    // credential-bearing query strings as identity material.
     return 'id:${work.id}';
   }
 
@@ -40,7 +42,9 @@ class LocalWorkMarkService {
 
   LocalWorkMark decode(Map<String, dynamic> row) {
     final mark = LocalWorkMark.fromJson(row);
-    if (mark.key != _storedKey(mark.work) && mark.key != 'id:${mark.work.id}') {
+    if (mark.key != _storedKey(mark.work) &&
+        mark.key != 'id:${mark.work.id}' &&
+        mark.key != identityFor(mark.work)) {
       throw const FormatException('Local mark identity mismatch');
     }
     return mark;

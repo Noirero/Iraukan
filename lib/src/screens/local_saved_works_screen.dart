@@ -2,10 +2,12 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/local_download_work.dart';
 import '../models/local_work_mark.dart';
 import '../providers/local_work_marks_provider.dart';
 import '../sources/unified_source_registry.dart';
 import '../utils/source_request_headers.dart';
+import 'downloads_screen.dart';
 import 'unified_work_detail_screen.dart';
 
 class LocalSavedWorksScreen extends ConsumerWidget {
@@ -43,6 +45,10 @@ class LocalSavedWorksScreen extends ConsumerWidget {
   }
 
   void _open(BuildContext context, LocalWorkMark mark) {
+    if (mark.work is LocalDownloadWork) {
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()));
+      return;
+    }
     UnifiedSourceRegistry.instance.ensureFromWork(mark.work);
     Navigator.of(context).push(
       MaterialPageRoute<void>(

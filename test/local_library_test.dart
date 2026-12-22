@@ -18,6 +18,7 @@ import 'package:kikoeru_flutter/src/providers/subtitle_library_provider.dart';
 import 'package:kikoeru_flutter/src/screens/library_screen.dart';
 import 'package:kikoeru_flutter/src/screens/local_library.dart';
 import 'package:kikoeru_flutter/src/screens/my_screen.dart';
+import 'package:kikoeru_flutter/src/screens/settings_hub_screen.dart';
 import 'package:kikoeru_flutter/src/services/kikoeru_api_service.dart' hide kikoeruApiServiceProvider;
 import 'package:kikoeru_flutter/src/services/local_collection_service.dart';
 import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
@@ -116,14 +117,46 @@ void main() {
             works: [
               const Work(id: 1, title: 'Same', sourceUrl: 'https://asmr.one/work/1'),
               const Work(id: 1, title: 'Same', sourceUrl: 'https://japaneseasmr.com/1'),
+              const Work(id: 1, title: 'Same', sourceUrl: 'https://old.example/a'),
+              const Work(id: 1, title: 'Same', sourceUrl: 'https://other.example/b'),
             ],
           ),
         ],
         [],
         [],
       ),
-      hasLength(2),
+      hasLength(4),
     );
+  });
+
+  test('extension files without permalinks retain their origin across favorites and folders', () async {
+    const bare = Work(id: 12345, title: 'Saved');
+    final task = DownloadTask(
+      id: 'a',
+      workId: bare.id,
+      workTitle: bare.title,
+      hash: 'ero_voice:browser:a',
+      fileName: 'a.mp3',
+      downloadUrl: '',
+      createdAt: now,
+      status: DownloadStatus.completed,
+    );
+    final file = LibraryDownload(bare, task, UnifiedSourceKind.eroVoice)..offline = true;
+    final work = libraryEntries([], [], [], [file]).single.work;
+    final folder = await folders.create([], 'Offline');
+    await folders.addWork([folder], folder.id, work);
+    final saved = await marks.setFavorite([], work, true);
+    await marks.setRating(saved, bare, 3);
+    final rows = libraryEntries(await marks.load(), await folders.load(), [], [file]);
+    expect(rows, hasLength(2));
+    final entry = rows.singleWhere((e) => e.belongs(LibraryTab.favorites));
+    expect(entry.sources, {UnifiedSourceKind.eroVoice});
+    expect(entry.audio, file);
+    expect(entry.belongs(LibraryTab.collections, folder: folder.id), isTrue);
+    expect(entry.mark!.rating, isNull);
+    await marks.setFavorite(await marks.load(), entry.work, false);
+    expect((await marks.load()).single.rating, 3);
+    expect(libraryEntries([], await folders.load(), [], [file]).single.audio, file);
   });
 
   test('moves one snapshot in one save and refuses stale destinations', () async {
@@ -186,6 +219,42 @@ void main() {
       rows.sort((a, b) => a.compare(b, order, LibraryTab.favorites, null));
       expect(rows.first.work, [LibraryOrder.added, LibraryOrder.title].contains(order) ? other : local);
     }
+  });
+
+  testWidgets('Indonesian appearance settings persist across scopes', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(
+          locale: Locale('id'),
+          supportedLocales: S.supportedLocales,
+          localizationsDelegates: S.localizationsDelegates,
+          home: SettingsHubScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final (title, option) in [
+      ('Gaya pemilih Koleksi', 'Dua rak'),
+      ('Mode tampilan karya lokal', 'Daftar'),
+      ('Tag karya lokal', 'Tampilkan semua'),
+    ]) {
+      await tester.scrollUntilVisible(find.text(title), 250, scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(title));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(option).last);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    await tester.pumpWidget(const SizedBox());
+    final restored = ProviderContainer();
+    addTearDown(restored.dispose);
+    expect(restored.read(librarySelectorProvider), LibrarySelector.shelves);
+    expect(restored.read(libraryLayoutProvider), LibraryLayout.list);
+    expect(restored.read(libraryTagsProvider), LibraryTags.expanded);
   });
 
   testWidgets('local first, four styles and layouts, online shell and restored selection', (tester) async {

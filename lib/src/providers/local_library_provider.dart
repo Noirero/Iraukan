@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/download_task.dart';
 import '../models/history_record.dart';
 import '../models/local_collection.dart';
+import '../models/local_download_work.dart';
 import '../models/local_work_mark.dart';
 import '../models/work.dart';
 import '../services/download_file_path_service.dart';
@@ -38,7 +39,10 @@ final libraryHistoryProvider = FutureProvider.autoDispose((ref) async {
 });
 
 class LibraryDownload {
-  LibraryDownload(this.work, this.task, this.source);
+  LibraryDownload(Work snapshot, this.task, this.source)
+    : work = source != UnifiedSourceKind.asmrOne && snapshot.sourceUrl == null && snapshot.sourceId == null
+          ? LocalDownloadWork(id: snapshot.id, title: snapshot.title, source: source)
+          : snapshot;
   final Work work;
   final DownloadTask task;
   final UnifiedSourceKind source;
@@ -65,6 +69,7 @@ final libraryDownloadsProvider = StreamProvider.autoDispose((ref) {
 Future<List<LibraryDownload>> libraryDownloads(DownloadService queue, List<DownloadTask> tasks) async {
   final groups = <(int, UnifiedSourceKind), LibraryDownload>{};
   final bundles = UnifiedSourcePreferences.libraryBundles();
+  final fileCheck = queue.libraryFileChecks();
   final checks = <(int, String), Future<bool> Function(String)>{};
   for (final task in tasks) {
     if (task.status != DownloadStatus.completed) continue;
@@ -111,7 +116,7 @@ Future<List<LibraryDownload>> libraryDownloads(DownloadService queue, List<Downl
         entry.cover = queue.localCoverPathForMetadata(dir, task.workMetadata);
       }
       final root = entry.directory!;
-      final check = checks.putIfAbsent((task.workId, root), () => queue.offlineFileCheck(task.workId, root));
+      final check = checks.putIfAbsent((task.workId, root), () => fileCheck(task.workId, root));
       final path = DownloadFilePathService.localPathForRelativePath(
         rootPath: root,
         relativePath: task.fileName,
@@ -219,6 +224,7 @@ List<LibraryEntry> libraryEntries(
   final entries = <String, LibraryEntry>{};
   final known = <(int, UnifiedSourceKind), Set<String>>{};
   LibraryEntry add(Work work, [UnifiedSourceKind? origin]) {
+    if (work is LocalDownloadWork) origin = work.source;
     var key = LocalWorkMarkService.instance.identityFor(work);
     final host = Uri.tryParse(work.sourceUrl ?? '')?.host;
     final source =

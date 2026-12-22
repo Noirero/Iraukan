@@ -1,3 +1,4 @@
+import 'local_download_work.dart';
 import 'work.dart';
 
 enum LocalMarkStatus { marked, listening, listened, replay, postponed }
@@ -55,7 +56,7 @@ class LocalWorkMark {
     final rating = (json['rating'] as num?)?.toInt();
     return LocalWorkMark(
       key: json['key']?.toString() ?? '',
-      work: Work.fromJson(Map<String, dynamic>.from(rawWork)),
+      work: LocalDownloadWork.restore(Map<String, dynamic>.from(rawWork)),
       isFavorite: json['isFavorite'] == true,
       favoritedAt: DateTime.tryParse(json['favoritedAt']?.toString() ?? ''),
       rating: rating != null && rating >= 1 && rating <= 5 ? rating : null,
