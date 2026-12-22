@@ -99,7 +99,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   ProviderSubscription<AsyncValue<Map<String, String>>>? _offlineSubscription;
   StreamSubscription<ConnectivityResult>? _connectivity;
   bool _localOnly = false;
-  String? _directFailure;
+  String? _fileFailure;
   HentaiDetailDenied? _reader;
   final _resources = GlobalKey();
   late final AppLifecycleListener _lifecycle;
@@ -187,7 +187,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     _offlineSubscription = null;
     _downloadList = null;
     _localOnly = false;
-    _directFailure = null;
+    _fileFailure = null;
     _offline = const {};
     _source = source;
     _detail = source == null ? null : UnifiedSourceRegistry.instance.cachedDetail(widget.work.id, source);
@@ -262,6 +262,14 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     if (_localOnly) _trackError = _tracks.isEmpty;
   }
 
+  static const _localTimeout = Duration(seconds: 5);
+
+  Future<T> _bounded<T>(UnifiedSourceKind? source, Future<T> request,
+      {Duration limit = extensionLoadTimeout}) =>
+      source == null || source == UnifiedSourceKind.asmrOne
+          ? request
+          : request.timeout(limit);
+
   Future<void> _restorePreferenceAndLoad() async {
     final generation = ++_generation;
     final history = widget.historySource;
@@ -272,13 +280,15 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final preview = history == null
         ? catalog?.sources.firstOrNull
         : catalog?.sources.where((s) => s.source == history).firstOrNull;
-    _switchTo(preview?.source == UnifiedSourceKind.asmrOne ? null : preview);
+    final origin = history ?? preview?.source ?? UnifiedSourceRegistry.sourceForUrl(widget.work.sourceUrl);
+    setState(() => _switchTo(preview?.source == UnifiedSourceKind.asmrOne ? null : preview));
     try {
-      final bundle = await ref
-          .read(unifiedSourceServiceProvider)
-          .hydrateWork(widget.work, origin: history);
+      final service = ref.read(unifiedSourceServiceProvider);
+      final bundle = await _bounded(origin, service.hydrateWork(widget.work, origin: history),
+          limit: _localTimeout);
       if (!_active(generation)) return;
-      final preferred = history ?? await UnifiedSourcePreferences.loadPreferredSource();
+      final preferred = history ?? await _bounded(origin, UnifiedSourcePreferences.loadPreferredSource(),
+          limit: _localTimeout);
       if (!_active(generation)) return;
       _hydratedBundle = bundle;
       _preferredSource = preferred;
@@ -313,7 +323,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
               bundle.playableSources.firstOrNull ??
               bundle.sources.first
         : bundle.sources.where((s) => s.source == manual).firstOrNull;
-    final keepDetail = retryFiles && target == _source && !_loadingDetail && !_detailError &&
+    final keepDetail = retryFiles && target == _source && _detail != null && !_loadingDetail && !_detailError &&
         target?.source != UnifiedSourceKind.hentaiAsmr;
     setState(() {
       if (_source != target) _switchTo(target);
@@ -321,7 +331,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         _downloadList = null;
         _updateLocalFiles();
       }
-      _directFailure = null;
+      _fileFailure = null;
       _detailError = _trackError = false;
       _loadingTracks = target != null;
       _loadingDetail = _loadingTracks && !keepDetail;
@@ -329,7 +339,19 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     });
     if (target == null) return;
     if (target.source == UnifiedSourceKind.asmrOne || _hasChapters(target) || _localOnly) {
-      final offline = await _offlineRoute();
+      final bool offline;
+      try {
+        offline = await _bounded(target.source, _offlineRoute(), limit: _localTimeout);
+      } on TimeoutException {
+        if (_active(generation)) {
+          setState(() {
+            _loadingTracks = _loadingDetail = false;
+            _trackError = true;
+            _fileFailure = _text('Pemeriksaan jaringan kehabisan waktu.', 'Network check timed out.');
+          });
+        }
+        return;
+      }
       if (!_active(generation)) return;
       if (offline || _localOnly) {
         setState(() {
@@ -389,10 +411,13 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   Future<void> _loadDetail(int generation, UnifiedSourceRef source) async {
     final catalog = _catalog(source);
     try {
-      final detail = await ref
-          .read(unifiedSourceServiceProvider)
-          .resolveDetail(catalog, preferredSource: source.source, allowFallback: false,
-              alreadyHydrated: _hydratedBundle != null && source.source != UnifiedSourceKind.asmrOne);
+      final service = ref.read(unifiedSourceServiceProvider);
+      final detail = await _bounded(source.source, service.resolveDetail(
+        catalog,
+        preferredSource: source.source,
+        allowFallback: false,
+        alreadyHydrated: _hydratedBundle != null && source.source != UnifiedSourceKind.asmrOne,
+      ));
       if (!_active(generation) || _source != source) return;
       setState(() {
         _detailError = identical(detail, catalog) ||
@@ -435,7 +460,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final generation = ++_generation;
     setState(() {
       _trackError = false;
-      _directFailure = null;
+      _fileFailure = null;
       _loadingTracks = _loadingDetail = true;
     });
     await _loadFiles(generation, offer.source, offer.source.source, reader: offer);
@@ -451,14 +476,15 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     final hentai = target.source == UnifiedSourceKind.hentaiAsmr;
     ResolvedSourceTracks? result;
     Object? failure;
+    var expired = false;
     try {
       if (target.source.isDownloadOnly) {
-        final downloads = await service.resolveDownloads(
+        final downloads = await _bounded(target.source, service.resolveDownloads(
           widget.work,
           alreadyHydrated: _hydratedBundle != null,
           preferredSource: target.source,
           allowFallback: false,
-        );
+        ));
         result = ResolvedSourceTracks(
           source: downloads.source,
           files: downloads.files,
@@ -466,23 +492,27 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         );
       } else {
         final auth = ref.read(authProvider);
-        result = await service.resolveTracks(
+        final request = service.resolveTracks(
           widget.work,
           alreadyHydrated: _hydratedBundle != null && target.source != UnifiedSourceKind.asmrOne,
           preferredSource: manual,
           allowFallback: manual == null,
           reader: reader,
           reportFailureFor: hentai && manual == null ? target.source : null,
+          isCurrent: target.source == UnifiedSourceKind.asmrOne ? null : () => !expired && _active(generation),
           host: auth.host ?? '',
           token: auth.token ?? '',
         );
+        // The public reader already owns its deadline and diagnostic stages.
+        result = reader == null ? await _bounded(target.source, request) : await request;
       }
     } on SourcePlaybackUnavailableException catch (error) {
       failure = error.lastError;
       // Keep real bonus files even if no audio URL survived validation.
       if (_resolved == null || error.resources?.detail != null) result = error.resources;
     } catch (error) {
-      if (reader != null) failure = error;
+      expired = error is TimeoutException;
+      if (target.source != UnifiedSourceKind.asmrOne) failure = error;
       // Keep the current source's last readable tree on a failed refresh.
     }
     if (!_active(generation)) return;
@@ -526,7 +556,17 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
         if (_trackError && (denied || manual != null || _bundle?.playableSources.length == 1)) {
           _resolved = null;
           _reader = offer;
-          _directFailure = _directMessage(failure, reader: reader);
+          _fileFailure = _directMessage(failure, reader: reader);
+        }
+      }
+      if (reader == null && source.source != UnifiedSourceKind.asmrOne && result == null) {
+        if (_timedOut(failure)) {
+          _fileFailure = _tracks.isEmpty || source.source.isDownloadOnly
+              ? _text('Waktu memuat file habis.', 'Loading files timed out.')
+              : _text('Waktu memuat file habis. Menampilkan daftar sebelumnya.',
+                  'Loading files timed out. Showing the previous list.');
+        } else if (!direct && _tracks.isEmpty && (failure is SocketException || failure is DioException)) {
+          _fileFailure = _text('Daftar file gagal dimuat.', 'Could not load files.');
         }
       }
       if (result == null && _resolved == null && _hasChapters(source)) {
@@ -539,6 +579,12 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       if (_tracks.isNotEmpty) _reloadProgress(generation),
     ]);
   }
+
+  bool _timedOut(Object? error) => switch (error) {
+    TimeoutException() || DioException(type: DioExceptionType.connectionTimeout ||
+        DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout) => true,
+    _ => false,
+  };
 
   String _readerMessage(HentaiDetailDenied reader, Object? error) {
     final status = reader.status;
@@ -554,8 +600,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
       _ when status != null && status != 200 =>
         _text('Respons HTTP Jina ditolak.', 'Unexpected HTTP response from Jina.'),
       HentaiReaderStage.request || HentaiReaderStage.body => switch (error) {
-        TimeoutException() || DioException(type: DioExceptionType.connectionTimeout ||
-            DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout) =>
+        _ when _timedOut(error) =>
           _text('Koneksi ke Jina gagal: waktu habis.', 'The connection to Jina timed out.'),
         DioException(type: DioExceptionType.cancel) =>
           _text('Permintaan Jina dibatalkan.', 'Jina request cancelled.'),
@@ -1406,8 +1451,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
                         )
                       : _restoring || bundle == null
                       ? _text('Sumber belum dapat dimuat.', 'Could not load the source.')
-                      : _directFailure != null
-                      ? _directFailure!
+                      : _fileFailure != null
+                      ? _fileFailure!
                       : !only && resolved != null && _tracks.isNotEmpty
                       ? _text(
                           'File belum dapat diperbarui. Menampilkan daftar sebelumnya.',
@@ -1567,7 +1612,8 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
     if (!showCredits) {
       return [
         if (hasDescription)
-          DetailDescription(description, key: ValueKey((_source, description)), status: status)
+          DetailDescription(description, key: ValueKey((_source, description)),
+              status: _detailError ? status : null)
         else if (status != null)
           DetailBox(child: status),
         if (tags.isNotEmpty) DetailTags(tags, key: ValueKey((_source, 'tags'))),

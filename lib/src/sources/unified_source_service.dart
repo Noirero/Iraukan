@@ -221,6 +221,7 @@ class UnifiedSourceService {
     String token = '',
     HentaiDetailDenied? reader,
     UnifiedSourceKind? reportFailureFor,
+    bool Function()? isCurrent,
   }) async {
     if (reader != null && (allowFallback || preferredSource != UnifiedSourceKind.hentaiAsmr)) {
       throw const FormatException('Reader requires a pinned HentaiASMR detail');
@@ -254,6 +255,8 @@ class UnifiedSourceService {
     var attempted = 0;
     ResolvedSourceTracks? resources;
     for (final ref in _orderedRefs(playable, null)) {
+      // The previous adapter can finish after the screen has stopped waiting.
+      if (isCurrent != null && !isCurrent()) break;
       if (pinned && ref.source != preferredSource) continue;
       attempted++;
       final adapter = _adapterFor(ref.source);

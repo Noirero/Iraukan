@@ -3,6 +3,9 @@ import 'package:equatable/equatable.dart';
 import '../models/audio_track.dart';
 import '../models/work.dart';
 
+// Total wait for an extension section, including sequential probes and mirrors.
+const extensionLoadTimeout = Duration(seconds: 30);
+
 enum UnifiedSourceKind {
   asmrOne,
   hentaiAsmr,
