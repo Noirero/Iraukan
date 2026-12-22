@@ -40,12 +40,14 @@ class WorkDetailScreen extends ConsumerStatefulWidget {
   final Work work;
   final String? heroTag;
   final ImageProvider<Object>? initialCoverImageProvider;
+  final bool chooseDownloads;
 
   const WorkDetailScreen({
     super.key,
     required this.work,
     this.heroTag,
     this.initialCoverImageProvider,
+    this.chooseDownloads = false,
   });
 
   @override
@@ -85,6 +87,11 @@ class _WorkDetailScreenState extends ConsumerState<WorkDetailScreen> {
     _currentProgress = widget.work.progress;
     _currentRating = widget.work.userRating;
     _loadWorkDetail();
+    if (widget.chooseDownloads) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) _showFileSelectionDialog();
+      });
+    }
     Future.delayed(const Duration(milliseconds: 400), () {
       if (mounted) {
         _preloadHDImage();

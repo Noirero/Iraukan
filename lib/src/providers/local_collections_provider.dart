@@ -114,6 +114,13 @@ class LocalCollectionsNotifier extends StateNotifier<LocalCollectionsState> {
     });
   }
 
+  Future<void> moveWork(String from, String to, Work work) {
+    return _serialize(() async {
+      final collections = await _service.moveWork(state.collections, from, to, work);
+      state = state.copyWith(collections: collections, clearError: true);
+    });
+  }
+
   bool contains(String collectionId, Work work) {
     final collection = state.collections
         .where((item) => item.id == collectionId)

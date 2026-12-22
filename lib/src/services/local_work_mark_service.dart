@@ -92,6 +92,7 @@ class LocalWorkMarkService {
     final (latest, older) = a.updatedAt.isBefore(b.updatedAt) ? (b, a) : (a, b);
     return latest.copyWith(
       isFavorite: a.isFavorite || b.isFavorite,
+      favoritedAt: latest.favoritedAt ?? older.favoritedAt,
       rating: latest.rating ?? older.rating,
       status: latest.status ?? older.status,
     );
@@ -153,6 +154,7 @@ class LocalWorkMarkService {
         .toList(growable: true);
 
     if (nextFavorite || nextRating != null || nextStatus != null) {
+      final now = DateTime.now();
       next.insert(
         0,
         LocalWorkMark(
@@ -161,7 +163,9 @@ class LocalWorkMarkService {
           isFavorite: nextFavorite,
           rating: nextRating,
           status: nextStatus,
-          updatedAt: DateTime.now(),
+          updatedAt: now,
+          favoritedAt: !nextFavorite ? null : existing?.isFavorite == true
+              ? existing!.favoritedAt ?? existing.updatedAt : now,
         ),
       );
     }

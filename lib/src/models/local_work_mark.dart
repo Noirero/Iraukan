@@ -15,6 +15,7 @@ class LocalWorkMark {
     required this.updatedAt,
     this.rating,
     this.status,
+    this.favoritedAt,
   });
 
   final String key;
@@ -24,6 +25,7 @@ class LocalWorkMark {
   final LocalMarkStatus? status;
   bool get hasValue => isFavorite || rating != null || status != null;
   final DateTime updatedAt;
+  final DateTime? favoritedAt;
 
   LocalWorkMark copyWith({
     Work? work,
@@ -32,6 +34,7 @@ class LocalWorkMark {
     bool clearRating = false,
     LocalMarkStatus? status,
     DateTime? updatedAt,
+    DateTime? favoritedAt,
   }) {
     return LocalWorkMark(
       key: key,
@@ -40,6 +43,7 @@ class LocalWorkMark {
       rating: clearRating ? null : rating ?? this.rating,
       status: status ?? this.status,
       updatedAt: updatedAt ?? this.updatedAt,
+      favoritedAt: favoritedAt ?? this.favoritedAt,
     );
   }
 
@@ -53,6 +57,7 @@ class LocalWorkMark {
       key: json['key']?.toString() ?? '',
       work: Work.fromJson(Map<String, dynamic>.from(rawWork)),
       isFavorite: json['isFavorite'] == true,
+      favoritedAt: DateTime.tryParse(json['favoritedAt']?.toString() ?? ''),
       rating: rating != null && rating >= 1 && rating <= 5 ? rating : null,
       status: LocalMarkStatus.values.where((s) => s.name == json['status']).firstOrNull,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(
@@ -65,6 +70,7 @@ class LocalWorkMark {
         'key': key,
         'work': work.toJson(),
         'isFavorite': isFavorite,
+        if (favoritedAt != null) 'favoritedAt': favoritedAt!.toIso8601String(),
         if (rating != null) 'rating': rating,
         if (status != null) 'status': status!.name,
         'updatedAt': updatedAt.millisecondsSinceEpoch,

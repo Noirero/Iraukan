@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../models/local_collection.dart';
 import '../models/work.dart';
+import 'local_work_mark_service.dart';
 import 'log_service.dart';
 import 'storage_service.dart';
 
@@ -36,10 +37,15 @@ class LocalCollectionService {
   }
 
   Future<void> save(List<LocalCollection> collections) async {
-    await StorageService.setString(
-      storageKey,
-      jsonEncode(collections.map((item) => item.toJson()).toList()),
-    );
+    final prefs = await StorageService.getPrefs();
+    try {
+      if (!await prefs.setString(storageKey, jsonEncode(collections))) {
+        throw StateError('Could not save local collections');
+      }
+    } catch (_) {
+      await prefs.reload();
+      rethrow;
+    }
   }
 
   Future<LocalCollection> create(
@@ -150,11 +156,31 @@ class LocalCollectionService {
     return collection.works.any((candidate) => _workKey(candidate) == key);
   }
 
+  Future<List<LocalCollection>> moveWork(
+    List<LocalCollection> current, String from, String to, Work work,
+  ) async {
+    final source = current.singleWhere((c) => c.id == from);
+    final target = current.singleWhere((c) => c.id == to);
+    final saved = source.works.singleWhere((w) => _workKey(w) == _workKey(work));
+    if (from == to || contains(target, saved)) {
+      throw StateError('Already in collection');
+    }
+    final now = DateTime.now();
+    final next = [
+      for (final folder in current)
+        if (folder == source)
+          folder.copyWith(updatedAt: now, works: source.works.where((w) => !identical(w, saved)).toList())
+        else if (folder == target)
+          folder.copyWith(updatedAt: now, works: [saved, ...target.works])
+        else folder,
+    ];
+    await save(next);
+    return next;
+  }
+
   String _workKey(Work work) {
-    final sourceId = work.sourceId?.trim().toUpperCase();
-    if (sourceId != null && sourceId.isNotEmpty) return 'source:$sourceId';
-    final sourceUrl = work.sourceUrl?.trim();
-    if (sourceUrl != null && sourceUrl.isNotEmpty) return 'url:$sourceUrl';
-    return 'id:${work.id}';
+    final key = LocalWorkMarkService.instance.identityFor(work);
+    final url = work.sourceUrl?.trim();
+    return !key.startsWith('source:') && url != null && url.isNotEmpty ? 'url:$url' : key;
   }
 }

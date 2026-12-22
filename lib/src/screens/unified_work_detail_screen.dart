@@ -79,7 +79,8 @@ class UnifiedWorkDetailScreen extends ConsumerStatefulWidget {
   final Work work;
   final UnifiedSourceKind? historySource;
 
-  const UnifiedWorkDetailScreen({super.key, required this.work, this.historySource});
+  final bool chooseDownloads;
+  const UnifiedWorkDetailScreen({super.key, required this.work, this.historySource, this.chooseDownloads = false});
 
   @override
   ConsumerState<UnifiedWorkDetailScreen> createState() => _UnifiedWorkDetailScreenState();
@@ -106,6 +107,7 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
   UnifiedSourceKind? _preferredSource;
   bool _fromHistory = false;
   bool _restoring = true;
+  late bool _chooseDownloads = widget.chooseDownloads;
   bool _loadingDetail = false;
   bool _loadingTracks = false;
   bool _detailError = false;
@@ -896,6 +898,18 @@ class _UnifiedWorkDetailScreenState extends ConsumerState<UnifiedWorkDetailScree
             auth.host,
             offline: _offline,
           );
+    if (_chooseDownloads && !_restoring && !_loadingTracks && files != null) {
+      _chooseDownloads = false;
+      final generation = _generation;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_active(generation) || ModalRoute.of(context)?.isCurrent != true) return;
+        if (files.canChoose) {
+          files.choose(context, () => _active(generation));
+        } else {
+          _showResources();
+        }
+      });
+    }
     final active = ref.watch(currentTrackProvider).valueOrNull;
     final subtitle = ref.watch(currentTimedSubtitleProvider);
     final activeSubtitle =
