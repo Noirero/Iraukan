@@ -17,7 +17,6 @@ import 'floating_lyric_style_screen.dart';
 import 'log_screen.dart';
 import '../providers/locale_provider.dart';
 import '../providers/settings_provider.dart';
-import '../providers/update_provider.dart';
 import '../providers/floating_lyric_provider.dart';
 import '../services/cache_service.dart';
 import '../services/translation_service.dart';
@@ -527,95 +526,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ).push(MaterialPageRoute(builder: (context) => const LogScreen()));
           },
         ),
-        Consumer(
-          builder: (context, ref, _) {
-            final showRedDot = ref.watch(showUpdateRedDotProvider);
-            final hasNewVersion = ref.watch(hasNewVersionProvider);
-
-            return SettingsListTile(
-              leading: Stack(
-                children: [
-                  Icon(
-                    Icons.info_outline,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                  // Red dot indicator for updates (only when not notified)
-                  if (showRedDot)
-                    Positioned(
-                      right: 0,
-                      top: 0,
-                      child: Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          color: Colors.red,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: Theme.of(context).colorScheme.surface,
-                            width: 1,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              title: S.of(context).aboutTitle,
-              subtitle: S.of(context).aboutSubtitle,
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (hasNewVersion)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [
-                            Theme.of(context).colorScheme.primaryContainer,
-                            Theme.of(context).colorScheme.secondaryContainer,
-                          ],
-                        ),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.primary.withValues(alpha: 0.3),
-                          width: 1,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.new_releases,
-                            size: 14,
-                            color: Theme.of(context).colorScheme.primary,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            S.of(context).hasNewVersion,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: Theme.of(context).colorScheme.primary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  const SizedBox(width: 8),
-                  const Icon(Icons.arrow_forward_ios),
-                ],
-              ),
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(builder: (context) => const AboutScreen()),
-                );
-              },
-            );
-          },
+        SettingsNavigationTile(
+          icon: Icons.info_outline,
+          title: S.of(context).aboutTitle,
+          subtitle: S.of(context).aboutSubtitle,
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (context) => const AboutScreen()),
+          ),
         ),
       ],
     );

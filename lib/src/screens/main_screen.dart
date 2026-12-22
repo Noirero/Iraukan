@@ -6,7 +6,6 @@ import '../../l10n/app_localizations.dart';
 import '../providers/audio_provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/settings_provider.dart';
-import '../providers/update_provider.dart';
 import '../widgets/liquid_glass_layout.dart';
 import '../widgets/main_bottom_navigation_bar.dart';
 import '../widgets/mini_player.dart';
@@ -48,10 +47,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
     super.dispose();
   }
 
-  List<NavigationDestination> _buildDestinations(
-    BuildContext context,
-    bool showUpdateBadge,
-  ) {
+  List<NavigationDestination> _buildDestinations(BuildContext context) {
     final s = S.of(context);
     return [
       NavigationDestination(
@@ -70,14 +66,8 @@ class _MainScreenState extends ConsumerState<MainScreen> {
         label: _libraryLabel(context),
       ),
       NavigationDestination(
-        icon: Badge(
-          isLabelVisible: showUpdateBadge,
-          child: const Icon(Icons.settings_outlined),
-        ),
-        selectedIcon: Badge(
-          isLabelVisible: showUpdateBadge,
-          child: const Icon(Icons.settings_rounded),
-        ),
+        icon: const Icon(Icons.settings_outlined),
+        selectedIcon: const Icon(Icons.settings_rounded),
         label: s.navSettings,
       ),
     ];
@@ -181,9 +171,8 @@ class _MainScreenState extends ConsumerState<MainScreen> {
   Widget build(BuildContext context) {
     final isLandscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
-    final showUpdateBadge = ref.watch(showUpdateRedDotProvider);
     final useLiquidGlass = ref.watch(liquidGlassNavigationProvider);
-    final destinations = _buildDestinations(context, showUpdateBadge);
+    final destinations = _buildDestinations(context);
 
     if (isLandscape) {
       return _buildLandscape(
@@ -194,7 +183,6 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
     return _buildPortrait(
       destinations: destinations,
-      showUpdateBadge: showUpdateBadge,
       useLiquidGlass: useLiquidGlass,
     );
   }
@@ -300,7 +288,6 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
   Widget _buildPortrait({
     required List<NavigationDestination> destinations,
-    required bool showUpdateBadge,
     required bool useLiquidGlass,
   }) {
     final isOfflineMode = _isOfflineMode();
@@ -313,7 +300,6 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       liquidGlass: useLiquidGlass,
       fallbackGlassTransparency:
           ref.watch(fallbackGlassTransparencyProvider),
-      showUpdateBadge: showUpdateBadge,
       onLayoutExtentChanged: (extent) {
         if (_liquidDockExtent.value != extent) {
           _liquidDockExtent.value = extent;
