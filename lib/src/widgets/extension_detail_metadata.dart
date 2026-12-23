@@ -3,8 +3,9 @@ import 'package:flutter/material.dart';
 import 'extension_detail_header.dart';
 
 class DetailDescription extends StatefulWidget {
-  const DetailDescription(this.text, {super.key});
+  const DetailDescription(this.text, {super.key, this.status});
   final String text;
+  final Widget? status;
 
   @override
   State<DetailDescription> createState() => _DetailDescriptionState();
@@ -40,6 +41,7 @@ class _DetailDescriptionState extends State<DetailDescription> {
                 SelectableText(widget.text, style: type.bodyMedium)
               else
                 Text(widget.text, style: type.bodyMedium, maxLines: 4, overflow: TextOverflow.ellipsis),
+              if (widget.status != null) widget.status!,
               if (long)
                 TextButton(
                   onPressed: () => setState(() => expanded = !expanded),

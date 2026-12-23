@@ -53,6 +53,7 @@ import 'package:kikoeru_flutter/src/sources/unified_source_provider.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:kikoeru_flutter/src/widgets/unified_resource_files.dart';
+import 'package:kikoeru_flutter/src/widgets/unified_work_card.dart';
 import 'package:kikoeru_flutter/src/widgets/extension_detail_header.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -120,11 +121,15 @@ class Auth extends StateNotifier<AuthState> implements AuthNotifier {
 // Keep the bundle write queue out of the widget tests' separate fake clocks.
 class Sources extends UnifiedSourceService {
   Sources({required super.adapters, required super.registry});
+  Duration restoreDelay = Duration.zero;
   @override
   Future<UnifiedWorkBundle?> hydrateWork(
     Work w, {
     UnifiedSourceKind? origin,
-  }) async => registry.ensureFromWork(w, origin: origin);
+  }) async {
+    if (restoreDelay != Duration.zero) await Future<void>.delayed(restoreDelay);
+    return registry.ensureFromWork(w, origin: origin);
+  }
 }
 
 class Backend extends Fake implements AudioPlayerService {
@@ -361,6 +366,8 @@ void main() {
     UnifiedSourceKind? history,
     void Function()? onApi,
     NavigatorObserver? routes,
+    Widget? home,
+    Duration restoreDelay = Duration.zero,
   }) async {
     t.view.physicalSize = narrow
         ? const Size(320, 4500)
@@ -397,7 +404,7 @@ void main() {
             subtitles ?? SourceSubtitleService(dio: netClient()),
           ),
           unifiedSourceServiceProvider.overrideWithValue(
-            Sources(adapters: [adapter ?? a, mirror ?? b], registry: registry),
+            Sources(adapters: [adapter ?? a, mirror ?? b], registry: registry)..restoreDelay = restoreDelay,
           ),
         ],
         child: MaterialApp(
@@ -412,7 +419,7 @@ void main() {
           ),
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,
-          home: UnifiedWorkDetailScreen(work: w, historySource: history),
+          home: home ?? UnifiedWorkDetailScreen(work: w, historySource: history),
         ),
       ),
     );
@@ -476,6 +483,365 @@ void main() {
   }
 
   const tryReader = 'Coba pembaca publik (Jina)';
+  testWidgets('catalog tap paints the extension header before hydration and files', (t) async {
+    const thumb = 'https://media.invalid/thumb.jpg';
+    const full = 'https://media.invalid/full.jpg';
+    const page = 'https://japaneseasmr.com/123456/';
+    const item = Work(id: 123456, title: 'Rain', sourceId: 'RJ123456', sourceUrl: page,
+      images: [thumb], name: 'Studio', vas: [Va(id: 'v', name: 'Voice')],
+      tags: [Tag(id: 7, name: 'Summer')], rateAverage: 4.5);
+    registry.clear();
+    registry.registerAll([const UnifiedWorkBundle(work: item, canonicalKey: 'id:RJ123456', sources: [
+      UnifiedSourceRef(source: second, localId: '123456', detailUrl: page,
+          coverUrl: thumb, title: 'Rain', circle: 'Studio'),
+    ])]);
+    for (final url in [thumb, full]) {
+      final image = await t.runAsync(() => createTestImage(width: url == thumb ? 16 : 64));
+      imageCache.putIfAbsent(CachedNetworkImageProvider(url),
+          () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image!))));
+    }
+    b.detail = () => Future.delayed(const Duration(milliseconds: 608),
+        () => item.copyWith(images: [full], description: 'Full description'));
+    b.tracks = () => Future.delayed(const Duration(milliseconds: 1200), () => audio('Rain track'));
+    await show(t, item, restoreDelay: const Duration(milliseconds: 96),
+        home: const Scaffold(body: UnifiedWorkCard(work: item, crossAxisCount: 1, isListLayout: true)));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Rain'));
+    final start = t.binding.clock.now();
+    final screen = find.byType(UnifiedWorkDetailScreen);
+    final header = find.byType(ExtensionDetailHeader);
+    final times = <String, int>{};
+    final sizes = <Size>{};
+    for (var i = 0; i < 100; i++) {
+      await t.pump(const Duration(milliseconds: 16));
+      final ms = t.binding.clock.now().difference(start).inMilliseconds;
+      void record(String key, Finder finder) {
+        if (find.descendant(of: screen, matching: finder).evaluate().isNotEmpty) {
+          times.putIfAbsent(key, () => ms);
+        }
+      }
+      record('title', find.text('Rain'));
+      record('header', header);
+      record('credits', find.textContaining('Voice'));
+      for (final node in find.descendant(of: header, matching: find.byType(RawImage)).evaluate()) {
+        final width = (node.widget as RawImage).image?.width;
+        if (width == null) continue;
+        times.putIfAbsent('image$width', () => ms);
+        sizes.add(node.size!);
+      }
+      record('files', find.text('Rain track'));
+      if (times.containsKey('files')) break;
+    }
+    debugPrint('Catalog tap (simulated ms): $times');
+    expect(times.keys, containsAll(['title', 'header', 'credits', 'image16', 'image64', 'files']));
+    expect(times['title'], lessThan(96));
+    for (final key in ['header', 'credits', 'image16']) {
+      expect(times[key], times['title']);
+    }
+    expect(times['image64'], lessThan(times['files']!));
+    expect(sizes, hasLength(1));
+  });
+
+  testWidgets('catalog metadata stays visible in every style while sections load independently', (t) async {
+    const item = Work(id: 123456, title: 'Garden', sourceId: 'RJ123456',
+      sourceUrl: 'https://erovoice.us/garden', name: 'Studio', rateAverage: 4.5,
+      vas: [Va(id: 'v', name: 'Voice')], tags: [Tag(id: 1, name: 'Summer')]);
+    registry.clear();
+    registry.registerAll([const UnifiedWorkBundle(work: item, canonicalKey: 'id:RJ123456', sources: [
+      UnifiedSourceRef(source: UnifiedSourceKind.eroVoice, localId: 'garden',
+          detailUrl: 'https://erovoice.us/garden'),
+    ])]);
+    final adapter = Adapter(UnifiedSourceKind.eroVoice);
+    final detail = Completer<Work>();
+    final files = Completer<List<dynamic>>();
+    adapter.detail = () => detail.future;
+    adapter.tracks = () => files.future;
+    await show(t, item, adapter: adapter, narrow: true, english: true);
+    final header = find.byType(ExtensionDetailHeader);
+    final container = ProviderScope.containerOf(t.element(header), listen: false);
+    for (final style in DetailStyle.values) {
+      container.read(detailStyleProvider.notifier).select(style);
+      await t.pump();
+      expect(t.widget<ExtensionDetailHeader>(header).style, style);
+      expect(find.text('Garden'), findsOneWidget);
+      expect(find.text('Circle: Studio  |  Voice Actors: Voice'), findsOneWidget);
+      expect(find.bySemanticsLabel('Rating 4.5'), findsOneWidget);
+      expect(find.text('Summer'), findsOneWidget);
+      expect(find.bySemanticsLabel('Loading description and details…'), findsOneWidget);
+      expect(find.bySemanticsLabel('Loading files…'), findsOneWidget);
+      expect(find.text('Listen'), findsNothing);
+      expect(t.takeException(), isNull);
+    }
+    detail.complete(item.copyWith(description: 'Full notes'));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Full notes'), findsOneWidget);
+    expect(find.bySemanticsLabel('Loading description and details…'), findsNothing);
+    expect(find.text('Loading files…'), findsOneWidget);
+    files.completeError(StateError('private'));
+    await t.pumpAndSettle();
+    final box = find.ancestor(of: find.text('Resource Files · Download only'), matching: find.byType(DetailBox));
+    final retry = find.descendant(of: box, matching: find.text('Retry'));
+    expect(retry, findsOneWidget);
+    expect(find.text('Full notes'), findsOneWidget);
+    adapter.detail = () async => throw StateError('Unexpected second detail request');
+    adapter.tracks = () async => [direct('garden.mp3')];
+    await t.tap(retry);
+    await t.pumpAndSettle();
+    expect(find.text('garden.mp3'), findsOneWidget);
+    expect(find.text('Full notes'), findsOneWidget);
+    expect(find.text('Listen'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+  });
+
+  testWidgets('reopen shows cached metadata only; detail retry leaves fresh audio intact', (t) async {
+    only(second);
+    a.detail = () async => work.copyWith(description: 'Session notes');
+    a.tracks = () async => audio('Old track');
+    await show(t, work);
+    expect(find.text('Session notes'), findsOneWidget);
+    final detail = Completer<Work>();
+    final tracks = Completer<List<dynamic>>();
+    a.detail = () => detail.future;
+    a.tracks = () => tracks.future;
+    await show(t, work);
+    expect(find.text('Session notes'), findsOneWidget);
+    expect(find.text('Memuat deskripsi dan detail…'), findsNothing);
+    expect(find.text('Old track'), findsNothing);
+    expect(find.text('Memuat file…'), findsOneWidget);
+    tracks.complete(audio('Fresh track'));
+    detail.completeError(StateError('private'));
+    await t.pumpAndSettle();
+    expect(find.text('Fresh track'), findsOneWidget);
+    expect(find.text('Session notes'), findsOneWidget);
+    final box = find.ancestor(of: find.text('Session notes'), matching: find.byType(DetailBox));
+    a.detail = () async => work.copyWith(description: 'Updated notes');
+    await t.tap(find.descendant(of: box, matching: find.text('Coba lagi')));
+    await t.pumpAndSettle();
+    expect(find.text('Updated notes'), findsOneWidget);
+    expect(find.text('Session notes'), findsNothing);
+    expect(find.text('Fresh track'), findsOneWidget);
+    expect(a.calls, 2);
+    final original = registry.bundleFor(work.id)!.sources.single;
+    expect(registry.cachedDetail(work.id, original.copyWith(detailUrl: '$host/new')), isNull);
+    expect(registry.cachedDetail(work.id, original)?.description, 'Updated notes');
+    registry.clear();
+    expect(registry.cachedDetail(work.id, original), isNull);
+  });
+
+  testWidgets('extension deadline: stalled files stop, retry and ignore late audio', (t) async {
+    const item = Work(id: 1768247, title: 'Fixture', sourceId: 'RJ01768247');
+    registry.register(const UnifiedWorkBundle(work: item, canonicalKey: 'id:RJ1768247', sources: [
+      UnifiedSourceRef(source: second, localId: '1768247', detailUrl: 'https://example.invalid/1768247'),
+    ]));
+    final stalled = Completer<List<dynamic>>();
+    var details = 0;
+    b.detail = () async {
+      details++;
+      return item.copyWith(description: 'Readable notes');
+    };
+    b.tracks = () => stalled.future;
+    await show(t, item, narrow: true);
+    await t.pump(const Duration(seconds: 29));
+    expect(find.text('Readable notes'), findsOneWidget);
+    expect(find.text('Memuat deskripsi dan detail…'), findsNothing);
+    expect(find.text('Memuat file…'), findsOneWidget);
+    await t.pump(const Duration(seconds: 1));
+    await t.pump();
+    expect(find.bySemanticsLabel('Memuat file…'), findsNothing);
+    final box = find.ancestor(of: find.text('Waktu memuat file habis.'), matching: find.byType(DetailBox));
+    final retry = find.descendant(of: box, matching: find.text('Coba lagi'));
+    expect(retry, findsOneWidget);
+    expect(find.text('Dengarkan'), findsNothing);
+    b.tracks = () async => audio('Recovered');
+    await t.ensureVisible(retry);
+    await t.tap(retry);
+    await t.pumpAndSettle();
+    stalled.complete(audio('Obsolete'));
+    await t.pump(const Duration(minutes: 3));
+    expect(find.text('Obsolete'), findsNothing);
+    expect(find.text('Recovered'), findsOneWidget);
+    expect(find.text('Readable notes'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsNothing);
+    expect((details, b.calls), (1, 2));
+  });
+
+  testWidgets('extension deadline: shared Info retry starts a fresh request', (t) async {
+    detailSources([netRef]);
+    final dio = netClient();
+    final stalled = Completer<void>();
+    var requests = 0;
+    dio.interceptors.insert(0, InterceptorsWrapper(onRequest: (r, h) async {
+      if (++requests == 1) await stalled.future;
+      h.next(r);
+    }));
+    await show(t, work, adapter: AsmrHentaiNetSourceAdapter(dio: dio), english: true);
+    await t.pump(const Duration(minutes: 3));
+    await t.pump();
+    expect(requests, 1);
+    expect(find.text('Loading files…'), findsNothing);
+    expect(find.text('Loading description and details…'), findsNothing);
+    expect(find.text('Could not refresh details.'), findsOneWidget);
+    final box = find.ancestor(of: find.text('Loading files timed out.'), matching: find.byType(DetailBox));
+    await t.tap(find.descendant(of: box, matching: find.text('Retry')));
+    await t.pumpAndSettle();
+    expect(requests, 2);
+    expect(find.text('Listen'), findsOneWidget);
+    expect(find.text('Retry'), findsNothing);
+    stalled.complete();
+    await t.pumpAndSettle();
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('extension deadline: restore failure can retry without reviving the first load', (t) async {
+    only(second);
+    await show(t, work, restoreDelay: const Duration(seconds: 9));
+    await t.pump(const Duration(seconds: 5));
+    await t.pump();
+    expect(find.text('Sumber belum dapat dimuat.'), findsOneWidget);
+    expect(find.text('Memuat file…'), findsNothing);
+    expect(find.text('Memuat deskripsi dan detail…'), findsNothing);
+    final container = ProviderScope.containerOf(t.element(find.byType(ExtensionDetailHeader)), listen: false);
+    (container.read(unifiedSourceServiceProvider) as Sources).restoreDelay = const Duration(seconds: 1);
+    await t.tap(find.text('Coba lagi'));
+    await t.pump();
+    expect(find.text('Memuat file…'), findsOneWidget);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(a.calls, 1);
+    expect(find.text('track JapaneseASMR'), findsOneWidget);
+  });
+
+  testWidgets('extension deadline: an expired automatic attempt cannot start another mirror', (t) async {
+    registry.clear();
+    register(work, [second, UnifiedSourceKind.asmr18]);
+    final mirror = Adapter(UnifiedSourceKind.asmr18);
+    final stalled = Completer<List<dynamic>>();
+    b.tracks = () => stalled.future;
+    await show(t, work, adapter: b, mirror: mirror);
+    await t.pump(const Duration(seconds: 31));
+    stalled.completeError(const SocketException('late'));
+    await t.pumpAndSettle();
+    expect(mirror.calls, 0);
+    expect(find.text('Waktu memuat file habis.'), findsOneWidget);
+    b.tracks = () async => throw const SocketException('offline');
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    expect(mirror.calls, 1);
+    expect(find.text('track ASMR+18'), findsOneWidget);
+    expect(find.text('Waktu memuat file habis.'), findsNothing);
+  });
+
+  testWidgets('extension deadline: a combined page timeout is not an empty playlist or a denial', (t) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (request, handler) {
+      handler.reject(DioException.receiveTimeout(
+        timeout: const Duration(seconds: 22), requestOptions: request, error: 'private',
+      ));
+    }));
+    await show(t, work, adapter: HentaiAsmrSourceAdapter(dio: dio));
+    await t.pumpAndSettle();
+    expect(find.text('Waktu memuat file habis.'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsOneWidget);
+    expect(find.text('Memuat deskripsi dan detail…'), findsNothing);
+    expect(find.textContaining('private'), findsNothing);
+    expect(find.text(tryReader), findsNothing);
+  });
+
+  testWidgets('extension deadline does not interrupt ASMR.one', (t) async {
+    only(one);
+    final files = Completer<List<dynamic>>();
+    a.tracks = () => files.future;
+    await show(t, work);
+    await t.pump(const Duration(seconds: 31));
+    files.complete(audio('Native audio'));
+    await t.pumpAndSettle();
+    expect(find.text('Native audio'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsNothing);
+  });
+
+  testWidgets('extension deadline: download-only timeout leaves a retry, never playback', (t) async {
+    only(UnifiedSourceKind.eroVoice);
+    final stalled = Completer<List<dynamic>>();
+    a.tracks = () => stalled.future;
+    await show(t, work);
+    await t.pump(const Duration(seconds: 31));
+    await t.pump();
+    expect(find.text('Waktu memuat file habis.'), findsOneWidget);
+    expect(find.text('Memuat file…'), findsNothing);
+    a.tracks = () async => [direct('recovered.mp3')];
+    await t.tap(find.text('Coba lagi'));
+    await t.pumpAndSettle();
+    stalled.complete([direct('obsolete.mp3')]);
+    await t.pumpAndSettle();
+    expect(find.text('recovered.mp3'), findsOneWidget);
+    expect(find.text('obsolete.mp3'), findsNothing);
+    expect(find.text('Dengarkan'), findsNothing);
+  });
+
+  testWidgets('replacing a pending work discards old metadata, file rows and cache writes', (t) async {
+    only(second);
+    register(other, [second]);
+    final detail = Completer<Work>();
+    final tracks = Completer<List<dynamic>>();
+    a.detail = () => detail.future;
+    a.tracks = () => tracks.future;
+    final selected = ValueNotifier(work);
+    addTearDown(selected.dispose);
+    await show(t, work, home: ValueListenableBuilder(
+      valueListenable: selected,
+      builder: (_, item, _) => UnifiedWorkDetailScreen(work: item),
+    ));
+    a.detail = () async => other;
+    a.tracks = () async => audio('Other audio');
+    selected.value = other;
+    await t.pump();
+    expect(find.text('Work B'), findsOneWidget);
+    detail.complete(work.copyWith(description: 'Late metadata'));
+    tracks.complete(audio('Late file'));
+    await t.pumpAndSettle();
+    expect(find.text('Other audio'), findsOneWidget);
+    expect(find.text('Late metadata'), findsNothing);
+    expect(find.text('Late file'), findsNothing);
+    expect(registry.cachedDetail(work.id, registry.bundleFor(work.id)!.sources.first), isNull);
+  });
+
+  testWidgets('a combined page without playable audio still supplies the detail', (t) async {
+    only(UnifiedSourceKind.hentaiAsmr);
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (r, h) {
+      h.resolve(Response<String>(requestOptions: r, statusCode: 200,
+          data: '<title>RJ123456 Spring rain</title><h1>RJ123456 Spring rain</h1>'));
+    }));
+    await show(t, work, adapter: HentaiAsmrSourceAdapter(dio: dio));
+    await t.pumpAndSettle();
+    expect(find.text('Spring rain'), findsOneWidget);
+    expect(find.text('Dengarkan'), findsNothing);
+    expect(find.text('Coba lagi'), findsOneWidget);
+    expect(registry.cachedDetail(work.id, registry.bundleFor(work.id)!.sources.first)?.children, isNull);
+  });
+
+  testWidgets('early source choice survives hydration and discards a late mirror', (t) async {
+    registry.clear();
+    register(work, [second, UnifiedSourceKind.eroVoice]);
+    final detail = Completer<Work>();
+    final tracks = Completer<List<dynamic>>();
+    b.detail = () => detail.future;
+    b.tracks = () => tracks.future;
+    final downloads = Adapter(UnifiedSourceKind.eroVoice);
+    downloads.tracks = () async => [direct('garden.mp3')];
+    await show(t, work, adapter: downloads, restoreDelay: const Duration(milliseconds: 160));
+    await choose(t, downloads.kind.label);
+    expect(b.calls, 1);
+    detail.complete(work.copyWith(description: 'Late mirror notes'));
+    tracks.complete(audio('Late mirror file'));
+    await t.pumpAndSettle();
+    expect(find.text('garden.mp3'), findsOneWidget);
+    expect(find.text('Late mirror notes'), findsNothing);
+    expect(find.text('Late mirror file'), findsNothing);
+    expect(registry.cachedDetail(work.id, registry.bundleFor(work.id)!.sources.first), isNull);
+    expect(await UnifiedSourcePreferences.loadPreferredSource(), isNull);
+  });
+
   testWidgets('detail styles preview without committing; Apply persists after restart', (t) async {
     t.view.physicalSize = const Size(360, 760);
     t.view.devicePixelRatio = 1;

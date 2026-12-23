@@ -929,6 +929,25 @@ void main() {
     expect(files.single['headers']['Referer'], item.ref.detailUrl);
   });
 
+  test('ASMR Hentai shares concurrent Info but refreshes completed detail', () async {
+    final info = {...netInfo};
+    final dio = netClient(info: info);
+    var requests = 0;
+    dio.interceptors.insert(0, InterceptorsWrapper(onRequest: (request, handler) {
+      requests++;
+      handler.next(request);
+    }));
+    final adapter = AsmrHentaiNetSourceAdapter(dio: dio);
+    final first = adapter.loadDetail(netRef);
+    final files = adapter.loadTracks(netRef);
+    expect((await first).title, netInfo['b']);
+    expect(await files, isNotEmpty);
+    expect(requests, 1);
+    info['b'] = 'Updated title';
+    expect((await adapter.loadDetail(netRef)).title, 'Updated title');
+    expect(requests, 2);
+  });
+
   test('ASMR Hentai separates labeled credits without changing media IDs', () async {
     final adapter = AsmrHentaiNetSourceAdapter(dio: netClient());
     final detail = await adapter.loadDetail(netRef);

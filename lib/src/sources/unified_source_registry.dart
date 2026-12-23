@@ -11,8 +11,27 @@ class UnifiedSourceRegistry {
   final Map<String, UnifiedWorkBundle> _byCanonicalKey = {};
   // Badges and artwork belong to this result, not every mirror ever opened.
   var _catalog = Expando<UnifiedWorkBundle>();
+  final _details = <(int, UnifiedSourceRef), Work>{};
 
   UnifiedWorkBundle? catalogBundle(Work work) => _catalog[work] ?? bundleForWork(work);
+  bool isCatalogRow(Work work) => _catalog[work] != null;
+
+  Work? cachedDetail(int id, UnifiedSourceRef source) => _details[(id, source)];
+
+  // Session previews only. Never reuse file trees, playback URLs or account state.
+  void rememberDetail(UnifiedSourceRef source, Work work) {
+    if (source.source == UnifiedSourceKind.asmrOne) return;
+    final key = (work.id, source);
+    _details.remove(key);
+    _details[key] = Work(
+      id: work.id, sourceId: work.sourceId, sourceUrl: source.detailUrl,
+      title: work.title, name: work.name, vas: work.vas, tags: work.tags,
+      rateAverage: work.rateAverage, duration: work.duration, age: work.age,
+      release: work.release, price: work.price, dlCount: work.dlCount,
+      images: work.images, description: work.description,
+    );
+    if (_details.length > 24) _details.remove(_details.keys.first);
+  }
 
   // Combine only the mirrors observed in this search, including later pages.
   List<Work> mergeCatalogRows(List<Work> existing, List<Work> incoming) {
@@ -211,6 +230,7 @@ class UnifiedSourceRegistry {
   }
 
   void clear() {
+    _details.clear();
     _catalog = Expando<UnifiedWorkBundle>();
     _byWorkId.clear();
     _byCanonicalKey.clear();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -434,25 +435,33 @@ class AsmrHentaiNetSourceAdapter
     final existing = _infoRequests[workId];
     if (existing != null) return existing;
 
+    // A retry must not rejoin an expired request shared by detail and files.
+    final cancel = CancelToken();
     final request = _postMap(
       '/Core/Info',
       <String, dynamic>{'a': _language, 'b': workId},
-    );
+      cancel: cancel,
+    ).timeout(extensionLoadTimeout, onTimeout: () {
+      cancel.cancel();
+      throw TimeoutException('Info');
+    });
     _infoRequests[workId] = request;
     try {
       return await request;
-    } catch (_) {
+    } finally {
+      // Share the active detail/file request, then let a reopen fetch fresh data.
       _infoRequests.remove(workId);
-      rethrow;
     }
   }
 
   Future<Map<String, dynamic>> _postMap(
     String path,
-    Map<String, dynamic> payload,
-  ) async {
+    Map<String, dynamic> payload, {
+    CancelToken? cancel,
+  }) async {
     final response = await _dio.post<List<int>>(
       apiBaseUrl + path,
+      cancelToken: cancel,
       data: AsmrHentaiApiCodec.encode(payload),
       options: Options(
         responseType: ResponseType.bytes,
