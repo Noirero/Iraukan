@@ -34,7 +34,7 @@ List<AudioTrack> localChapters(DownloadTask task, String path, {String? detailUr
       work is! String ||
       work.isEmpty ||
       rows is! List ||
-      rows.length < 2 ||
+      (rows.length < 2 && !(task.isHls && rows.length == 1)) ||
       !UnifiedSourceKind.values.any(
         (s) => s.id == source && s.canDownload && s.canPlay && s != UnifiedSourceKind.asmrOne,
       ) ||
@@ -72,7 +72,9 @@ List<AudioTrack> localChapters(DownloadTask task, String path, {String? detailUr
         sourcePath: detailUrl,
         hash: task.hash,
         url: LocalFileUrl.fromPath(path),
-        startOffset: Duration(milliseconds: start),
+        startOffset: rows.length == 1 ? null : Duration(milliseconds: start),
+        duration: rows.length == 1 && task.hls?['duration'] is int
+            ? Duration(milliseconds: task.hls!['duration'] as int) : null,
         endOffset: end == null ? null : Duration(milliseconds: end),
       ),
     );

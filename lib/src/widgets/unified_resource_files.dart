@@ -18,6 +18,7 @@ import '../services/download_file_path_service.dart';
 import '../services/download_chapters.dart';
 import '../services/download_service.dart';
 import 'archive_action.dart';
+import 'hls_action.dart';
 import '../services/ero_voice_file.dart';
 import '../services/file_name_translation_service.dart';
 import '../services/track_playback_progress_store.dart';
@@ -198,6 +199,9 @@ class UnifiedFiles {
     }
 
     visit(resolved.files);
+    for (final media in HlsMedia.from(work, resolved)) {
+      hls[media.audio.hash!] = media;
+    }
   }
 
   final Work work;
@@ -206,10 +210,12 @@ class UnifiedFiles {
   final String? host;
   final Map<String, String> offline;
   final downloads = <String, _Download>{};
+  final hls = <String, HlsMedia>{};
   final pageCounts = <String, int>{};
   bool get hasPages => pageCounts.isNotEmpty;
   String? taskHash(String? hash) =>
-      resolved.source.source == UnifiedSourceKind.asmrOne || offline.containsKey(hash) ? hash : downloads[hash]?.taskHash;
+      resolved.source.source == UnifiedSourceKind.asmrOne || offline.containsKey(hash)
+          ? hash : hls[hash]?.hash ?? downloads[hash]?.taskHash;
   bool hasSubtitle = false;
   final subtitleLanguages = <String>{};
 
@@ -218,6 +224,7 @@ class UnifiedFiles {
     final rows = [...resolved.files];
     final source = resolved.source;
     if (source.source.canPlay && source.source != UnifiedSourceKind.asmrOne) {
+      final local = <AudioTrack>[];
       for (final task in queue.tasks) {
         final path = offline[task.hash];
         if (path == null || task.workId != work.id || task.chapters?['source'] != source.source.id ||
@@ -226,12 +233,16 @@ class UnifiedFiles {
         }
         final parts = localChapters(task, path, detailUrl: source.detailUrl);
         if (parts.isEmpty) continue;
+        local.addAll(parts);
+        if (!task.isHls) break;
+      }
+      if (local.isNotEmpty) {
         final files = [
-          for (final part in parts)
-            {'type': 'audio', 'title': part.title, 'hash': task.hash, 'localOnly': true},
+          for (final part in local)
+            {'type': 'audio', 'title': part.title, 'hash': part.hash, 'localOnly': true},
         ];
         return ResolvedSourceTracks(
-          source: source, files: files, tracks: parts, usedFallback: false,
+          source: source, files: files, tracks: local, usedFallback: false,
           trackIndices: Map<Map, int>.identity()..addEntries(files.indexed.map((e) => MapEntry(e.$2, e.$1))),
         );
       }
@@ -602,7 +613,11 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
             icon: const Icon(Icons.play_arrow),
             label: Text('${_textFor("Putar semua", "Play All")} (${tracks.length})'),
           ),
-        if (!only && files.downloads.isEmpty && resolved.files.isNotEmpty &&
+        if (Platform.isAndroid)
+          for (final media in files.hls.values)
+            HlsAction(key: ValueKey((media.hash, media.revision)), media: media,
+                queue: files.queue, available: files.offline.containsKey(media.hash)),
+        if (!only && files.downloads.isEmpty && (!Platform.isAndroid || files.hls.isEmpty) && resolved.files.isNotEmpty &&
             resolved.files.any((file) => file is! Map || file['localOnly'] != true))
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -842,7 +857,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
         return Text(missing);
       case DownloadStatus.downloading:
         final percent = (task!.totalBytes ?? 0) > 0
-            ? '${(task.progress.clamp(0, 1) * 100).round()}%'
+            ? '${task.isHls ? task.hlsPercent : (task.progress.clamp(0, 1) * 100).round()}%'
             : '${task.downloadedBytes} B';
         return Text('${s.downloadStatusDownloading} · $percent');
       case DownloadStatus.pending:

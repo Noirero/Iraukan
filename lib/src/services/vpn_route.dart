@@ -6,6 +6,7 @@ import 'dart:io';
 class VpnRoute {
   static bool blocked = Platform.isAndroid;
   static int _generation = 0;
+  static int get generation => _generation;
   static final _pools = <WeakReference<HttpClient>>[];
 
   static void close() {

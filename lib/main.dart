@@ -29,6 +29,7 @@ import 'src/services/proxy_config.dart';
 import 'src/services/account_database.dart';
 import 'src/services/cache_service.dart';
 import 'src/services/download_service.dart';
+import 'src/sources/unified_source_provider.dart';
 import 'src/services/kikoflu_notification_service.dart';
 import 'src/services/audio_haptics_service.dart';
 import 'src/services/floating_lyric_service.dart';
@@ -446,6 +447,8 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     WidgetsBinding.instance.addObserver(this);
     ref.listenManual(authProvider, (_, auth) => _syncDownloads(auth));
     if (Platform.isAndroid) {
+      DownloadService.instance.hls.bind(() => ref.read(unifiedSourceServiceProvider),
+          () => VpnController.instance.phase == VpnPhase.connected);
       VpnScreen.notification.setMethodCallHandler((call) async {
         if (call.method == 'open') VpnScreen.openFromNotification(_navigator);
       });

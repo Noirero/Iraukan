@@ -127,10 +127,9 @@ public final class RouteTest {
         }
     }
 
-    private static void expectSyn(ParcelFileDescriptor tun, int first, int second) throws Exception {
+    private static void expectSyn(ParcelFileDescriptor tun, int... destinations) throws Exception {
         Set<Integer> missing = new HashSet<>();
-        missing.add(first);
-        missing.add(second);
+        for (int destination : destinations) missing.add(destination);
         StructPollfd fd = new StructPollfd();
         fd.fd = tun.getFileDescriptor();
         fd.events = (short) OsConstants.POLLIN;
@@ -183,7 +182,7 @@ public final class RouteTest {
                 Network bound = vpn("192.0.2.1");
                 assertTrue(cm.bindProcessToNetwork(bound));
                 runner.runOnMainSync(() -> probe.invokeMethod("catalog", null));
-                expectSyn(internal, 11, 12);
+                expectSyn(internal, 11, 12, 15, 16);
                 Set<String> reached = java.util.concurrent.ConcurrentHashMap.newKeySet();
                 CompletableFuture<Void> both = new CompletableFuture<>();
                 // Substitute only the DNS destination and port: the special AVD
@@ -240,6 +239,34 @@ public final class RouteTest {
                 engine.destroy();
             });
             runtime.off();
+        }
+    }
+
+    @Test public void remuxAndDecodeLocalAudioAndRefuseWrongDuration() throws Exception {
+        assertEquals("routes", InstrumentationRegistry.getArguments().getString("disposable"));
+        assertEquals("ranchu", Build.HARDWARE);
+        CompletableFuture<Boolean> validated = new CompletableFuture<>();
+        runner.runOnMainSync(() -> {
+            engine = new FlutterEngine(app, null, false);
+            engine.getPlugins().add(new com.antonkarpenko.ffmpegkit.FFmpegKitFlutterPlugin());
+            probe = new MethodChannel(engine.getDartExecutor(), "test/routes");
+            probe.setMethodCallHandler((call, result) -> {
+                result.success(null);
+                if (!"ready".equals(call.method)) return;
+                probe.invokeMethod("package", null, new MethodChannel.Result() {
+                    @Override public void success(Object value) { validated.complete(Boolean.TRUE.equals(value)); }
+                    @Override public void error(String code, String message, Object details) {
+                        validated.completeExceptionally(new AssertionError(code + ": " + message));
+                    }
+                    @Override public void notImplemented() { validated.complete(false); }
+                });
+            });
+            engine.getDartExecutor().executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault());
+        });
+        try {
+            assertTrue(validated.get(60, TimeUnit.SECONDS));
+        } finally {
+            runner.runOnMainSync(() -> engine.destroy());
         }
     }
 }

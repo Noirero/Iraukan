@@ -1,9 +1,13 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
+import 'package:path/path.dart' as p;
 
 import '../models/audio_track.dart';
 import '../models/lyric.dart';
 import '../sources/asmr_hentai_net_source_adapter.dart';
 import '../sources/unified_source_models.dart';
+import '../utils/local_file_url.dart';
 
 class SourceSubtitleResult {
   final List<LyricLine> lyrics;
@@ -29,6 +33,18 @@ class SourceSubtitleService {
   final Dio _dio;
 
   Future<SourceSubtitleResult?> load(AudioTrack track, {CancelToken? cancelToken}) async {
+    final path = LocalFileUrl.pathFromUrl(track.url);
+    if (path != null && track.sourceKey != null && RegExp(r' - [a-f0-9]{8}\.m4a$').hasMatch(path) &&
+        UnifiedSourceKind.values.any((s) => s.id == track.sourceKey && s.canPlay && s.canDownload &&
+            p.basename(p.dirname(path)) == s.label)) {
+      final file = File(p.setExtension(path, '.vtt'));
+      if (await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file ||
+          await file.length() > 8 * 1024 * 1024) {
+        return null;
+      }
+      return SourceSubtitleResult(lyrics: LyricParser.parse(await file.readAsString()),
+          sourceUri: file.uri.toString(), aiGenerated: false);
+    }
     if (track.sourceKey != UnifiedSourceKind.asmrHentaiNet.id) {
       return null;
     }

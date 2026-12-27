@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
@@ -8,9 +9,15 @@ import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:path/path.dart' as p;
 
 import '../models/download_task.dart';
+import '../models/audio_track.dart';
+import '../models/work.dart';
+import '../sources/unified_source_service.dart';
+import '../sources/unified_source_registry.dart';
+import 'hls_transfer.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_icon_utils.dart';
 import '../utils/source_request_headers.dart';
+import '../utils/string_utils.dart' show formatBytes, formatDuration;
 import 'audio_file_url_resolver.dart';
 import 'browser_transfer.dart';
 import 'kikoflu_notification_service.dart';
@@ -23,6 +30,8 @@ import 'ero_voice_file.dart';
 import 'local_work_metadata_service.dart';
 import 'log_service.dart';
 import 'vpn_route.dart';
+
+part 'hls_queue.dart';
 
 final _log = LogService.instance;
 
@@ -39,6 +48,8 @@ class DownloadService {
   static DownloadService get instance => _instance ??= DownloadService._();
 
   DownloadService._();
+  late final HlsQueue _hls = HlsQueue._(this);
+  HlsQueue get hls => _hls;
 
   @visibleForTesting
   static DownloadService resetForTesting(HttpClientAdapter adapter, {bool autoExtract = false}) {
@@ -103,7 +114,9 @@ class DownloadService {
     await _loadTasks();
     // 恢复未完成的下载任务
     for (final task in _tasks.toList()) {
-      if (task.needsBrowser) {
+      if (task.isHls && task.status == DownloadStatus.downloading) {
+        _updateTask(task.copyWith(status: DownloadStatus.pending));
+      } else if (task.needsBrowser) {
         // Persisted progress is throttled. Recover the actual offset even
         // after an upgrade while the app was in the middle of a transfer.
         int? bytes;
@@ -1246,11 +1259,11 @@ class DownloadService {
         if (_activeDownloadCount >= _maxConcurrentDownloads) break;
         if (_runningDownloads.containsKey(task.id) ||
             _waitingForConnection.contains(task.id) ||
-            _requestUri(task) == null) {
+            (task.isHls ? !_hls.ready : _requestUri(task) == null)) {
           continue;
         }
         _activeDownloadCount++;
-        final download = _startDownload(task);
+        final download = task.isHls ? _hls.start(task) : _startDownload(task);
         _runningDownloads[task.id] = download;
         unawaited(_finishDownload(task.id, download));
       }
@@ -1715,6 +1728,20 @@ class DownloadService {
     if (task == null) return;
     final workId = task.workId;
 
+    if (task.isHls) {
+      await pauseTask(taskId);
+      await _waitForRunningDownload(taskId);
+      if (task.status != DownloadStatus.completed &&
+          _tasks.any((t) => t.id == taskId && t.status == DownloadStatus.completed)) {
+        return;
+      }
+      await _hls.clean(task);
+      final prior = task.hls!['prior'];
+      if (task.status != DownloadStatus.completed && prior is Map<String, dynamic>) {
+        _updateTask(DownloadTask.fromJson(prior), immediate: true);
+        return;
+      }
+    }
     if (_archives[task.id]?.value.state == 'running') await cancelExtraction();
     // A cancellation during directory setup must also stop the worker
     // before it has created its CancelToken.
@@ -1767,7 +1794,7 @@ class DownloadService {
 
     // 检查该作品是否还有其他任务
     final remainingTasks = _tasks.where((t) => t.workId == workId).toList();
-    if (remainingTasks.isEmpty && !task.fromBrowser && task.hash?.startsWith('ero_voice:import:') != true) {
+    if (remainingTasks.isEmpty && !task.fromBrowser && !task.isHls && task.hash?.startsWith('ero_voice:import:') != true) {
       // 如果没有其他任务了，删除整个作品文件夹
       try {
         final workDir = await _getWorkDownloadDirectory(workId);
@@ -1945,6 +1972,7 @@ class DownloadService {
     if (task == null) return true;
     final expected = task.totalBytes ?? task.downloadedBytes;
     if (expected > 0 && stat.size != expected) return false;
+    if (task.isHls) return _hls.valid(file, task);
     return !_eroVoice(task.hash) ||
         await EroVoiceFile.valid(file, task.fileName, expectedBytes: task.totalBytes,
             localResource: task.resourcePath != null && task.hash!.startsWith('ero_voice:import:'));
@@ -2605,7 +2633,7 @@ class DownloadService {
       // 第五步：为所有已完成任务更新元数据（包含新同步的文件树）
       for (var i = 0; i < _tasks.length; i++) {
         final task = _tasks[i];
-        if (task.status == DownloadStatus.completed) {
+        if (task.status == DownloadStatus.completed && !task.isHls) {
           final metadata = await _loadWorkMetadata(task.workId);
           if (metadata != null) {
             _tasks[i] = task.copyWith(workMetadata: metadata);
@@ -2653,6 +2681,7 @@ class DownloadService {
   Future<void> dispose() async {
     if (_isDisposing) return;
     _isDisposing = true;
+    _hls.dispose();
     _approvedTabs.clear();
     if (_extracting) await cancelExtraction();
     await _unpacking;

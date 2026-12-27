@@ -25,6 +25,12 @@ class DownloadTask extends Equatable {
   final String? hash;
   // Logical cue sheet belongs to this file, never to another mirror of the work.
   final Map<String, dynamic>? chapters;
+  // Public work identity and committed segment counts only. The actual
+  // playlist, request headers and key material live in a transfer session.
+  final Map<String, dynamic>? hls;
+  bool get isHls => hls != null;
+  int get hlsPercent => status == DownloadStatus.completed
+      ? 100 : (hls!['done'] as int) * 100 ~/ (hls!['count'] as int);
   final int? totalBytes;
   final int downloadedBytes;
   final int? bytesPerSecond; // Current transfer only. Never restore a stale rate.
@@ -45,6 +51,7 @@ class DownloadTask extends Equatable {
     required this.downloadUrl,
     this.hash,
     this.chapters,
+    this.hls,
     this.totalBytes,
     this.downloadedBytes = 0,
     this.bytesPerSecond,
@@ -69,6 +76,9 @@ class DownloadTask extends Equatable {
   }
 
   double get progress {
+    if (isHls && status != DownloadStatus.completed) {
+      return ((hls!['done'] as int) / (hls!['count'] as int)).clamp(0.0, 1.0);
+    }
     if (totalBytes == null || totalBytes == 0) return 0.0;
     return downloadedBytes / totalBytes!;
   }
@@ -80,6 +90,7 @@ class DownloadTask extends Equatable {
     String? fileName,
     String? resourcePath,
     String? downloadUrl,
+    Map<String, dynamic>? hls,
     String? hash,
     int? totalBytes,
     int? downloadedBytes,
@@ -100,6 +111,7 @@ class DownloadTask extends Equatable {
       downloadUrl: downloadUrl ?? this.downloadUrl,
       hash: hash ?? this.hash,
       chapters: chapters,
+      hls: hls ?? this.hls,
       totalBytes: totalBytes ?? this.totalBytes,
       downloadedBytes: downloadedBytes ?? this.downloadedBytes,
       bytesPerSecond: (status ?? this.status) == DownloadStatus.downloading
@@ -121,7 +133,8 @@ class DownloadTask extends Equatable {
       'fileName': fileName,
       if (resourcePath != null) 'resourcePath': resourcePath,
       // Host links may grant access via the path as well as the query.
-      'downloadUrl': fromBrowser ? '' : downloadUrl,
+      'downloadUrl': fromBrowser || isHls ? '' : downloadUrl,
+      if (isHls) 'hls': hls,
       'hash': hash,
       if (chapters != null) 'chapters': chapters,
       'totalBytes': totalBytes,
@@ -139,13 +152,15 @@ class DownloadTask extends Equatable {
     final workId = json['workId'] as int;
     final fileName = json['fileName'] as String;
     final hash = json['hash'] as String?;
+    final hls = json['hls'] is Map<String, dynamic> ? json['hls'] as Map<String, dynamic> : null;
     return DownloadTask(
       id: createId(workId: workId, hash: hash, fileName: fileName),
       workId: workId,
       workTitle: json['workTitle'] as String,
       fileName: fileName,
       resourcePath: json['resourcePath'] is String ? json['resourcePath'] : null,
-      downloadUrl: hash?.startsWith('ero_voice:browser:') == true ? '' : json['downloadUrl'] as String,
+      downloadUrl: hls != null || hash?.startsWith('ero_voice:browser:') == true ? '' : json['downloadUrl'] as String,
+      hls: hls,
       hash: hash,
       chapters: json['chapters'] is Map<String, dynamic> ? json['chapters'] : null,
       totalBytes: json['totalBytes'] as int?,
@@ -161,7 +176,7 @@ class DownloadTask extends Equatable {
           ? DateTime.parse(json['completedAt'] as String)
           : null,
       // workMetadata 不从 SharedPreferences 加载，会在启动时从硬盘同步
-      workMetadata: null,
+      workMetadata: hls?['metadata'] as Map<String, dynamic>?,
     );
   }
 
@@ -175,6 +190,7 @@ class DownloadTask extends Equatable {
         downloadUrl,
         hash,
         chapters,
+        hls,
         totalBytes,
         downloadedBytes,
         bytesPerSecond,
