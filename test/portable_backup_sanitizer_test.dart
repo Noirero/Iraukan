@@ -4,6 +4,18 @@ import 'package:kikoeru_flutter/src/services/portable_backup_sanitizer.dart';
 void main() {
   const sanitizer = PortableBackupSanitizer();
 
+  test('legacy snapshots exclude lock, session and tunnel fields', () {
+    expect(sanitizer.sanitizeMap({
+      'nested': [
+        {'pin': '1234', 'hiraukan_app_lock_pin_hash': 'dummy',
+         'sessionCookie': 'dummy', 'appVpnConfig': 'dummy',
+         'privateKey': 'dummy', 'url': '/play?id=1&pin=1234'}
+      ]
+    }), {
+      'nested': [{'url': '/play?id=1'}]
+    });
+  });
+
   test('removes credential fields and sensitive playback headers', () {
     final sanitized = sanitizer.sanitizeMap({
       'title': 'Track',

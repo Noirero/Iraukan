@@ -25,6 +25,7 @@ import 'src/services/vpn_controller.dart';
 import 'src/widgets/desktop_floating_lyric.dart';
 import 'src/utils/theme.dart';
 import 'src/services/storage_service.dart';
+import 'src/services/hiraukan_update.dart';
 import 'src/services/proxy_config.dart';
 import 'src/services/account_database.dart';
 import 'src/services/cache_service.dart';
@@ -606,7 +607,7 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
         return MaterialApp(
           navigatorKey: _navigator,
           scaffoldMessengerKey: rootScaffoldMessengerKey,
-          title: appFlavor == 'beta' ? 'Hiraukan Beta' : 'Hiraukan',
+          title: Distribution.current.product,
           debugShowCheckedModeBanner: false,
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,

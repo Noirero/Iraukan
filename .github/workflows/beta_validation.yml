@@ -75,6 +75,7 @@ jobs:
       - name: Run Beta regression tests
         run: |
           flutter test \
+            test/hiraukan_update_test.dart \
             test/kikoeru_api_logging_test.dart \
             test/log_export_test.dart \
             test/source_capabilities_test.dart \
@@ -143,7 +144,13 @@ jobs:
         run: |
           set -euo pipefail
           flutter build apk --debug --flavor beta --config-only --no-pub
-          android/gradlew -p android --no-daemon :app:compileBetaDebugKotlin :app:compileBetaDebugJavaWithJavac
+          android/gradlew -p android --no-daemon :app:compileBetaDebugKotlin :app:compileBetaDebugJavaWithJavac :app:tasks --all \
+            | tee "$RUNNER_TEMP/android-tasks.log"
+          grep -E '^assembleBetaRelease( |$)' "$RUNNER_TEMP/android-tasks.log"
+          if grep -E '^assembleProdRelease( |$)' "$RUNNER_TEMP/android-tasks.log"; then
+            echo "::error::Production release must be disabled without private signing inputs"
+            exit 1
+          fi
 
   browser-acceptance:
     if: github.event_name == 'workflow_dispatch' && inputs.browser_pr != '' && inputs.candidate_sha == github.sha
@@ -165,7 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
@@ -211,6 +218,24 @@ jobs:
           timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
           adb shell wm dismiss-keyguard
           adb shell dumpsys webviewupdate | grep 'Current WebView'
+          # Debug fixtures on the disposable AVD only. No production keys or artifacts.
+          android/gradlew -p android --no-daemon --max-workers=2 -Ptarget-platform=android-x64 \
+            -Ptarget=test/android/route_probe.dart -Pandroid.enableApiModelingAndGlobalSynthetics=true \
+            :app:assembleProdDebug :app:assembleBetaDebug
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          for flavor in prod beta; do
+            apk="build/app/outputs/apk/$flavor/debug/app-$flavor-debug.apk"
+            package=com.noirero.hiraukan
+            label=Hiraukan
+            if [[ "$flavor" == beta ]]; then package+=.beta; label+=' Beta'; fi
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/$flavor.badging"
+            grep -F "package: name='$package'" "$RUNNER_TEMP/$flavor.badging"
+            grep -Fx "application-label:'$label'" "$RUNNER_TEMP/$flavor.badging"
+            adb install -t "$apk"
+          done
+          adb shell pm list packages -U | tr -d '\r' > "$RUNNER_TEMP/packages"
+          grep -E '^package:com\.noirero\.hiraukan(\.beta)? uid:' "$RUNNER_TEMP/packages"
+          test "$(awk '/^package:com\.noirero\.hiraukan(\.beta)? uid:/{print $2}' "$RUNNER_TEMP/packages" | sort -u | wc -l)" = 2
           trap - ERR
           # Only the AVD's special host gateway can reach this loopback sink.
           # Each client must reach the runner with its own synthetic TLS SNI.

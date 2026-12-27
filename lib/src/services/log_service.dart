@@ -160,7 +160,7 @@ class LogService {
 
   String exportAsText() {
     final buffer = StringBuffer();
-    buffer.writeln('=== KikoFlu Logs ===');
+    buffer.writeln('=== Hiraukan Logs ===');
     buffer.writeln('Exported: ${DateTime.now().toIso8601String()}');
     buffer.writeln(
         'Platform: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');

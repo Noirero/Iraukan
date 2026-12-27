@@ -74,6 +74,8 @@ jobs:
   android:
     name: Build signed Hiraukan Beta ARM64 APK
     needs: prepare
+    outputs:
+      label: ${{ steps.identity.outputs.label }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -144,6 +146,7 @@ jobs:
             "dist/Hiraukan-Beta-android-arm64-v8a_${{ needs.prepare.outputs.suffix }}.apk"
 
       - name: Verify Beta identity, version, ABI and signing
+        id: identity
         env:
           EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}-beta
           EXPECTED_BASE_VERSION_CODE: ${{ needs.prepare.outputs.build_number }}
@@ -181,7 +184,7 @@ jobs:
             echo "::error::Unexpected ARM64 versionCode: $version_code (expected $expected_arm64_code)"
             exit 1
           fi
-          if ! grep -q "arm64-v8a" <<< "$native_code"; then
+          if ! grep -Eq "^'arm64-v8a' *$" <<< "$native_code"; then
             echo "::error::Beta APK is not arm64-v8a: $native_code"
             exit 1
           fi
@@ -214,7 +217,9 @@ jobs:
             exit 1
           fi
 
-          echo "Verified BETA release APK: package=$package_name versionName=$version_name versionCode=$version_code"
+          digest="$(sha256sum "$apk" | cut -d' ' -f1)"
+          echo "label=$package_name:arm64-v8a:$version_code:$digest" >> "$GITHUB_OUTPUT"
+          echo "Verified Beta: $GITHUB_SHA run=$GITHUB_RUN_ID $package_name $version_name ($version_code) arm64-v8a $apk_size_bytes bytes cert=$actual_cert sha256=$digest" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Beta release APK
         uses: actions/upload-artifact@v6
@@ -247,9 +252,12 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
           ASSET_NAME: Hiraukan-Beta-android-arm64-v8a_${{ needs.prepare.outputs.suffix }}.apk
+          ASSET_LABEL: ${{ needs.android.outputs.label }}
         run: |
           set -euo pipefail
           asset="release-assets/$ASSET_NAME"
+          digest="$(sha256sum "$asset" | cut -d' ' -f1)"
+          [[ "$ASSET_LABEL" == "com.noirero.hiraukan.beta:arm64-v8a:$(( ${{ needs.prepare.outputs.build_number }} + 2000 )):$digest" ]]
           if [ ! -s "$asset" ]; then
             echo "::error::Missing or empty Beta APK: $ASSET_NAME"
             exit 1
@@ -290,12 +298,15 @@ jobs:
           draft_created=true
 
           encoded_name="$(jq -nr --arg name "$ASSET_NAME" '$name | @uri')"
+          encoded_label="$(jq -nr --arg label "$ASSET_LABEL" '$label | @uri')"
           curl --fail-with-body --silent --show-error \
-            --request POST "${upload_url}?name=${encoded_name}" \
+            --request POST "${upload_url}?name=${encoded_name}&label=${encoded_label}" \
             --header "Authorization: Bearer ${GH_TOKEN}" \
             --header 'Accept: application/vnd.github+json' \
             --header 'Content-Type: application/octet-stream' \
-            --data-binary "@${asset}"
+            --data-binary "@${asset}" |
+            jq -e --arg sha "sha256:$digest" --argjson size "$(stat -c%s "$asset")" \
+              '.name == env.ASSET_NAME and .label == env.ASSET_LABEL and .digest == $sha and .size == $size and .state == "uploaded"'
 
           uploaded_size="$(gh api "repos/${GH_REPO}/releases/${release_id}" --jq ".assets[] | select(.name == \"${ASSET_NAME}\") | .size")"
           if [ -z "$uploaded_size" ] || [ "$uploaded_size" -le 0 ]; then

@@ -183,7 +183,7 @@ jobs:
             echo "::error::Unexpected ARM64 versionCode: $version_code (expected $expected_arm64_code)"
             exit 1
           fi
-          if ! grep -q "arm64-v8a" <<< "$native_code"; then
+          if ! grep -Eq "^'arm64-v8a' *$" <<< "$native_code"; then
             echo "::error::APK is not arm64-v8a: $native_code"
             exit 1
           fi
@@ -216,7 +216,7 @@ jobs:
             exit 1
           fi
 
-          echo "Verified BETA build: package=$package_name versionCode=$version_code ABI=$native_code"
+          echo "Verified Beta: $GITHUB_SHA run=$GITHUB_RUN_ID $package_line ABI=$native_code $apk_size_bytes bytes cert=$actual_cert" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Collect APK and compute checksums
         id: apk
@@ -248,7 +248,7 @@ jobs:
             echo "| --- | --- |"
             echo "| File | \`${apk_name}\` |"
             echo "| Branch | \`${GITHUB_REF_NAME}\` |"
-            echo "| Commit | \`${short_sha}\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
             echo "| Size | ${size} |"
             echo "| SHA-256 | \`${sha256}\` |"
             echo "| SHA-1 | \`${sha1}\` |"

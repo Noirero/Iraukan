@@ -3,20 +3,24 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../services/hiraukan_update.dart';
 import '../utils/ui_tokens.dart';
 import '../widgets/scrollable_appbar.dart';
 import '../widgets/settings_section.dart';
 import '../../l10n/app_localizations.dart';
 
 class AboutScreen extends StatefulWidget {
-  const AboutScreen({super.key});
+  const AboutScreen({super.key, this.check = HiraukanUpdate.check});
+  final Future<UpdateResult> Function() check;
 
   @override
   State<AboutScreen> createState() => _AboutScreenState();
 }
 
 class _AboutScreenState extends State<AboutScreen> {
-  static const _projectUrl = 'https://github.com/Noirero/Iraukan';
+  static const _projectUrl = HiraukanUpdate.project;
+  bool _checking = false;
+  UpdateResult? _result;
   static const _upstreamUrl = 'https://github.com/Meteor-Sage/Kikoeru-Flutter';
   late Future<_AboutData> _aboutFuture = _loadAboutData();
 
@@ -44,7 +48,7 @@ class _AboutScreenState extends State<AboutScreen> {
     }
 
     return _AboutData(
-      product: isBeta ? 'Hiraukan Beta' : 'Hiraukan',
+      product: (isBeta ? Distribution.beta : Distribution.stable).product,
       version: version,
       buildNumber: buildNumber,
       license: licenseText,
@@ -96,9 +100,30 @@ class _AboutScreenState extends State<AboutScreen> {
 
           final primaryColor = Theme.of(context).colorScheme.primary;
           final id = Localizations.localeOf(context).languageCode == 'id';
-          final updateMessage = id
-              ? 'Pembaruan Hiraukan belum tersedia melalui aplikasi.'
-              : 'Hiraukan updates are not yet available through the app.';
+          final updateMessage = _checking
+              ? (id ? 'Memeriksa…' : 'Checking…')
+              : switch (_result?.status) {
+                  null =>
+                    id
+                        ? 'Periksa rilis ${data.product} di GitHub tanpa mengunduh APK.'
+                        : 'Check ${data.product} releases on GitHub without downloading an APK.',
+                  UpdateStatus.noRelease =>
+                    id
+                        ? 'Belum ada rilis ${data.product}.'
+                        : 'No ${data.product} releases yet.',
+                  UpdateStatus.current =>
+                    id
+                        ? 'Tidak ada versi yang lebih baru.'
+                        : 'No newer version is available.',
+                  UpdateStatus.available =>
+                    id
+                        ? '${data.product} ${_result!.version} tersedia di GitHub.'
+                        : '${data.product} ${_result!.version} is available on GitHub.',
+                  UpdateStatus.failed =>
+                    id
+                        ? 'Gagal memeriksa rilis yang cocok. Ketuk untuk mencoba lagi.'
+                        : 'Could not check for a compatible release. Tap to retry.',
+                };
 
           return ListView(
             padding: const EdgeInsets.all(16),
@@ -118,11 +143,17 @@ class _AboutScreenState extends State<AboutScreen> {
                   iconColor: primaryColor,
                   title: S.of(context).checkUpdate,
                   subtitle: updateMessage,
-                  onTap: () {
-                    ScaffoldMessenger.of(context)
-                      ..hideCurrentSnackBar()
-                      ..showSnackBar(SnackBar(content: Text(updateMessage)));
-                  },
+                  onTap: _checking
+                      ? null
+                      : () async {
+                          setState(() => _checking = true);
+                          final result = await widget.check();
+                          if (!mounted) return;
+                          setState(() {
+                            _result = result;
+                            _checking = false;
+                          });
+                        },
                 ),
               ),
               const SizedBox(height: 16),
@@ -173,9 +204,9 @@ class _AboutScreenState extends State<AboutScreen> {
         mode: LaunchMode.externalApplication,
       );
       if (!launched && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(S.of(context).cannotOpenLink)),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(S.of(context).cannotOpenLink)));
       }
     } catch (error) {
       if (!mounted) return;
@@ -193,9 +224,7 @@ class _AboutScreenState extends State<AboutScreen> {
           title: Text(S.of(context).openSourceLicense),
           content: SizedBox(
             width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: SelectableText(license),
-            ),
+            child: SingleChildScrollView(child: SelectableText(license)),
           ),
           actions: [
             TextButton(
