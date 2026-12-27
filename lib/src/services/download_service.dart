@@ -1731,8 +1731,15 @@ class DownloadService {
       await pauseTask(taskId);
       await _waitForRunningDownload(taskId);
       if (task.status != DownloadStatus.completed &&
-          _tasks.any((t) => t.id == taskId && t.status == DownloadStatus.completed)) return;
+          _tasks.any((t) => t.id == taskId && t.status == DownloadStatus.completed)) {
+        return;
+      }
       await _hls.clean(task);
+      final prior = task.hls!['prior'];
+      if (task.status != DownloadStatus.completed && prior is Map<String, dynamic>) {
+        _updateTask(DownloadTask.fromJson(prior), immediate: true);
+        return;
+      }
     }
     if (_archives[task.id]?.value.state == 'running') await cancelExtraction();
     // A cancellation during directory setup must also stop the worker

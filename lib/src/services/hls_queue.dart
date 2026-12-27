@@ -34,11 +34,18 @@ class HlsMedia {
     }
   }
 
-  HlsSession session(CancelToken token, {int speed = 0}) =>
-      HlsSession(ref.source, Uri.parse(audio.url), audio.playbackHeaders, token, bytesPerSecond: speed);
+  HlsSession session(CancelToken token, {int speed = 0, Future<bool> Function()? allowNetwork}) => HlsSession(
+    ref.source,
+    Uri.parse(audio.url),
+    audio.playbackHeaders,
+    token,
+    bytesPerSecond: speed,
+    allowNetwork: allowNetwork,
+  );
 
-  Future<List<HlsPlaylist>> probe(CancelToken token) async {
-    final client = session(token);
+  Future<List<HlsPlaylist>> probe(CancelToken token, Future<bool> Function() allowNetwork) async {
+    _validateIdentity();
+    final client = session(token, allowNetwork: allowNetwork);
     try {
       return await client.load(probe: true).timeout(const Duration(seconds: 30));
     } finally {
@@ -46,7 +53,7 @@ class HlsMedia {
     }
   }
 
-  DownloadTask task(HlsPlaylist media, bool vpn) {
+  void _validateIdentity() {
     final page = Uri.parse(ref.detailUrl);
     final id = RegExp(r'^[\w.-]{1,128}$');
     if (!id.hasMatch(ref.localId) ||
@@ -57,6 +64,11 @@ class HlsMedia {
         UnifiedSourceRegistry.sourceForUrl(ref.detailUrl) != ref.source) {
       throw HlsFailure.origin;
     }
+  }
+
+  DownloadTask task(HlsPlaylist media, bool vpn) {
+    _validateIdentity();
+    final page = Uri.parse(ref.detailUrl);
     final code = ref.canonicalId ?? work.sourceId;
     final canonical = code != null && RegExp(r'^(RJ|BJ|VJ)\d+$', caseSensitive: false).hasMatch(code)
         ? code
@@ -128,13 +140,22 @@ class HlsQueue {
   UnifiedSourceService Function()? _sources;
   bool Function()? _vpn;
   String? _running;
+  String? _notification;
   Timer? _timer;
   StreamSubscription<ConnectivityResult>? _network;
   bool wifiOnly = false, night = false, _wifi = false;
   int speed = 0;
   bool get _scheduled => !night || DateTime.now().hour < 6;
   bool get ready => _sources != null && _running == null && _scheduled && (!wifiOnly || _wifi);
-  Future<bool> canProbe() async => !wifiOnly || await downloadTools.invokeMethod<bool>('hlsWifi') == true;
+  Future<bool> canProbe() async {
+    if (!wifiOnly) return true;
+    try {
+      return await downloadTools.invokeMethod<bool>('hlsWifi') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static const _channel = MethodChannel('hiraukan/hls');
 
   void bind(UnifiedSourceService Function() sources, bool Function() vpn) {
@@ -146,7 +167,7 @@ class HlsQueue {
     _channel.setMethodCallHandler((call) async {
       final id = _running;
       if (id == null ||
-          call.arguments != id ||
+          call.arguments != _notification ||
           !queue._tasks.any((t) => t.id == id && t.status == DownloadStatus.downloading)) {
         return;
       }
@@ -177,14 +198,7 @@ class HlsQueue {
   int _revision = 0;
   Future<void> refresh() async {
     final revision = ++_revision;
-    var wifi = false;
-    if (wifiOnly) {
-      try {
-        wifi = await downloadTools.invokeMethod<bool>('hlsWifi') == true;
-      } catch (_) {
-        // Unknown transport is not Wi-Fi.
-      }
-    }
+    final wifi = wifiOnly && await canProbe();
     if (revision != _revision || queue._isDisposing) return;
     _wifi = wifi;
     if (!_scheduled || wifiOnly && !_wifi) {
@@ -240,9 +254,35 @@ class HlsQueue {
     }
   }
 
+  Future<void> cancel(DownloadTask snapshot) async {
+    // A notification or widget can outlive its transfer by one frame.
+    if (queue._tasks.any(
+      (t) => t.id == snapshot.id && t.createdAt == snapshot.createdAt && t.status != DownloadStatus.completed,
+    )) {
+      await queue.deleteTask(snapshot.id);
+    }
+  }
+
+  // A replacement owns only the exact damaged bytes checked by the user.
+  // Keep them until the new file has passed both media checks.
+  Future<void> publish(File mux, File file, DownloadTask task, void Function() check) async {
+    if (!await file.exists()) {
+      check();
+      queue._publishNew(mux, file);
+      return;
+    }
+    if (await FileSystemEntity.isLink(file.path) ||
+        task.hls?['replace'] == null ||
+        task.hls!['replace'] != (await sha256.bind(file.openRead()).first).toString()) {
+      throw HlsFailure.storage;
+    }
+    check();
+    mux.renameSync(file.path);
+  }
+
   Future<void> add(HlsMedia offer, HlsPlaylist media) async {
     if (_sources == null || VpnRoute.blocked) throw HlsFailure.route;
-    final task = offer.task(media, _vpn!());
+    var task = offer.task(media, _vpn!());
     if (!_adding.add(task.id)) return;
     try {
       final existing = queue._tasks.where((t) => t.id == task.id).firstOrNull;
@@ -258,11 +298,16 @@ class HlsQueue {
           )) {
             throw HlsFailure.storage;
           }
-          if ((await queue.availableBytes() ?? 0) < storageReserve + task.totalBytes! * 2) {
-            throw HlsFailure.space;
-          }
-          // Only replace a broken file already owned by this exact job.
-          await queue.deleteTask(existing.id);
+          final previous = await _destination(existing);
+          task = task.copyWith(
+            fileName: existing.fileName,
+            hls: {
+              ...task.hls!,
+              if (await previous.exists()) 'replace': (await sha256.bind(previous.openRead()).first).toString(),
+              'prior': existing.toJson(),
+            },
+          );
+          if (task.hls!['replace'] != null && task.hls!['replace'] == existing.hls?['digest']) return;
         } else {
           _offers[task.id] = offer;
           await queue.resumeTask(existing.id);
@@ -270,17 +315,20 @@ class HlsQueue {
         }
       }
       final file = await _destination(task);
-      if (await file.exists() || queue._tasks.any((t) => t.workId == task.workId && t.fileName == task.fileName)) {
+      if ((await file.exists() && task.hls!['replace'] == null) ||
+          queue._tasks.any((t) => t.workId == task.workId && t.id != task.id && t.fileName == task.fileName)) {
         throw HlsFailure.storage;
       }
       if ((await queue.availableBytes() ?? 0) < storageReserve + task.totalBytes! * 2) throw HlsFailure.space;
       if (Platform.isAndroid) await KikoFluNotificationService.instance.requestLocalPermission();
       if (VpnRoute.blocked || queue._isDisposing) throw HlsFailure.route;
+      if (existing != null && !queue._tasks.remove(existing)) return;
       queue._tasks.add(task);
       try {
         await queue._saveTasks(requireSuccess: true);
       } catch (_) {
         queue._tasks.remove(task);
+        if (existing != null) queue._tasks.add(existing);
         throw HlsFailure.storage;
       }
       _offers[task.id] = offer;
@@ -329,7 +377,7 @@ class HlsQueue {
         : (StorageService.getString('locale_language') ?? 'id') == 'id';
     try {
       await downloadTools.invokeMethod<void>('hlsProgress', {
-        'id': task.id,
+        'id': _notification,
         'percent': (task.progress * 100).floor(),
         'indonesian': id,
       });
@@ -340,6 +388,7 @@ class HlsQueue {
 
   Future<void> start(DownloadTask task) async {
     _running = task.id;
+    _notification = DateTime.now().microsecondsSinceEpoch.toString();
     final token = queue._cancelTokens[task.id] = CancelToken();
     final route = VpnRoute.generation;
     bool current() =>
@@ -367,12 +416,14 @@ class HlsQueue {
       if (await mux.exists()) await mux.delete();
       // A kill between the atomic rename and the completed-state save
       // leaves a verified digest on the last durable checkpoint.
-      if (await file.exists()) {
-        if (!await valid(file, task)) throw HlsFailure.storage;
+      if (await file.exists() && await valid(file, task)) {
         final length = await file.length();
         check();
         queue._updateTask(
           task.copyWith(
+            hls: {...task.hls!}
+              ..remove('prior')
+              ..remove('replace'),
             totalBytes: length,
             downloadedBytes: length,
             status: DownloadStatus.completed,
@@ -387,9 +438,11 @@ class HlsQueue {
       var percent = -1;
       for (var attempt = 0; ; attempt++) {
         check();
+        if (!await canProbe()) throw HlsFailure.wifi;
+        check();
         offer ??= await _resolve(task);
         check();
-        final client = offer.session(token, speed: speed);
+        final client = offer.session(token, speed: speed, allowNetwork: canProbe);
         try {
           final media = (await client.load(rate: task.hls!['rate'])).single;
           if (media.signature != task.hls!['signature']) {
@@ -445,8 +498,9 @@ class HlsQueue {
             if (!await sidecar.exists()) queue._publishNew(temp, sidecar);
             metadata['has_subtitle'] = true;
           }
-          final cover = offer.work.images?.firstOrNull ?? offer.ref.coverUrl;
-          if (await _cover(file.parent.parent, cover, token)) metadata['localCoverPath'] = 'cover.jpg';
+          if (!await canProbe()) throw HlsFailure.wifi;
+          check();
+          if (await _cover(file.parent.parent, offer, token)) metadata['localCoverPath'] = 'cover.jpg';
           check();
           final metaFile = queue._workMetadataFile(file.parent.parent);
           if (!await metaFile.exists()) {
@@ -461,9 +515,12 @@ class HlsQueue {
           queue._updateTask(task);
           await queue._saveTasks(requireSuccess: true);
           check();
-          queue._publishNew(mux, file);
+          await publish(mux, file, task, check);
           queue._updateTask(
             task.copyWith(
+              hls: {...task.hls!}
+                ..remove('prior')
+                ..remove('replace'),
               totalBytes: size,
               downloadedBytes: size,
               status: DownloadStatus.completed,
@@ -483,6 +540,11 @@ class HlsQueue {
       }
     } catch (error) {
       if (current()) {
+        if (error == HlsFailure.wifi) {
+          _wifi = false;
+          queue._updateTask(task.copyWith(status: DownloadStatus.pending), immediate: true);
+          return;
+        }
         final failure = error is HlsFailure
             ? error
             : error is FormatException
@@ -508,17 +570,30 @@ class HlsQueue {
       queue._cancelTokens.remove(task.id);
       if (Platform.isAndroid) {
         try {
-          await downloadTools.invokeMethod<void>('hlsStop', task.id);
+          await downloadTools.invokeMethod<void>('hlsStop', _notification);
         } catch (_) {}
       }
       _running = null;
+      _notification = null;
       if (mux != null && await mux.exists()) await mux.delete();
     }
   }
 
-  Future<bool> _cover(Directory root, String? url, CancelToken token) async {
+  Future<bool> _cover(Directory root, HlsMedia offer, CancelToken token) async {
     final file = File('${root.path}/cover.jpg');
     if (await file.exists()) return !await FileSystemEntity.isLink(file.path);
+    var url = offer.work.images?.firstOrNull ?? offer.ref.coverUrl;
+    if (url == null && !token.isCancelled) {
+      // Restored tasks intentionally have no cached image or media URL.
+      try {
+        VpnRoute.requireOpen();
+        final adapter = _sources!().adapters.singleWhere((a) => a.kind == offer.ref.source);
+        final detail = await adapter.loadDetail(offer.ref).timeout(extensionLoadTimeout);
+        url = detail.images?.firstOrNull;
+      } catch (_) {
+        return false;
+      }
+    }
     if (url == null || sourceImageHeadersFor(url) == null) return false;
     final dio = Dio(
       BaseOptions(connectTimeout: const Duration(seconds: 8), receiveTimeout: const Duration(seconds: 8)),

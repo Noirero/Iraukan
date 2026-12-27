@@ -103,12 +103,13 @@ void main() {
   late HlsSession client;
   late DownloadService queue;
   final saved = <HlsProgress>[];
-  HlsSession open() => HlsSession(
+  HlsSession open({Future<bool> Function()? allowNetwork}) => HlsSession(
     UnifiedSourceKind.japaneseAsmr,
     Uri.parse('https://v.weeab0o.xyz/main.m3u8?token=temporary'),
     const {'Referer': 'https://japaneseasmr.com/123456/?secret=1', 'Cookie': 'session=temporary'},
     CancelToken(),
     client: Dio()..httpClientAdapter = network,
+    allowNetwork: allowNetwork,
   );
   Future<void> run(HlsPlaylist media, {int free = 1 << 32, bool pause = false}) => transferHls(
     session: client,
@@ -259,6 +260,18 @@ void main() {
       },
     );
   }
+  test('Wi-Fi loss prevents the next segment and preserves the last checkpoint', () async {
+    client.close();
+    client = open(allowNetwork: () async => saved.isEmpty);
+    final media = (await client.load()).single;
+    await expectLater(run(media), throwsA(HlsFailure.wifi));
+    expect(saved.single.done, 1);
+    expect(network.requests.last.uri.path, '/one.ts');
+    client.close();
+    client = open(allowNetwork: () async => true);
+    await run(media);
+    expect(network.requests.where((r) => r.uri.path == '/one.ts'), hasLength(1));
+  });
   test('process restart restores segment counts; cancel deletes only temporary files', () async {
     final task = (await japanese()).task((await client.load()).single, false);
     final interrupted = task.copyWith(
@@ -277,32 +290,59 @@ void main() {
     expect(restored.progress, .5);
     expect(restored.status, DownloadStatus.pending);
     await queue.pauseTask(task.id);
-    await queue.deleteTask(task.id);
+    await queue.hls.cancel(task);
     expect(await temp.exists(), isFalse);
     expect(await keep.readAsString(), 'keep');
   });
-  test('completed audio survives a folder move and same-size corruption is rejected', () async {
+  test('a repair cannot overwrite an intervening edit; cancellation restores the old record', () async {
     final task = (await japanese()).task((await client.load()).single, false);
-    final completed = task.copyWith(
-      status: DownloadStatus.completed,
-      totalBytes: segment.length,
-      hls: {...task.hls!, 'digest': sha256.convert(segment).toString()},
+    final prior = task.copyWith(status: DownloadStatus.completed, hls: {...task.hls!, 'digest': 'original'});
+    final repair = task.copyWith(
+      status: DownloadStatus.paused,
+      hls: {...task.hls!, 'prior': prior.toJson(), 'replace': hlsDigest('damaged')},
     );
-    await StorageService.setString('download_tasks', jsonEncode([completed]));
-    final path = p.join(partial.parent.path, '123456', task.fileName);
-    await File(path).create(recursive: true);
-    await File(path).writeAsBytes(segment);
+    final file = File(p.join(partial.parent.path, '123456', task.fileName));
+    await file.create(recursive: true);
+    await file.writeAsString('intervening edit');
+    await StorageService.setString('download_tasks', jsonEncode([repair]));
     await queue.initialize();
-    expect(await queue.getDownloadedFilePath(123456, task.hash), path);
-    final moved = await root.createTemp();
-    expect((await DownloadPathService.setCustomPath(moved.path)).success, isTrue);
-    await queue.reloadMetadataFromDisk();
-    final file = File(p.join(moved.path, '123456', task.fileName));
-    expect(await queue.getDownloadedFilePath(123456, task.hash), file.path);
-    await file.writeAsBytes(Uint8List(segment.length));
-    await file.setLastModified(DateTime(2020));
-    expect(await queue.getDownloadedFilePath(123456, task.hash), isNull);
+    final mux = await File('${file.path}.mux.downloading').writeAsString('replacement');
+    await expectLater(queue.hls.publish(mux, file, repair, () {}), throwsA(HlsFailure.storage));
+    await queue.hls.cancel(repair);
+    expect(await file.readAsString(), 'intervening edit');
+    expect(await mux.exists(), isFalse);
+    expect(queue.tasks.singleWhere((t) => t.isHls).hls?['digest'], 'original');
+    await file.writeAsString('damaged');
+    await mux.writeAsString('replacement');
+    await queue.hls.publish(mux, file, repair, () {});
+    expect(await file.readAsString(), 'replacement');
   });
+  test(
+    'completed audio survives stale cancellation and a folder move; same-size corruption is rejected',
+    () async {
+      final task = (await japanese()).task((await client.load()).single, false);
+      final completed = task.copyWith(
+        status: DownloadStatus.completed,
+        totalBytes: segment.length,
+        hls: {...task.hls!, 'digest': sha256.convert(segment).toString()},
+      );
+      await StorageService.setString('download_tasks', jsonEncode([completed]));
+      final path = p.join(partial.parent.path, '123456', task.fileName);
+      await File(path).create(recursive: true);
+      await File(path).writeAsBytes(segment);
+      await queue.initialize();
+      await queue.hls.cancel(task);
+      expect(await queue.getDownloadedFilePath(123456, task.hash), path);
+      final moved = await root.createTemp();
+      expect((await DownloadPathService.setCustomPath(moved.path)).success, isTrue);
+      await queue.reloadMetadataFromDisk();
+      final file = File(p.join(moved.path, '123456', task.fileName));
+      expect(await queue.getDownloadedFilePath(123456, task.hash), file.path);
+      await file.writeAsBytes(Uint8List(segment.length));
+      await file.setLastModified(DateTime(2020));
+      expect(await queue.getDownloadedFilePath(123456, task.hash), isNull);
+    },
+  );
   testWidgets('no action until a segment succeeds; failed probe has a useful retry', (tester) async {
     final media = await tester.runAsync(() => japanese(full: true));
     final gate = Completer<List<HlsPlaylist>>();

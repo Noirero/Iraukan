@@ -39,7 +39,9 @@ class SourceSubtitleService {
             p.basename(p.dirname(path)) == s.label)) {
       final file = File(p.setExtension(path, '.vtt'));
       if (await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file ||
-          await file.length() > 8 * 1024 * 1024) return null;
+          await file.length() > 8 * 1024 * 1024) {
+        return null;
+      }
       return SourceSubtitleResult(lyrics: LyricParser.parse(await file.readAsString()),
           sourceUri: file.uri.toString(), aiGenerated: false);
     }

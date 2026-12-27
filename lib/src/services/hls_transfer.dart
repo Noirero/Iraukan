@@ -27,6 +27,7 @@ enum HlsFailure {
   route,
   storage,
   background,
+  wifi,
 }
 
 typedef HlsPart = ({Uri url, int ms, Uri? key, String? iv});
@@ -77,6 +78,7 @@ class HlsSession {
     this.cancel, {
     Dio? client,
     this.bytesPerSecond = 0,
+    this.allowNetwork,
   }) : _client =
            client ??
            Dio(
@@ -97,6 +99,7 @@ class HlsSession {
   final Map<String, String> _headers;
   final Map<String, String> _sessionHeaders;
   final int bytesPerSecond;
+  final Future<bool> Function()? allowNetwork;
   final _keys = <Uri, Uint8List>{};
   final _route = VpnRoute.generation;
 
@@ -112,6 +115,8 @@ class HlsSession {
   Future<Uint8List> _read(Uri url, {int limit = 16 * 1024 * 1024}) async {
     check();
     _allowed(url);
+    if (allowNetwork != null && !await allowNetwork!()) throw HlsFailure.wifi;
+    check();
     try {
       final response = await _client.getUri<ResponseBody>(
         url,

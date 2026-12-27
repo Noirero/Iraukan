@@ -57,11 +57,7 @@ class _HlsActionState extends State<HlsAction> {
     final token = _token = CancelToken();
     _error = null;
     try {
-      if (widget.probe == null && !await widget.queue.hls.canProbe()) {
-        _error = 'wifi';
-      } else if (mounted) {
-        _choices = await (widget.probe ?? widget.media.probe)(token);
-      }
+      _choices = await (widget.probe?.call(token) ?? widget.media.probe(token, widget.queue.hls.canProbe));
     } catch (e) {
       _error = e is HlsFailure ? e.name : 'network';
     }
@@ -125,7 +121,7 @@ class _HlsActionState extends State<HlsAction> {
                       : s.resume,
                 ),
               ),
-              TextButton(onPressed: () => widget.queue.deleteTask(task.id), child: Text(s.cancel)),
+              TextButton(onPressed: () => widget.queue.hls.cancel(task), child: Text(s.cancel)),
             ],
           );
         }
