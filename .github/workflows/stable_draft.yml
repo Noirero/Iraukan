@@ -1,0 +1,105 @@
+name: Hiraukan Stable Android Draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full reviewed main commit SHA
+        type: string
+        required: true
+      version:
+        description: New stable version X.Y.Z
+        type: string
+        required: true
+      release_notes:
+        description: Draft release notes in Markdown
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hiraukan-stable-draft
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    if: github.repository == 'Noirero/Iraukan' && github.ref == 'refs/heads/main' && inputs.candidate_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: hiraukan-production
+    # GitHub requires contents:write even for a private draft. Never upload a
+    # signed production APK to public workflow artifacts.
+    permissions:
+      contents: write
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      VERSION: ${{ inputs.version }}
+      CERT_SHA256: ${{ vars.HIRAUKAN_PROD_CERT_SHA256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/android_release.py plan stable
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: zulu
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+          cache: false
+      - name: Validate before exposing signing inputs
+        run: |
+          set -euo pipefail
+          python3 -m unittest test.android_release_test
+          flutter pub get
+          flutter gen-l10n
+          flutter analyze --no-fatal-infos
+          flutter test test/hiraukan_update_test.dart
+          echo "BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)" >> "$GITHUB_ENV"
+      - name: Sign one production ARM64 APK
+        env:
+          STORE_B64: ${{ secrets.HIRAUKAN_PROD_KEYSTORE_B64 }}
+          PASSWORD: ${{ secrets.HIRAUKAN_PROD_PASSWORD }}
+          KEY_ALIAS: ${{ vars.HIRAUKAN_PROD_ALIAS }}
+          BUILD_NUMBER: ${{ steps.plan.outputs.number }}
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.configuration-cache=false
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$STORE_B64" && "$PASSWORD" =~ ^[A-Za-z0-9_-]{24,}$ && "$KEY_ALIAS" =~ ^[A-Za-z0-9_-]+$ ]]
+          private="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXXXX")"
+          trap 'rm -f "$private/key.p12" "$private/signing.properties"; rmdir "$private"' EXIT
+          printf %s "$STORE_B64" | base64 -d > "$private/key.p12"
+          export HIRAUKAN_PROD_SIGNING_FILE="$private/signing.properties"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\ncertificateSha256=%s\n' \
+            "$private/key.p12" "$PASSWORD" "$KEY_ALIAS" "$PASSWORD" "$CERT_SHA256" > "$HIRAUKAN_PROD_SIGNING_FILE"
+          unset PASSWORD STORE_B64 KEY_ALIAS
+          flutter build apk --no-pub --release --flavor prod --target-platform android-arm64 --split-per-abi \
+            --build-name="${{ steps.plan.outputs.version }}" --build-number="$BUILD_NUMBER" >/dev/null 2>&1 || {
+              echo "::error::Production build failed. Check the reviewed source and private signing setup."
+              exit 1
+            }
+          mkdir dist
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-prod-release.apk "dist/${{ steps.plan.outputs.file }}"
+      - name: Verify APK and record its public metadata
+        id: verify
+        env:
+          BUILD_NUMBER: ${{ steps.plan.outputs.number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/android_release.py verify stable | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Attach and verify both draft assets, then stop for owner review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ steps.plan.outputs.number }}
+          EXPECTED_MANIFEST: ${{ steps.verify.outputs.manifest }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: python3 scripts/android_release.py stage stable

@@ -12,14 +12,16 @@ void main() {
     final beta = channel == Distribution.beta;
     final suffix = beta ? '-beta' : '';
     final package = beta ? 'com.noirero.hiraukan.beta' : 'com.noirero.hiraukan';
+    final installedCode = beta ? 1800000000 : 3010002;
+    final nextCode = beta ? installedCode + 1 : 3012000;
     final installed = PackageInfo(
       appName: beta ? 'Hiraukan Beta' : 'Hiraukan',
       packageName: package,
       version: '3.8.2$suffix',
-      buildNumber: '123',
+      buildNumber: '$installedCode',
     );
     Map<String, dynamic> release({
-      int code = 124,
+      int? code,
       String version = '3.10.0',
       String abi = 'arm64-v8a',
       String? id,
@@ -34,7 +36,7 @@ void main() {
               'Hiraukan${beta ? '-Beta' : ''}-android-arm64-v8a_${version.replaceAll('.', '')}.apk',
           'state': 'uploaded',
           'size': 123,
-          'label': '${id ?? package}:$abi:$code:$digest',
+          'label': '${id ?? package}:$abi:${code ?? nextCode}:$digest',
           'digest': 'sha256:$digest',
         },
       ],
@@ -98,12 +100,21 @@ void main() {
         'offers only a newer compatible build, even with unordered releases',
         () async {
           expect(
-            await check([release(code: 122), release(), release(code: 123)]),
+            await check([
+              release(code: installedCode - 1, version: '3.8.1'),
+              release(),
+              release(code: installedCode, version: '3.8.2'),
+            ]),
             (status: UpdateStatus.available, version: '3.10.0$suffix'),
           );
-          for (final code in [122, 123]) {
+          for (final code in [installedCode - 1, installedCode]) {
             expect(
-              (await check([release(code: code, version: '3.8.2')])).status,
+              (await check([
+                release(
+                  code: code,
+                  version: code == installedCode ? '3.8.2' : '3.8.1',
+                ),
+              ])).status,
               UpdateStatus.current,
             );
           }
@@ -124,11 +135,21 @@ void main() {
             ),
             release(abi: 'x86_64'),
             release(code: 0),
+            release(code: installedCode),
+            release(code: beta ? 3012000 : 1800000001),
+            release(version: '3.010.0'),
+            release(version: '3.1000.0'),
             release(code: 2100000001),
             {...release(), 'tag_name': beta ? 'v3.10.0' : 'v3.10.0-beta'},
             {
               ...release(),
               'assets': [asset, asset],
+            },
+            {
+              ...release(),
+              'assets': [
+                {...asset, 'size': 95 * 1024 * 1024 + 1},
+              ],
             },
             {
               ...release(),

@@ -63,6 +63,12 @@ app.*.map.json
 **/android/**/GeneratedPluginRegistrant.java
 **/android/key.properties
 *.jks
+*.p12
+*.pfx
+*.keystore
+*signing.properties
+android/buildSrc/build/
+android/buildSrc/.gradle/
 
 # iOS/XCode related
 **/ios/**/*.mode1v3

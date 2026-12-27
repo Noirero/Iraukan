@@ -126,7 +126,7 @@ jobs:
           # across manual build and release workflows, so newer Beta APKs can
           # update older Beta installs regardless of which trusted path produced it.
           build_number="$(date -u +%s)"
-          if [ "$build_number" -le 0 ] || [ "$build_number" -gt 2099997999 ]; then
+          if [ "$build_number" -lt 1700000000 ] || [ "$build_number" -gt 2099997999 ]; then
             echo "::error::Computed Beta versionCode is outside Android's safe range: $build_number"
             exit 1
           fi

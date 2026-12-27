@@ -62,6 +62,15 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos
 
+      - name: Test release metadata, draft boundaries and signing policy
+        run: |
+          set -euo pipefail
+          python3 -m unittest test.android_release_test
+          classes="$(mktemp -d)"
+          javac --release 17 -d "$classes" android/buildSrc/src/main/java/hiraukan/ProductionSigning.java \
+            test/android/ProductionSigningTest.java
+          java -cp "$classes" hiraukan.ProductionSigningTest
+
       - name: Test Android document save contract
         shell: bash
         run: |
@@ -173,7 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence || "$GITHUB_REF_NAME" == feat/beta-data-migration ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence || "$GITHUB_REF_NAME" == feat/beta-data-migration || "$GITHUB_REF_NAME" == feat/android-production-distribution ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
@@ -279,7 +288,7 @@ jobs:
         run: |
           set -euo pipefail
           code="$(date -u +%s)"
-          (( code > 0 && code <= 2099997999 ))
+          (( code >= 1700000000 && code <= 2099997999 ))
           flutter build apk --release --flavor beta --target-platform android-arm64 --split-per-abi \
             --dart-define=HIRAUAKAN_ONLINE_ASR_ENDPOINT="$HIRAUAKAN_ONLINE_ASR_ENDPOINT" --build-number="$code"
           apk="Hiraukan-PR${PR}-${GITHUB_SHA:0:12}-arm64.apk"
@@ -287,6 +296,8 @@ jobs:
           tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
           grep -F "package: name='com.noirero.hiraukan.beta' versionCode='$((code + 2000))'" "$RUNNER_TEMP/badging"
+          version="$(awk '/^version: / {split($2,v,"+"); print v[1]}' pubspec.yaml)"
+          grep -F "versionName='$version-beta'" "$RUNNER_TEMP/badging"
           grep -Fx "application-label:'Hiraukan Beta'" "$RUNNER_TEMP/badging"
           grep -Ex "native-code: 'arm64-v8a' *" "$RUNNER_TEMP/badging"
           # Build tools use both "Signer #1" and "V2 Signer:" prefixes.

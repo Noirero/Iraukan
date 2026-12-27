@@ -53,12 +53,19 @@ class HiraukanUpdate {
     final beta = channel == Distribution.beta;
     final code = int.tryParse(installed.buildNumber);
     final suffix = beta ? '-beta' : '';
-    final versionPattern = RegExp(r'^(\d+)\.(\d+)\.(\d+)' + suffix + r'$');
+    final versionPattern = RegExp(
+      r'^([1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})' + suffix + r'$',
+    );
+    int rank(RegExpMatch match) =>
+        int.parse(match[1]!) * 1000000 +
+        int.parse(match[2]!) * 1000 +
+        int.parse(match[3]!);
     final local = versionPattern.firstMatch(installed.version);
     if (installed.packageName != channel.package ||
         local == null ||
         code == null ||
-        code < 1) {
+        code < 1 ||
+        code > 2100000000) {
       return _failed;
     }
 
@@ -66,6 +73,7 @@ class HiraukanUpdate {
       // The API sorts by creation time, not Android versionCode. Never report
       // "current" from a truncated list or fall back past malformed metadata.
       var best = 0;
+      var bestRank = 0;
       String? latest;
       for (var page = 1; page <= 10; page++) {
         final uri = Uri.https(
@@ -86,7 +94,8 @@ class HiraukanUpdate {
           }
           final tag = release['tag_name'] as String;
           final version = tag.substring(1);
-          if (!tag.startsWith('v') || !versionPattern.hasMatch(version)) {
+          final match = versionPattern.firstMatch(version);
+          if (!tag.startsWith('v') || match == null) {
             return _failed;
           }
           final digits = version.replaceAll('-beta', '').replaceAll('.', '');
@@ -100,6 +109,7 @@ class HiraukanUpdate {
           if (asset['name'] != name ||
               asset['state'] != 'uploaded' ||
               (asset['size'] as int) <= 0 ||
+              asset['size'] > 95 * 1024 * 1024 ||
               fields.length != 4 ||
               fields[0] != channel.package ||
               fields[1] != 'arm64-v8a' ||
@@ -109,9 +119,19 @@ class HiraukanUpdate {
             return _failed;
           }
           final remoteCode = int.parse(fields[2]);
-          if (remoteCode <= 0 || remoteCode > 2100000000) return _failed;
+          final remoteRank = rank(match);
+          if (beta
+              ? remoteCode < 1700002000 || remoteCode > 2099999999
+              : remoteCode != remoteRank + 2000) {
+            return _failed;
+          }
+          if ((remoteCode > best && remoteRank < bestRank) ||
+              (remoteCode < best && remoteRank > bestRank)) {
+            return _failed;
+          }
           if (remoteCode > best) {
             best = remoteCode;
+            bestRank = remoteRank;
             latest = version;
           } else if (remoteCode == best && latest != version) {
             return _failed;
@@ -121,13 +141,11 @@ class HiraukanUpdate {
         if (latest == null) {
           return (status: UpdateStatus.noRelease, version: null);
         }
-        if (best <= code) return (status: UpdateStatus.current, version: null);
-        final remote = versionPattern.firstMatch(latest)!;
-        for (var i = 1; i <= 3; i++) {
-          final diff = int.parse(remote[i]!).compareTo(int.parse(local[i]!));
-          if (diff < 0) return _failed;
-          if (diff > 0) break;
+        if (best <= code) {
+          if (bestRank > rank(local)) return _failed;
+          return (status: UpdateStatus.current, version: null);
         }
+        if (bestRank < rank(local)) return _failed;
         return (status: UpdateStatus.available, version: latest);
       }
     } catch (_) {
