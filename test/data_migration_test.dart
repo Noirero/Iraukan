@@ -1,0 +1,450 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
+import 'package:kikoeru_flutter/src/models/download_task.dart';
+import 'package:kikoeru_flutter/src/models/history_record.dart';
+import 'package:kikoeru_flutter/src/models/listening_moment.dart';
+import 'package:kikoeru_flutter/src/models/local_collection.dart';
+import 'package:kikoeru_flutter/src/models/local_work_mark.dart';
+import 'package:kikoeru_flutter/src/models/work.dart';
+import 'package:kikoeru_flutter/src/screens/data_migration_screen.dart';
+import 'package:kikoeru_flutter/src/services/data_migration.dart';
+import 'package:kikoeru_flutter/src/services/download_chapters.dart';
+import 'package:kikoeru_flutter/src/services/download_service.dart';
+import 'package:kikoeru_flutter/src/services/history_database.dart';
+import 'package:kikoeru_flutter/src/services/listening_moment_service.dart';
+import 'package:kikoeru_flutter/src/services/local_collection_service.dart';
+import 'package:kikoeru_flutter/src/services/local_work_mark_service.dart';
+import 'package:kikoeru_flutter/src/services/migration_metadata.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/services/track_playback_progress_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _Document extends MigrationDocument {
+  final bytes = <int>[];
+  int offset = 0, available = 1 << 34;
+  bool created = false, published = false;
+  @override
+  Future<int> space() async => available;
+  @override
+  Future<void> create() async {
+    created = true;
+    bytes.clear();
+  }
+
+  @override
+  Future<void> write(Uint8List data) async => bytes.addAll(data);
+  @override
+  Future<void> rewind() async => offset = 0;
+  @override
+  Future<Uint8List> read(int count) async {
+    final start = offset;
+    offset = min(bytes.length, offset + count);
+    return Uint8List.fromList(bytes.sublist(start, offset));
+  }
+
+  @override
+  Future<String> publish() async {
+    published = true;
+    return 'fixture.hiraukan';
+  }
+
+  void edit(void Function(JsonMap) change) {
+    final length = ByteData.sublistView(Uint8List.fromList(bytes.sublist(8, 12))).getUint32(0);
+    final JsonMap data = jsonDecode(utf8.decode(bytes.sublist(44, 44 + length)));
+    change(data);
+    final header = utf8.encode(jsonEncode(data));
+    bytes.replaceRange(8, 44 + length, [
+      ...(ByteData(4)..setUint32(0, header.length)).buffer.asUint8List(),
+      ...sha256.convert(header).bytes,
+      ...header,
+    ]);
+  }
+}
+
+void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory temp, source, target;
+  late SharedPreferences prefs;
+  late DownloadService queue;
+  late _Document doc;
+  final history = HistoryDatabase.instance;
+  final marks = LocalWorkMarkService.instance;
+  final now = DateTime.utc(2026);
+  const work = Work(id: 123456, title: 'Rain', sourceId: 'RJ123456');
+  const hash = 'hentai_asmr:123456:rain';
+  const audio = 'disc/rain.m4a';
+  File file(Directory root, String path) => File('${root.path}/123456/$path');
+  Future<File> write(Directory root, String path, String data) async {
+    final output = file(root, path);
+    await output.parent.create(recursive: true);
+    return output.writeAsString(data);
+  }
+
+  final phases = <MigrationPhase>{};
+  DataMigration service(Directory root) => DataMigration(root, doc, (phase, title, bytes, total) {
+    phases.add(phase);
+    expect(bytes, lessThanOrEqualTo(total));
+  }, space: (_) async => doc.available);
+  Future<MigrationReport> restore({ConflictChoice choice = ConflictChoice.skip, ResolveWork? resolve}) =>
+      service(target).import(resolve: resolve ?? (_, _, _) async => choice, metadata: (_) async => choice);
+  Future<void> select(Directory root) async {
+    await prefs.clear();
+    await history.clear();
+    await prefs.setString('custom_download_path', root.path);
+    queue = DownloadService.resetForTesting(Dio().httpClientAdapter);
+  }
+
+  setUpAll(() async {
+    temp = await Directory.systemTemp.createTemp('hiraukan_transfer');
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/path_provider'),
+      (_) async => temp.path,
+    );
+    Hive.init(temp.path);
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
+    prefs = await StorageService.getPrefs();
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    await databaseFactory.setDatabasesPath(temp.path);
+  });
+  setUp(() async {
+    phases.clear();
+    doc = _Document();
+    source = await temp.createTemp('beta');
+    target = await temp.createTemp('production');
+    await select(source);
+    await write(
+      source,
+      'work_metadata.json',
+      jsonEncode({
+        ...work.toJson(),
+        'pin': 'dummy-pin',
+        'privateKey': 'dummy-key',
+        'children': [
+          {
+            'title': 'Rain',
+            'hash': hash,
+            'localRelativePath': audio,
+            'mediaDownloadUrl': 'https://test.invalid/a?token=dummy-url',
+          },
+        ],
+      }),
+    );
+    await write(source, audio, 'fixture-audio');
+    await write(source, 'cover.jpg', 'cover');
+    await write(source, 'disc/ja.srt', '00:00:00,001 --> 00:00:01,000\n雨');
+    await write(source, 'extras/notes.txt', 'bonus');
+    await write(source, 'extras/page.png', 'art');
+  });
+  tearDownAll(() async {
+    await (await history.database).close();
+    await Hive.close();
+    await temp.delete(recursive: true);
+  });
+
+  test('verified cross-root copy preserves chapters, positions, marks and safe preferences', () async {
+    final task = DownloadTask(
+      id: '123456:hash:$hash',
+      workId: work.id,
+      workTitle: work.title,
+      fileName: audio,
+      hash: hash,
+      downloadUrl: 'https://example.test/dummy-credential',
+      status: DownloadStatus.completed,
+      createdAt: now,
+      totalBytes: 13,
+      downloadedBytes: 13,
+      chapters: const {
+        'source': 'hentai_asmr',
+        'work': 'rain',
+        'media': hash,
+        'rows': [
+          {'id': 'a', 'title': 'One', 'start': 0, 'end': 5000},
+          {'id': 'b', 'title': 'Two', 'start': 5000, 'end': 15000},
+        ],
+      },
+    );
+    await prefs.setString('download_tasks', jsonEncode([task]));
+    await queue.initialize();
+    final track = localChapters(task, file(source, audio).path).last;
+    await history.addOrUpdate(
+      HistoryRecord(work: work, lastPlayedTime: now, lastTrack: track, lastPositionMs: 3100),
+    );
+    await ListeningMomentService.instance.save([
+      ListeningMoment(id: '1', trackIdentity: 'rain', track: track, positionMs: 2000, createdAt: now),
+    ]);
+    await TrackPlaybackProgressStore.instance.save(track, const Duration(milliseconds: 3100));
+    await LocalCollectionService.instance.save([
+      LocalCollection(id: 'list', name: 'Rain', createdAt: now, updatedAt: now, works: [work]),
+    ]);
+    await marks.save([
+      for (final status in LocalMarkStatus.values)
+        LocalWorkMark(
+          key: 'source:RJ${123456 + status.index}',
+          work: Work(id: 123456 + status.index, title: 'Rain', sourceId: 'RJ${123456 + status.index}'),
+          isFavorite: true,
+          updatedAt: now,
+          rating: 4,
+          status: status,
+        ),
+    ]);
+    await prefs.setInt('theme_mode', 2);
+    await prefs.setString('vpn_config', '[Interface]\nPrivateKey=dummy-vpn');
+    await prefs.setString('cookie', 'dummy-cookie');
+    await write(source, 'wg.conf', '[Interface]\nPrivateKey=dummy-config');
+    await write(source, 'readme.txt', '[Interface]\nPrivateKey=dummy-key');
+    final original = await file(source, 'work_metadata.json').readAsBytes();
+    final result = await service(source).export();
+    expect(result.failures, isEmpty);
+    expect(doc.published, isTrue);
+    expect(utf8.decode(doc.bytes, allowMalformed: true), isNot(contains('dummy-')));
+    expect(await file(source, 'work_metadata.json').readAsBytes(), original);
+    await select(target);
+    await prefs.setString('pin', 'destination');
+    await prefs.setString('library_region', 'local');
+    await prefs.setInt('theme_mode', 1);
+    final restored = await restore();
+    expect(restored.failures, isEmpty);
+    expect(restored.copied, 1);
+    expect(phases, containsAll(MigrationPhase.values));
+    expect(prefs.getString('pin'), 'destination');
+    expect(prefs.getString('library_region'), 'local');
+    expect(prefs.getInt('theme_mode'), 1);
+    expect(prefs.containsKey('vpn_config'), isFalse);
+    expect(prefs.containsKey('cookie'), isFalse);
+    for (final path in [audio, 'cover.jpg', 'disc/ja.srt', 'extras/notes.txt', 'extras/page.png']) {
+      expect(
+        sha256.convert(await file(target, path).readAsBytes()),
+        sha256.convert(await file(source, path).readAsBytes()),
+      );
+    }
+    expect(await file(target, 'wg.conf').exists(), isFalse);
+    expect(await file(target, 'readme.txt').exists(), isFalse);
+    final record = (await history.getAllHistory()).single;
+    expect(record.lastPositionMs, 3100);
+    expect(record.lastTrack!.url, 'file://${file(target, audio).path}');
+    expect((await ListeningMomentService.instance.load()).single.track.url, record.lastTrack!.url);
+    expect((await LocalCollectionService.instance.load()).single.works.single.sourceId, 'RJ123456');
+    expect((await marks.load()).map((m) => m.status), unorderedEquals(LocalMarkStatus.values));
+    expect((await marks.load()).every((m) => m.isFavorite && m.rating == 4), isTrue);
+    expect((await TrackPlaybackProgressStore.instance.load(track))!.position.inMilliseconds, 3100);
+    expect(await queue.getDownloadedFilePath(work.id, hash), file(target, audio).path);
+    final reloaded = DownloadTask.fromJson(
+      (jsonDecode(prefs.getString('download_tasks')!) as List).singleWhere((t) => t['hash'] == hash),
+    );
+    expect(localChapters(reloaded, file(target, audio).path).last.startOffset, const Duration(seconds: 5));
+    final repeated = await restore(choice: ConflictChoice.replace);
+    expect(repeated.existing, 1);
+    expect(prefs.getInt('theme_mode'), 2);
+    expect(queue.tasks.where((t) => t.hash == hash), hasLength(1));
+  });
+
+  test('same title and numeric slot are not shared identity; skip and replace are explicit', () async {
+    await service(source).export();
+    await select(target);
+    await write(target, 'work_metadata.json', jsonEncode({...work.toJson(), 'source_id': 'RJ123457'}));
+    final local = await write(target, audio, 'unrelated');
+    final skipped = await restore(
+      resolve: (_, _, both) async {
+        expect(both, isFalse);
+        return ConflictChoice.skip;
+      },
+    );
+    expect(skipped.conflicts, 1);
+    expect(skipped.skipped, 1);
+    expect(await local.readAsString(), 'unrelated');
+    expect((await restore(choice: ConflictChoice.replace)).copied, 1);
+    expect(await local.readAsString(), 'fixture-audio');
+    expect(await file(source, audio).readAsString(), 'fixture-audio');
+  });
+
+  test('same canonical code combines disjoint files only when selected', () async {
+    await service(source).export();
+    await select(target);
+    await write(target, 'work_metadata.json', jsonEncode({...work.toJson(), 'source_id': 'rj00123456'}));
+    final extra = await write(target, 'other.wav', 'existing');
+    final report = await restore(
+      resolve: (_, _, both) async {
+        expect(both, isTrue);
+        return ConflictChoice.both;
+      },
+    );
+    expect(report.copied, 1);
+    expect(await extra.readAsString(), 'existing');
+    expect(await file(target, audio).readAsString(), 'fixture-audio');
+  });
+
+  test('truncation and same-size corruption leave the destination intact; retry succeeds', () async {
+    await service(source).export();
+    await select(target);
+    final last = doc.bytes.removeLast();
+    await expectLater(restore(), throwsA(MigrationIssue.damaged));
+    doc.bytes.add(last ^ 1);
+    await expectLater(restore(), throwsA(MigrationIssue.damaged));
+    expect(target.listSync(), isEmpty);
+    expect(queue.tasks, isEmpty);
+    doc.bytes.last = last;
+    expect((await restore()).copied, 1);
+  });
+
+  test('unsafe manifest paths and symlinks never become file operations', () async {
+    await service(source).export();
+    await select(target);
+    for (final path in ['../escape.txt', '/escape.txt', 'a\\..\\b.txt', 'a/%2e%2e/b.txt']) {
+      doc.edit((data) => data['works'][0]['files'][0]['path'] = path);
+      await expectLater(restore(), throwsA(MigrationIssue.unsafe));
+    }
+    expect(target.listSync(), isEmpty);
+    await Link(file(source, 'outside.txt').path).create(file(source, audio).path);
+    await select(source);
+    await expectLater(service(source).export(), throwsA(MigrationIssue.unsafe));
+  });
+
+  test('low space blocks document creation and import before copying', () async {
+    doc.available = 256 * 1024 * 1024;
+    await expectLater(service(source).export(), throwsA(MigrationIssue.space));
+    expect(doc.created, isFalse);
+    doc.available = 1 << 34;
+    await service(source).export();
+    await select(target);
+    doc.available = 256 * 1024 * 1024;
+    await expectLater(restore(), throwsA(MigrationIssue.space));
+    expect(target.listSync(), isEmpty);
+  });
+
+  test('process death between folder swap and queue write restores previous generation', () async {
+    await select(target);
+    final stage = await target.createTemp('.transfer-');
+    await Directory('${stage.path}/old').create();
+    await File('${stage.path}/old/keep.wav').writeAsString('old');
+    await write(target, audio, 'new');
+    await prefs.setString(
+      'hiraukan_pending_work_swap',
+      jsonEncode({
+        'stage': stage.uri.pathSegments.reversed.skip(1).first,
+        'root': target.path,
+        'target': '123456',
+        'queue': 'not-written',
+      }),
+    );
+    await queue.recoverMigration();
+    await queue.recoverMigration();
+    expect(await file(target, 'keep.wav').readAsString(), 'old');
+    expect(await file(target, audio).exists(), isFalse);
+    expect(await stage.exists(), isFalse);
+  });
+
+  test('cleanup only removes recorded staging folders, never an existing lookalike', () async {
+    await select(target);
+    final stage = await target.createTemp('.transfer-');
+    final other = await target.createTemp('.transfer-');
+    await queue.trackMigrationStages(target, [stage]);
+    await File('${stage.path}/incomplete').writeAsString('partial');
+    await queue.clearMigrationStages();
+    expect(await stage.exists(), isFalse);
+    expect(await other.exists(), isTrue);
+  });
+
+  test('an unfinished file blocks its work, without deleting the source', () async {
+    final partial = await write(source, '$audio.downloading', 'not done');
+    final report = await service(source).export();
+    expect(report.copied, 0);
+    expect(report.failures['#123456'], MigrationIssue.busy);
+    expect(await partial.readAsString(), 'not done');
+    await select(target);
+    expect((await restore()).copied, 0);
+    expect(queue.tasks, isEmpty);
+  });
+
+  test('destination changing during confirmation cancels replacement', () async {
+    await service(source).export();
+    await select(target);
+    await write(target, 'work_metadata.json', jsonEncode(work));
+    final local = await write(target, audio, 'before');
+    final result = await restore(
+      resolve: (_, _, _) async {
+        await local.writeAsString('after');
+        return ConflictChoice.replace;
+      },
+    );
+    expect(result.failures.values, contains(MigrationIssue.changed));
+    expect(await local.readAsString(), 'after');
+  });
+
+  test('switching download root during confirmation writes to neither folder', () async {
+    await service(source).export();
+    await select(target);
+    await write(target, 'work_metadata.json', jsonEncode(work));
+    final local = await write(target, audio, 'keep');
+    final other = await temp.createTemp('other');
+    await expectLater(
+      restore(
+        resolve: (_, _, _) async {
+          await prefs.setString('custom_download_path', other.path);
+          return ConflictChoice.replace;
+        },
+      ),
+      throwsA(MigrationIssue.changed),
+    );
+    expect(await local.readAsString(), 'keep');
+    expect(other.listSync(), isEmpty);
+    expect(target.listSync(), hasLength(1));
+    expect(queue.tasks, isEmpty);
+  });
+
+  test('truncating a verified staged file during confirmation fails the original checksum', () async {
+    await service(source).export();
+    await select(target);
+    await write(target, 'work_metadata.json', jsonEncode(work));
+    final local = await write(target, audio, 'keep');
+    final report = await restore(
+      resolve: (_, _, _) async {
+        final stage = target.listSync().singleWhere((d) => d.path.contains('/.transfer-'));
+        await File('${stage.path}/new/$audio').writeAsString('fixture');
+        return ConflictChoice.replace;
+      },
+    );
+    expect(report.failures.values, contains(MigrationIssue.damaged));
+    expect(await local.readAsString(), 'keep');
+    expect(queue.tasks, isEmpty);
+    expect((await restore(choice: ConflictChoice.replace)).copied, 1);
+    expect(await local.readAsString(), 'fixture-audio');
+  });
+
+  testWidgets('large text in both palettes exposes labeled actions to accessibility', (tester) async {
+    for (final id in [true, false]) {
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            locale: Locale(id ? 'id' : 'en'),
+            supportedLocales: const [Locale('en'), Locale('id')],
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
+            theme: id ? ThemeData.dark() : ThemeData.light(),
+            home: const MediaQuery(
+              data: MediaQueryData(textScaler: TextScaler.linear(2)),
+              child: DataMigrationScreen(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(ListView), const Offset(0, -3000));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel(id ? 'Ekspor ke folder' : 'Export to folder'), findsOneWidget);
+      expect(find.bySemanticsLabel(id ? 'Impor paket migrasi' : 'Import migration package'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+  });
+}

@@ -111,6 +111,8 @@ class DownloadService {
   Future<void> initialize() => _initialization ??= _initialize();
 
   Future<void> _initialize() async {
+    await recoverMigration();
+    await clearMigrationStages();
     await _loadTasks();
     // 恢复未完成的下载任务
     for (final task in _tasks.toList()) {
@@ -150,6 +152,112 @@ class DownloadService {
     }
     _initialized = true;
     await _processQueue();
+  }
+
+  bool get migrationBusy => hasActiveDownloads || _extracting ||
+      _pendingTaskAdds.isNotEmpty || _runningDownloads.isNotEmpty;
+
+  // A transfer may be killed between directory renames and the queue write.
+  // The durable queue fingerprint tells startup which generation to keep.
+  static const _migrationKey = 'hiraukan_pending_work_swap';
+  static const _stagesKey = 'hiraukan_import_stages';
+  static final _stageName = RegExp(r'^\.transfer-[a-zA-Z0-9]+$');
+
+  // Remember only directories allocated by this import. Never sweep a
+  // user-selected download root by glob after a crash.
+  Future<void> trackMigrationStages(Directory root, Iterable<Directory> stages) async {
+    final prefs = await StorageService.getPrefs();
+    if (prefs.containsKey(_migrationKey) || prefs.containsKey(_stagesKey) ||
+        !await prefs.setStringList(_stagesKey, [
+          root.path, for (final stage in stages) p.basename(stage.path),
+        ])) {
+      throw const FileSystemException('Migration journal');
+    }
+  }
+
+  Future<void> clearMigrationStages({Directory? originalRoot}) async {
+    final prefs = await StorageService.getPrefs();
+    final names = prefs.getStringList(_stagesKey);
+    if (names == null || prefs.containsKey(_migrationKey)) return;
+    final root = Directory(names.first);
+    if (!await root.exists() || await FileSystemEntity.isLink(root.path) ||
+        (originalRoot ?? await getDownloadDirectory()).path != root.path) {
+      return;
+    }
+    for (final name in names.skip(1)) {
+      if (!_stageName.hasMatch(name)) throw const FileSystemException('Unsafe stage');
+      final stage = Directory(p.join(root.path, name));
+      if (await FileSystemEntity.isLink(stage.path)) throw const FileSystemException('Unsafe stage');
+      if (await stage.exists()) await stage.delete(recursive: true);
+    }
+    if (!await prefs.remove(_stagesKey)) throw const FileSystemException('Migration journal');
+  }
+
+  Future<void> recoverMigration() async {
+    final prefs = await StorageService.getPrefs();
+    final raw = prefs.getString(_migrationKey);
+    if (raw == null) return;
+    final record = jsonDecode(raw);
+    final root = Directory(record['root'] as String);
+    final name = record['stage'] as String;
+    final target = record['target'] as String;
+    if (!await root.exists() || root.path != (await getDownloadDirectory()).path || !_stageName.hasMatch(name) ||
+        p.basename(target) != target || target == '.' || target == '..') {
+      throw const FileSystemException('Migration storage unavailable');
+    }
+    final stage = Directory(p.join(root.path, name));
+    final old = Directory(p.join(stage.path, 'old'));
+    final next = Directory(p.join(stage.path, 'new'));
+    final dir = Directory(p.join(root.path, target));
+    for (final folder in [root, stage, old, next, dir]) {
+      if (await FileSystemEntity.isLink(folder.path)) throw const FileSystemException('Unsafe folder');
+    }
+    final current = prefs.getString(_tasksKey) ?? '[]';
+    final saved = sha256.convert(utf8.encode(current)).toString() == record['queue'];
+    if (!await stage.exists()) throw const FileSystemException('Missing migration stage');
+    if (!saved || await next.exists()) {
+      if (!await next.exists() && await dir.exists()) await dir.rename(next.path);
+      if (await old.exists()) await old.rename(dir.path);
+    }
+    if (!await prefs.remove(_migrationKey)) throw const FileSystemException('Migration journal');
+    if (await stage.exists()) await stage.delete(recursive: true);
+  }
+
+  Future<void> installMigratedWork(Directory stage, Directory dir, int workId,
+      List<DownloadTask> additions, List<DownloadTask> expected, {required bool replacing}) async {
+    final prefs = await StorageService.getPrefs();
+    final root = await getDownloadDirectory();
+    final next = Directory(p.join(stage.path, 'new'));
+    final before = _tasks.where((t) => t.workId == workId).toList();
+    if (migrationBusy || prefs.containsKey(_migrationKey) ||
+        root.path != stage.parent.path || root.path != dir.parent.path ||
+        before.length != expected.length || !before.every(expected.contains) ||
+        before.any((t) => t.status != DownloadStatus.completed)) {
+      throw StateError('Downloads changed');
+    }
+    final merged = [..._tasks.where((t) => t.workId != workId), ...additions];
+    final queue = jsonEncode(merged);
+    if (!await prefs.setString(_migrationKey, jsonEncode({
+      'stage': p.basename(stage.path), 'target': p.basename(dir.path), 'root': root.path,
+      'queue': sha256.convert(utf8.encode(queue)).toString(),
+    }))) {
+      await prefs.reload();
+      throw const FileSystemException('Migration journal');
+    }
+    try {
+      if (migrationBusy || await dir.exists() != replacing || await FileSystemEntity.isLink(dir.path) ||
+          await FileSystemEntity.isLink(stage.path) || await FileSystemEntity.isLink(next.path)) {
+        throw StateError('Downloads changed');
+      }
+      if (replacing) await dir.rename(p.join(stage.path, 'old'));
+      await next.rename(dir.path);
+      if (!await prefs.setString(_tasksKey, queue)) throw const FileSystemException('Queue write');
+      _tasks..clear()..addAll(merged);
+      _emitTasks();
+    } finally {
+      await prefs.reload();
+      await recoverMigration();
+    }
   }
 
   // Storage is loaded before Riverpod restores the optional account. A null
