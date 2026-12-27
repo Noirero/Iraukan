@@ -121,6 +121,8 @@ jobs:
             test/player_buttons_persisted_order_test.dart
             test/work_download_actions_button_test.dart
             test/subtitle_language_hub_test.dart
+            test/preferences_proxy_settings_test.dart
+            test/settings_subpage_test.dart
           )
           present=()
           for test_file in "${candidates[@]}"; do
@@ -163,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY

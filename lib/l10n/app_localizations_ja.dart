@@ -1446,9 +1446,6 @@ class SJa extends S {
   String get relatedRecommendations => '関連作品';
 
   @override
-  String get myTabsDisplaySettings => '「マイ」ページ設定';
-
-  @override
   String get showTab => 'タブを表示';
 
   @override
@@ -3496,6 +3493,9 @@ class SJa extends S {
 
   @override
   String get showAgeRatingOnCard => '作品カードに年齢区分を表示';
+
+  @override
+  String get myTabsDisplaySettings => '「マイ」ページ設定';
 
   @override
   String get showOnlineMarks => 'オンラインマークの作品を表示';

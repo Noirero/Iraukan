@@ -1482,9 +1482,6 @@ class SEn extends S {
   String get relatedRecommendations => 'Related Works';
 
   @override
-  String get myTabsDisplaySettings => '\"My\" Page Settings';
-
-  @override
   String get showTab => 'Show Tab';
 
   @override
@@ -3595,6 +3592,9 @@ class SEn extends S {
 
   @override
   String get showAgeRatingOnCard => 'Show age rating on work card';
+
+  @override
+  String get myTabsDisplaySettings => 'ASMR.one Library Tabs';
 
   @override
   String get showOnlineMarks => 'Show online marked works';

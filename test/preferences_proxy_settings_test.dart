@@ -6,20 +6,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/screens/preferences_screen.dart';
+import 'package:kikoeru_flutter/src/screens/settings_hub_screen.dart';
 import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/services/proxy_config.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
 import 'package:kikoeru_flutter/src/widgets/responsive_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-Widget _testApp({TargetPlatform platform = TargetPlatform.android}) {
+Widget _testApp({TargetPlatform platform = TargetPlatform.android, bool audio = false}) {
   return ProviderScope(
     child: MaterialApp(
       locale: const Locale('en'),
       theme: ThemeData(platform: platform),
       localizationsDelegates: S.localizationsDelegates,
       supportedLocales: S.supportedLocales,
-      home: const PreferencesScreen(),
+      home: audio ? const AdvancedAudioScreen() : const SettingsHubScreen(),
     ),
   );
 }
@@ -105,9 +106,10 @@ void main() {
     await tester.tap(find.text('Custom'));
     await tester.pumpAndSettle();
     expect(find.text('Custom Preload Threshold'), findsOneWidget);
-    expect(find.byType(TextField), findsOneWidget);
+    final input = find.descendant(of: find.byType(ResponsiveDialog), matching: find.byType(TextField));
+    expect(input, findsOneWidget);
 
-    await tester.enterText(find.byType(TextField), '60');
+    await tester.enterText(input, '60');
     await tester.tap(find.byIcon(Icons.close));
     await tester.pumpAndSettle();
 
@@ -119,14 +121,15 @@ void main() {
   testWidgets('translated lyrics auto-save switch toggles and persists', (
     tester,
   ) async {
+    SharedPreferences.setMockInitialValues({'translation_source': 'google'});
     await tester.pumpWidget(_testApp());
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     final tile = find.widgetWithText(
       SwitchListTile,
       'Automatically save translated lyrics',
     );
-    await tester.ensureVisible(tile);
+    await tester.scrollUntilVisible(tile, 250, scrollable: find.byType(Scrollable).first);
     await tester.pump();
 
     expect(tester.widget<SwitchListTile>(tile).value, isTrue);
@@ -153,7 +156,7 @@ void main() {
       'audio_haptics_intensity': 0.4,
     });
 
-    await tester.pumpWidget(_testApp());
+    await tester.pumpWidget(_testApp(audio: true));
     await tester.pump();
     await tester.scrollUntilVisible(
       find.text('Audio Haptics (Beta)'),
@@ -184,7 +187,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(_testApp());
+    await tester.pumpWidget(_testApp(audio: true));
     await tester.pump();
     await tester.scrollUntilVisible(
       find.text('Global Audio Gain'),
@@ -198,7 +201,7 @@ void main() {
     await tester.pump();
 
     final container = ProviderScope.containerOf(
-      tester.element(find.byType(PreferencesScreen)),
+      tester.element(find.byType(AdvancedAudioScreen)),
     );
     expect(container.read(audioGainSettingsProvider).decibels, 6);
     expect(find.text('+6 dB'), findsOneWidget);
@@ -216,7 +219,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     SharedPreferences.setMockInitialValues({'audio_passthrough_enabled': true});
 
-    await tester.pumpWidget(_testApp());
+    await tester.pumpWidget(_testApp(audio: true));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.text('Global Audio Gain'),
@@ -240,7 +243,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(_testApp(platform: TargetPlatform.iOS));
+    await tester.pumpWidget(_testApp(platform: TargetPlatform.iOS, audio: true));
     await tester.pump();
     await tester.scrollUntilVisible(
       find.text('Global Audio Gain'),

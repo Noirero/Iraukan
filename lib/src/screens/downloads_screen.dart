@@ -14,6 +14,36 @@ import '../widgets/virtualized_sliver_collection.dart';
 import '../widgets/confirmation_dialog.dart';
 import '../widgets/archive_action.dart';
 
+Future<void> showHlsSettings(BuildContext context) async {
+  final hls = DownloadService.instance.hls;
+  final id = Localizations.localeOf(context).languageCode == 'id';
+  var wifi = hls.wifiOnly, night = hls.night;
+  var limit = hls.speed;
+  var mode = hls.mode;
+  final save = await showModalBottomSheet<bool>(context: context, showDragHandle: true,
+      isScrollControlled: true, useSafeArea: true,
+      builder: (sheet) => StatefulBuilder(builder: (ctx, update) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          ListTile(title: Text(id ? 'Unduhan HLS' : 'HLS downloads'),
+              subtitle: Text(id ? 'Satu karya diunduh dalam satu waktu.' : 'One active download at a time.')),
+          HlsSpeedOptions(value: mode, onChanged: (v) => update(() => mode = v)),
+          SwitchListTile(title: Text(id ? 'Hanya Wi-Fi' : 'Wi-Fi only'), value: wifi,
+              onChanged: (v) => update(() => wifi = v)),
+          SwitchListTile(title: Text(id ? 'Hanya malam · 00.00–06.00' : 'Overnight only · 00:00–06:00'),
+              subtitle: Text(id ? 'Aplikasi harus tetap berjalan.' : 'Keep the app running.'),
+              value: night, onChanged: (v) => update(() => night = v)),
+          ListTile(title: Text(id ? 'Batas kecepatan' : 'Speed limit'),
+            subtitle: Wrap(spacing: 8, children: [
+              for (final kb in [0, 128, 512, 1024]) ChoiceChip(
+                  label: Text(kb == 0 ? (id ? 'Tanpa batas' : 'Unlimited') : '$kb KiB/s'),
+                  selected: limit == kb * 1024, onSelected: (_) => update(() => limit = kb * 1024)),
+            ])),
+          TextButton(onPressed: () => Navigator.pop(sheet, true), child: Text(id ? 'Simpan' : 'Save')),
+        ]),
+      )));
+  if (save == true) await hls.settings(wifi, night, limit, mode);
+}
+
 class DownloadsScreen extends ConsumerStatefulWidget {
   const DownloadsScreen({super.key});
 
@@ -101,36 +131,6 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     await DownloadService.instance.resumeTasks(taskIds);
   }
 
-  Future<void> _settings() async {
-    final hls = DownloadService.instance.hls;
-    final id = Localizations.localeOf(context).languageCode == 'id';
-    var wifi = hls.wifiOnly, night = hls.night;
-    var limit = hls.speed;
-    var mode = hls.mode;
-    final save = await showModalBottomSheet<bool>(context: context, showDragHandle: true,
-        isScrollControlled: true, useSafeArea: true,
-        builder: (sheet) => StatefulBuilder(builder: (ctx, update) => SafeArea(
-          child: ListView(shrinkWrap: true, children: [
-            ListTile(title: Text(id ? 'Unduhan HLS' : 'HLS downloads'),
-                subtitle: Text(id ? 'Satu karya diunduh dalam satu waktu.' : 'One active download at a time.')),
-            HlsSpeedOptions(value: mode, onChanged: (v) => update(() => mode = v)),
-            SwitchListTile(title: Text(id ? 'Hanya Wi-Fi' : 'Wi-Fi only'), value: wifi,
-                onChanged: (v) => update(() => wifi = v)),
-            SwitchListTile(title: Text(id ? 'Hanya malam · 00.00–06.00' : 'Overnight only · 00:00–06:00'),
-                subtitle: Text(id ? 'Aplikasi harus tetap berjalan.' : 'Keep the app running.'),
-                value: night, onChanged: (v) => update(() => night = v)),
-            ListTile(title: Text(id ? 'Batas kecepatan' : 'Speed limit'),
-              subtitle: Wrap(spacing: 8, children: [
-                for (final kb in [0, 128, 512, 1024]) ChoiceChip(
-                    label: Text(kb == 0 ? (id ? 'Tanpa batas' : 'Unlimited') : '$kb KiB/s'),
-                    selected: limit == kb * 1024, onSelected: (_) => update(() => limit = kb * 1024)),
-              ])),
-            TextButton(onPressed: () => Navigator.pop(sheet, true), child: Text(id ? 'Simpan' : 'Save')),
-          ]),
-        )));
-    if (save == true) await hls.settings(wifi, night, limit, mode);
-  }
-
   Future<void> _export(DownloadTask task, bool id) async {
     final messenger = ScaffoldMessenger.of(context);
     bool? saved;
@@ -160,6 +160,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
         leading: _isSelectionMode
             ? IconButton(
                 icon: const Icon(Icons.close),
+                tooltip: S.of(context).close,
                 onPressed: _toggleSelectionMode,
               )
             : null,
@@ -212,8 +213,6 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                 ),
               ]
             : [
-                IconButton(icon: const Icon(Icons.tune), onPressed: _settings,
-                    tooltip: Localizations.localeOf(context).languageCode == 'id' ? 'Unduhan HLS' : 'HLS downloads'),
                 IconButton(
                   icon: const Icon(Icons.checklist),
                   onPressed: _toggleSelectionMode,
@@ -221,7 +220,23 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                 ),
               ],
       ),
-      body: StreamBuilder<List<DownloadTask>>(
+      body: Column(children: [
+        if (!_isSelectionMode)
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton.icon(
+              onPressed: () => showHlsSettings(context),
+              icon: const Icon(Icons.tune),
+              label: Text(Localizations.localeOf(context).languageCode == 'id'
+                  ? 'Unduhan HLS' : 'HLS downloads'),
+            ),
+          ),
+        Expanded(child: _tasks()),
+      ]),
+    );
+  }
+
+  Widget _tasks() => StreamBuilder<List<DownloadTask>>(
         stream: DownloadService.instance.tasksStream,
         initialData: DownloadService.instance.tasks,
         builder: (context, snapshot) {
@@ -239,24 +254,22 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
           return _buildDownloadingList(downloadingTasks);
         },
-      ),
-    );
-  }
+      );
 
   Widget _buildDownloadingList(List<DownloadTask> tasks) {
     if (tasks.isEmpty) {
       return Center(
-        child: Column(
+        child: SingleChildScrollView(child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Icon(Icons.download_outlined, size: 64, color: Colors.grey),
+            Icon(Icons.download_outlined, size: 64, color: Theme.of(context).colorScheme.onSurfaceVariant),
             const SizedBox(height: 16),
             Text(
               S.of(context).noDownloadTasks,
-              style: const TextStyle(color: Colors.grey),
+              style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
             ),
           ],
-        ),
+        )),
       );
     }
 
@@ -364,7 +377,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             const SizedBox(height: 4),
             Text(
               S.of(context).errorWithMessage(task.error!),
-              style: const TextStyle(fontSize: 11, color: Colors.red),
+              style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.error),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
@@ -388,9 +401,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
   }
 
   Widget _buildStatusIcon(DownloadStatus status) {
+    final scheme = Theme.of(context).colorScheme;
     switch (status) {
       case DownloadStatus.pending:
-        return const Icon(Icons.schedule, color: Colors.grey);
+        return Icon(Icons.schedule, color: scheme.onSurfaceVariant);
       case DownloadStatus.downloading:
         return const SizedBox(
           width: 24,
@@ -398,11 +412,11 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           child: CircularProgressIndicator(strokeWidth: 2),
         );
       case DownloadStatus.paused:
-        return const Icon(Icons.pause_circle, color: Colors.orange);
+        return Icon(Icons.pause_circle, color: scheme.tertiary);
       case DownloadStatus.completed:
-        return const Icon(Icons.check_circle, color: Colors.green);
+        return Icon(Icons.check_circle, color: scheme.primary);
       case DownloadStatus.failed:
-        return const Icon(Icons.error, color: Colors.red);
+        return Icon(Icons.error, color: scheme.error);
     }
   }
 

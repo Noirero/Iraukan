@@ -151,7 +151,7 @@ class PlayerLyricStyleScreen extends ConsumerWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(label),
+            Expanded(child: Text(label)),
             Text(value.toStringAsFixed(1)),
           ],
         ),
@@ -160,6 +160,7 @@ class PlayerLyricStyleScreen extends ConsumerWidget {
           min: min,
           max: max,
           divisions: divisions,
+          semanticFormatterCallback: (v) => '$label: ${v.toStringAsFixed(1)}',
           onChanged: onChanged,
         ),
       ],

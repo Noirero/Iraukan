@@ -784,7 +784,7 @@ class AiTranscriptionService {
 
   Future<String?> transcribeAndSave(
     String audioPath, {
-    WhisperModel model = WhisperModel.base,
+    required LocalAiModelConfig config,
     int threads = 6,
     bool overwrite = false,
     bool splitOnWord = false,
@@ -797,9 +797,9 @@ class AiTranscriptionService {
     final lrcPath = p.setExtension(audioPath, '.lrc');
     if (!overwrite && await File(lrcPath).exists()) return lrcPath;
 
-    final result = await transcribe(
+    final result = await transcribeConfigured(
       audioPath,
-      model: model,
+      config: config,
       threads: threads,
       splitOnWord: splitOnWord,
       speedUp: speedUp,
@@ -830,7 +830,7 @@ class AiTranscriptionService {
 
   Future<BatchTranscriptionResult> transcribeDirectory(
     Directory root, {
-    WhisperModel model = WhisperModel.base,
+    required LocalAiModelConfig config,
     int threads = 6,
     bool skipExisting = true,
     bool splitOnWord = false,
@@ -855,7 +855,7 @@ class AiTranscriptionService {
       try {
         final saved = await transcribeAndSave(
           path,
-          model: model,
+          config: config,
           threads: threads,
           overwrite: !skipExisting,
           splitOnWord: splitOnWord,
