@@ -16,8 +16,9 @@ public final class HlsDownloadService extends Service {
     private static String job;
     private PowerManager.WakeLock lock;
 
-    static void progress(Context app, String id, int percent, boolean indonesian) {
+    static void progress(Context app, String id, int percent, boolean indonesian, String progress) {
         Intent intent = new Intent(app, HlsDownloadService.class)
+                .putExtra("progress", progress)
                 .putExtra("job", id).putExtra("percent", percent).putExtra("id", indonesian);
         if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent);
         else app.startService(intent);
@@ -54,9 +55,10 @@ public final class HlsDownloadService extends Service {
                     new NotificationChannel(CHANNEL, "Hiraukan · HLS", NotificationManager.IMPORTANCE_LOW));
             builder = new Notification.Builder(this, CHANNEL);
         } else builder = new Notification.Builder(this);
+        String progress = intent.getStringExtra("progress");
         Notification n = builder.setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(id ? "Mengunduh audio · Hiraukan" : "Downloading audio · Hiraukan")
-                .setContentText(percent < 100 ? percent + "%" : id ? "Memeriksa audio" : "Checking audio")
+                .setContentText(progress).setStyle(new Notification.BigTextStyle().bigText(progress))
                 .setOnlyAlertOnce(true).setOngoing(true).setProgress(100, percent, false)
                 .addAction(android.R.drawable.ic_media_pause, id ? "Jeda" : "Pause", control("pause"))
                 .addAction(android.R.drawable.ic_delete, id ? "Batal" : "Cancel", control("cancel")).build();

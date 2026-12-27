@@ -106,12 +106,14 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     final id = Localizations.localeOf(context).languageCode == 'id';
     var wifi = hls.wifiOnly, night = hls.night;
     var limit = hls.speed;
+    var mode = hls.mode;
     final save = await showModalBottomSheet<bool>(context: context, showDragHandle: true,
+        isScrollControlled: true, useSafeArea: true,
         builder: (sheet) => StatefulBuilder(builder: (ctx, update) => SafeArea(
           child: ListView(shrinkWrap: true, children: [
             ListTile(title: Text(id ? 'Unduhan HLS' : 'HLS downloads'),
-                subtitle: Text(id ? 'Satu unduhan aktif. Batas kecepatan berlaku saat mulai atau lanjut.'
-                    : 'One active download. Speed limits apply on start or resume.')),
+                subtitle: Text(id ? 'Satu karya diunduh dalam satu waktu.' : 'One active download at a time.')),
+            HlsSpeedOptions(value: mode, onChanged: (v) => update(() => mode = v)),
             SwitchListTile(title: Text(id ? 'Hanya Wi-Fi' : 'Wi-Fi only'), value: wifi,
                 onChanged: (v) => update(() => wifi = v)),
             SwitchListTile(title: Text(id ? 'Hanya malam · 00.00–06.00' : 'Overnight only · 00:00–06:00'),
@@ -126,7 +128,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             TextButton(onPressed: () => Navigator.pop(sheet, true), child: Text(id ? 'Simpan' : 'Save')),
           ]),
         )));
-    if (save == true) await hls.settings(wifi, night, limit);
+    if (save == true) await hls.settings(wifi, night, limit, mode);
   }
 
   Future<void> _export(DownloadTask task, bool id) async {
@@ -338,7 +340,8 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              '${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes!)} (${(task.progress * 100).toStringAsFixed(1)}%)',
+              '${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes!)}'
+              '${task.isHls ? "" : " (${(task.progress * 100).toStringAsFixed(1)}%)"}',
               style: const TextStyle(fontSize: 11),
             ),
           ],
@@ -354,7 +357,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             if (task.status == DownloadStatus.completed)
               TextButton(onPressed: () => _export(task, id), child: Text(id ? 'Ekspor audio' : 'Export audio'))
             else
-              Text('${task.hls!['done']}/${task.hls!['count']} ${id ? "potongan" : "segments"}'),
+              Text(hlsProgressText(task, id)),
             Wrap(children: [_buildTaskActions(task)]),
           ],
           if (task.error != null && !task.fromBrowser && !task.isHls) ...[

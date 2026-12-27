@@ -28,11 +28,46 @@ enum HlsFailure {
   storage,
   background,
   wifi,
+  busy,
+  segment,
+}
+
+enum HlsSpeed {
+  stable(2),
+  balanced(4),
+  fast(8),
+  automatic(4);
+
+  const HlsSpeed(this.initial);
+  final int initial;
+}
+
+// Changes only the number of new requests. Never interrupt a good segment
+// just because another request took longer than usual.
+class HlsWindow {
+  HlsWindow(this.mode) : size = mode.initial;
+  final HlsSpeed mode;
+  int size;
+  int _good = 0;
+  double? _latency;
+
+  void observe(int ms, {bool failed = false}) {
+    if (mode != HlsSpeed.automatic) return;
+    final baseline = _latency ?? ms.toDouble();
+    if (failed || ms > max(1000, baseline * 2)) {
+      size = max(2, size ~/ 2);
+      _good = 0;
+    } else if (++_good >= size * 2) {
+      size = min(8, size + 1);
+      _good = 0;
+    }
+    if (!failed) _latency = baseline * .8 + ms * .2;
+  }
 }
 
 typedef HlsPart = ({Uri url, int ms, Uri? key, String? iv});
 typedef HlsVariant = ({Uri url, int rate, Uri? subtitles});
-typedef HlsProgress = ({int done, int count, int bytes, int estimate, String signature});
+typedef HlsProgress = ({int done, int count, int bytes, int estimate, String signature, int? rate});
 
 String hlsDigest(String value) => sha256.convert(utf8.encode(value)).toString();
 
@@ -100,7 +135,9 @@ class HlsSession {
   final Map<String, String> _sessionHeaders;
   final int bytesPerSecond;
   final Future<bool> Function()? allowNetwork;
-  final _keys = <Uri, Uint8List>{};
+  final _keys = <Uri, Future<Uint8List>>{};
+  final _clock = Stopwatch()..start();
+  int _nextMicros = 0;
   final _route = VpnRoute.generation;
 
   void check() {
@@ -130,16 +167,15 @@ class HlsSession {
       );
       final body = response.data!;
       final bytes = BytesBuilder(copy: false);
-      final watch = Stopwatch()..start();
       await for (final chunk in body.stream.timeout(const Duration(seconds: 25))) {
         check();
         if (bytes.length + chunk.length > limit) throw HlsFailure.playlist;
         bytes.add(chunk);
         if (bytesPerSecond > 0) {
-          final delay = bytes.length * 1000 ~/ bytesPerSecond - watch.elapsedMilliseconds;
-          if (delay > 0) {
-            await Future.any([Future<void>.delayed(Duration(milliseconds: delay)), cancel.whenCancel]);
-          }
+          // Reserve time on one clock shared by every parallel response.
+          final now = _clock.elapsedMicroseconds;
+          _nextMicros = max(_nextMicros, now) + (chunk.length * 1000000 / bytesPerSecond).ceil();
+          await Future.any([Future<void>.delayed(Duration(microseconds: _nextMicros - now)), cancel.whenCancel]);
         }
       }
       check();
@@ -147,6 +183,9 @@ class HlsSession {
       return bytes.takeBytes();
     } on DioException catch (e) {
       check();
+      if (e.response?.statusCode == 429 || e.response?.headers.value('retry-after') != null) {
+        throw HlsFailure.busy;
+      }
       if (const {401, 403, 404, 410}.contains(e.response?.statusCode)) throw HlsFailure.expired;
       throw HlsFailure.network;
     } on TimeoutException {
@@ -263,7 +302,14 @@ class HlsSession {
     final part = p.parts[index];
     var bytes = await _read(part.url);
     if (part.key case final key?) {
-      final secret = _keys[key] ??= await _read(key, limit: 16);
+      final pendingKey = _keys.putIfAbsent(key, () => _read(key, limit: 16));
+      final Uint8List secret;
+      try {
+        secret = await pendingKey;
+      } catch (_) {
+        if (identical(_keys[key], pendingKey)) _keys.remove(key);
+        rethrow;
+      }
       if (secret.length != 16 || bytes.length % 16 != 0) throw HlsFailure.encryption;
       final hex = (part.iv?.substring(2) ?? (p.sequence + index).toRadixString(16)).padLeft(32, '0');
       final iv = Uint8List.fromList([
@@ -319,7 +365,7 @@ class HlsSession {
     _client.close(force: true);
     _sessionHeaders.clear();
     for (final key in _keys.values) {
-      key.fillRange(0, key.length, 0);
+      key.then((data) => data.fillRange(0, data.length, 0)).ignore();
     }
     _keys.clear();
   }
@@ -401,6 +447,20 @@ void checkHlsDuration(double? seconds, int durationMs) {
   }
 }
 
+// Only interrupted windows need extra files. Bind each saved segment to
+// its exact playlist and position, including when signed queries rotate.
+File hlsSlot(File partial, int index) => File('${partial.path}.${index % 8}.downloading');
+
+Future<Uint8List?> _savedPart(File slot, String identity) async {
+  if (await FileSystemEntity.type(slot.path, followLinks: false) != FileSystemEntityType.file) return null;
+  final size = await slot.length();
+  if (size < 65 || size > 16 * 1024 * 1024 + 64) return null;
+  final raw = await slot.readAsBytes();
+  final data = Uint8List.sublistView(raw, 64);
+  final expected = hlsDigest('$identity:${sha256.convert(data)}');
+  return String.fromCharCodes(raw.take(64)) == expected ? data : null;
+}
+
 // A flushed checkpoint is the only committed prefix. On process death
 // truncate any uncommitted tail before appending the next complete segment.
 Future<void> transferHls({
@@ -412,6 +472,7 @@ Future<void> transferHls({
   required String? signature,
   required Future<int?> Function() free,
   required Future<void> Function(HlsProgress) checkpoint,
+  HlsSpeed mode = HlsSpeed.balanced,
 }) async {
   session.check();
   if (done < 0 ||
@@ -430,15 +491,56 @@ Future<void> transferHls({
 
   await space();
   final out = await partial.open(mode: FileMode.append);
+  final window = HlsWindow(mode);
+  final watch = Stopwatch()..start();
+  var measuredBytes = 0, samples = 0, next = done;
+  var stopped = false;
+  final pending = <int, Future<({Uint8List? data, Object? error})>>{};
+  String identity(int i) => '${media.signature}:$i';
+
+  Future<({Uint8List? data, Object? error})> fetch(int i) async {
+    try {
+      // At most eight requests could have been ahead of this checkpoint.
+      final cached = i - done < 8 ? await _savedPart(hlsSlot(partial, i), identity(i)) : null;
+      if (cached != null) return (data: cached, error: null);
+      for (var attempt = 0; ; attempt++) {
+        session.check();
+        final timer = Stopwatch()..start();
+        try {
+          final data = await session.segment(media, i);
+          window.observe(timer.elapsedMilliseconds);
+          measuredBytes += data.length;
+          samples++;
+          return (data: data, error: null);
+        } on HlsFailure catch (e) {
+          if (e == HlsFailure.corrupt) throw HlsFailure.segment;
+          if (e != HlsFailure.network || attempt != 0 || stopped) rethrow;
+          window.observe(timer.elapsedMilliseconds, failed: true);
+          await Future.any([Future<void>.delayed(const Duration(milliseconds: 500)), session.cancel.whenCancel]);
+          if (stopped) rethrow;
+        }
+      }
+    } catch (e) {
+      stopped = true;
+      return (data: null, error: e);
+    }
+  }
+
   try {
     if (await out.length() < bytes) throw HlsFailure.corrupt;
     await out.truncate(bytes);
     await out.setPosition(bytes);
     if (done == 0 && media.init != null) await out.writeFrom(await session.initBytes(media));
     for (var i = done; i < media.parts.length; i++) {
-      final data = await session.segment(media, i);
       session.check();
-      await out.writeFrom(data);
+      while (!stopped && next < media.parts.length && pending.length < window.size) {
+        final index = next++;
+        pending[index] = fetch(index);
+      }
+      final result = await pending[i]!;
+      if (result.error case final error?) throw error;
+      session.check();
+      await out.writeFrom(result.data!);
       await out.flush();
       bytes = await out.position();
       elapsed += media.parts[i].ms;
@@ -449,10 +551,29 @@ Future<void> transferHls({
         bytes: bytes,
         estimate: media.estimate(bytes, elapsed),
         signature: media.signature,
+        rate: samples >= 2 && watch.elapsedMilliseconds >= 1500
+            ? (measuredBytes * 1000 / watch.elapsedMilliseconds).round()
+            : null,
       ));
+      pending.remove(i);
       if (i == done || i % 8 == 0 || i + 1 == media.parts.length) await space();
     }
   } finally {
-    await out.close();
+    stopped = true;
+    try {
+      // Drain before the queue can rotate credentials, resume or delete.
+      final results = await Future.wait(pending.values);
+      for (final (offset, index) in pending.keys.indexed) {
+        final data = results[offset].data;
+        if (data == null) continue;
+        final slot = hlsSlot(partial, index);
+        if (await FileSystemEntity.isLink(slot.path)) throw HlsFailure.storage;
+        final digest = hlsDigest('${identity(index)}:${sha256.convert(data)}');
+        await slot.writeAsBytes(digest.codeUnits, flush: true);
+        await slot.writeAsBytes(data, mode: FileMode.append, flush: true);
+      }
+    } finally {
+      await out.close();
+    }
   }
 }

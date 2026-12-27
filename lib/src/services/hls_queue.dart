@@ -129,6 +129,20 @@ class HlsMedia {
   }
 }
 
+String hlsProgressText(DownloadTask task, bool id) {
+  final parts = '${task.hls!['done']}/${task.hls!['count']} ${id ? "potongan" : "segments"}';
+  final text = '$parts · ${task.hlsPercent}%';
+  if (task.status != DownloadStatus.downloading) return text;
+  if (task.hlsPercent == 100) return '$text · ${id ? "Memeriksa audio" : "Checking audio"}';
+  final rate = task.bytesPerSecond ?? 0;
+  if (rate <= 0) return '$text · ${id ? "Menghitung kecepatan…" : "Calculating speed…"}';
+  final speed = '${id ? "Kecepatan" : "Speed"}: ${formatBytes(rate)}/s';
+  final left = (task.totalBytes ?? 0) - task.downloadedBytes;
+  if (left <= 0) return '$text · $speed';
+  final time = formatDuration(Duration(seconds: (left / rate).ceil()));
+  return '$text · $speed · ${id ? "Perkiraan sisa waktu" : "Estimated time left"}: $time';
+}
+
 /// One HLS worker shares the existing queue and its pause/delete barriers.
 /// Direct files retain their independent concurrency policy.
 class HlsQueue {
@@ -145,6 +159,11 @@ class HlsQueue {
   StreamSubscription<ConnectivityResult>? _network;
   bool wifiOnly = false, night = false, _wifi = false;
   int speed = 0;
+  HlsSpeed get mode {
+    final value = StorageService.getString('hls_parallelism');
+    return HlsSpeed.values.where((m) => m.name == value).firstOrNull ?? HlsSpeed.balanced;
+  }
+
   bool get _scheduled => !night || DateTime.now().hour < 6;
   bool get ready => _sources != null && _running == null && _scheduled && (!wifiOnly || _wifi);
   Future<bool> canProbe() async {
@@ -185,10 +204,11 @@ class HlsQueue {
     unawaited(refresh());
   }
 
-  Future<void> settings(bool wifi, bool overnight, int limit) async {
+  Future<void> settings(bool wifi, bool overnight, int limit, HlsSpeed selection) async {
     wifiOnly = wifi;
     night = overnight;
     speed = limit;
+    await StorageService.setString('hls_parallelism', selection.name);
     await StorageService.setBool('hls_wifi', wifiOnly);
     await StorageService.setBool('hls_night', night);
     await StorageService.setInt('hls_speed', speed);
@@ -248,8 +268,13 @@ class HlsQueue {
   Future<void> clean(DownloadTask task) async {
     _offers.remove(task.id);
     final file = await _destination(task);
-    for (final suffix in ['.hls.downloading', '.mux.downloading', '.vtt.downloading']) {
-      final temp = File('${file.path}$suffix');
+    final partial = File('${file.path}.hls.downloading');
+    for (final temp in [
+      partial,
+      File('${file.path}.mux.downloading'),
+      File('${file.path}.vtt.downloading'),
+      for (var i = 0; i < 8; i++) hlsSlot(partial, i),
+    ]) {
       if (await temp.exists()) await temp.delete();
     }
   }
@@ -378,7 +403,8 @@ class HlsQueue {
     try {
       await downloadTools.invokeMethod<void>('hlsProgress', {
         'id': _notification,
-        'percent': (task.progress * 100).floor(),
+        'percent': task.hlsPercent,
+        'progress': hlsProgressText(task, id),
         'indonesian': id,
       });
     } catch (_) {
@@ -387,6 +413,8 @@ class HlsQueue {
   }
 
   Future<void> start(DownloadTask task) async {
+    final selection = mode;
+    final limit = speed;
     _running = task.id;
     _notification = DateTime.now().microsecondsSinceEpoch.toString();
     final token = queue._cancelTokens[task.id] = CancelToken();
@@ -442,7 +470,7 @@ class HlsQueue {
         check();
         offer ??= await _resolve(task);
         check();
-        final client = offer.session(token, speed: speed, allowNetwork: canProbe);
+        final client = offer.session(token, speed: limit, allowNetwork: canProbe);
         try {
           final media = (await client.load(rate: task.hls!['rate'])).single;
           if (media.signature != task.hls!['signature']) {
@@ -458,6 +486,7 @@ class HlsQueue {
           }
           await transferHls(
             session: client,
+            mode: selection,
             media: media,
             partial: part,
             done: task.hls!['done'],
@@ -468,13 +497,14 @@ class HlsQueue {
               check();
               task = task.copyWith(
                 downloadedBytes: p.bytes,
+                bytesPerSecond: p.rate,
                 totalBytes: p.estimate,
                 hls: {...task.hls!, 'done': p.done},
               );
               queue._updateTask(task);
               await queue._saveTasks(requireSuccess: true);
               check();
-              final next = (task.progress * 100).floor();
+              final next = task.hlsPercent;
               if (next != percent) {
                 percent = next;
                 await _notify(task);

@@ -50,6 +50,9 @@ final segment = Uint8List(376)
 
 class Fixture implements HttpClientAdapter {
   final requests = <RequestOptions>[];
+  final finished = <String>[];
+  int active = 0, peak = 0;
+  int Function(String)? delay;
   final files = <String, Object>{
     '/main.m3u8': vod,
     '/low.m3u8': vod,
@@ -66,6 +69,16 @@ class Fixture implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     requests.add(options);
+    final path = options.uri.path;
+    if (path.endsWith('.ts')) {
+      active++;
+      if (active > peak) peak = active;
+      if (delay != null) {
+        await Future.any([Future<void>.delayed(Duration(milliseconds: delay!(path))), ?cancelFuture]);
+      }
+      active--;
+      finished.add(path);
+    }
     final value = files[options.uri.path];
     if (value is int) return ResponseBody.fromString('do not log this', value);
     if (value is String) return ResponseBody.fromString(value, 200);
@@ -103,16 +116,18 @@ void main() {
   late HlsSession client;
   late DownloadService queue;
   final saved = <HlsProgress>[];
-  HlsSession open({Future<bool> Function()? allowNetwork}) => HlsSession(
+  HlsSession open({Future<bool> Function()? allowNetwork, int limit = 0}) => HlsSession(
     UnifiedSourceKind.japaneseAsmr,
     Uri.parse('https://v.weeab0o.xyz/main.m3u8?token=temporary'),
     const {'Referer': 'https://japaneseasmr.com/123456/?secret=1', 'Cookie': 'session=temporary'},
     CancelToken(),
     client: Dio()..httpClientAdapter = network,
     allowNetwork: allowNetwork,
+    bytesPerSecond: limit,
   );
-  Future<void> run(HlsPlaylist media, {int free = 1 << 32, bool pause = false}) => transferHls(
+  Future<void> run(HlsPlaylist media, {int free = 1 << 32, bool pause = false, HlsSpeed? mode}) => transferHls(
     session: client,
+    mode: mode ?? queue.hls.mode,
     media: media,
     partial: partial,
     done: saved.lastOrNull?.done ?? 0,
@@ -124,6 +139,16 @@ void main() {
       if (pause) client.cancel.cancel();
     },
   );
+  Future<HlsPlaylist> fixture(int count) async {
+    final lines = ['#EXTM3U'];
+    for (var i = 0; i < count; i++) {
+      lines.addAll(['#EXTINF:2,', '$i.ts?ticket=old']);
+      network.files['/$i.ts'] = Uint8List.fromList(segment)..[12] = i;
+    }
+    network.files['/main.m3u8'] = [...lines, '#EXT-X-ENDLIST'].join('\n');
+    return (await client.load()).single;
+  }
+
   setUpAll(() async {
     root = await Directory.systemTemp.createTemp('hls-tests');
     Hive.init(root.path);
@@ -153,7 +178,7 @@ void main() {
   test('VOD uses scoped headers, sequential writes, segment counts and measured estimates', () async {
     final media = (await client.load()).single;
     await run(media);
-    expect(network.requests.map((r) => r.uri.path), ['/main.m3u8', '/one.ts', '/two.ts']);
+    expect(network.requests.map((r) => r.uri.path), unorderedEquals(['/main.m3u8', '/one.ts', '/two.ts']));
     for (final request in network.requests) {
       expect(request.headers['Referer'], japaneseRef.detailUrl);
       expect(request.headers['Cookie'], 'session=temporary');
@@ -164,6 +189,215 @@ void main() {
     expect(saved.last.estimate, 752);
     expect(await partial.readAsBytes(), [...segment, ...segment]);
   });
+
+  test('same delayed segments finish faster in parallel and are written in playlist order', () async {
+    final media = await fixture(12);
+    network.delay = (path) => path == '/0.ts' ? 220 : 100;
+    final sequential = Stopwatch()..start();
+    final expected = <int>[];
+    for (var i = 0; i < media.parts.length; i++) {
+      expected.addAll(await client.segment(media, i));
+    }
+    sequential.stop();
+    network.finished.clear();
+    final parallel = Stopwatch()..start();
+    await run(media);
+    parallel.stop();
+    debugPrint(
+      'HLS fixture 12: sequential=${sequential.elapsedMilliseconds}ms '
+      'balanced=${parallel.elapsedMilliseconds}ms peak=${network.peak}',
+    );
+    expect(network.peak, 4);
+    expect(network.finished.first, isNot('/0.ts'));
+    expect(parallel.elapsed, lessThan(sequential.elapsed));
+    expect(await partial.readAsBytes(), expected);
+  });
+
+  for (final mode in HlsSpeed.values) {
+    test('stored ${mode.name} applies at start; changing settings does not resize a running transfer', () async {
+      expect(queue.hls.mode, HlsSpeed.balanced);
+      await queue.hls.settings(false, false, 0, mode);
+      expect(StorageService.getString('hls_parallelism'), mode.name);
+      final media = await fixture(8);
+      network.delay = (_) => 50;
+      final started = run(media);
+      final replacement = mode == HlsSpeed.fast ? HlsSpeed.stable : HlsSpeed.fast;
+      await queue.hls.settings(false, false, 0, replacement);
+      await started;
+      expect(network.peak, mode.initial);
+      expect(queue.hls.mode, replacement);
+      saved.clear();
+      network.peak = 0;
+      await run(media);
+      expect(network.peak, replacement.initial);
+    });
+  }
+  test('automatic backs off on stalls and retries, then recovers within 2–8', () {
+    final window = HlsWindow(HlsSpeed.automatic);
+    for (var i = 0; i < 100; i++) {
+      window.observe(100);
+    }
+    expect(window.size, 8);
+    window.observe(1400);
+    expect(window.size, 4);
+    window.observe(5, failed: true);
+    window.observe(5, failed: true);
+    expect(window.size, 2);
+    for (var i = 0; i < 4; i++) {
+      window.observe(100);
+    }
+    expect(window.size, 3);
+  });
+  test('speed limit is shared across parallel segments', () async {
+    final media = await fixture(4);
+    client.close();
+    client = open(limit: segment.length * 2);
+    final clock = Stopwatch()..start();
+    await run(media);
+    expect(clock.elapsedMilliseconds, greaterThanOrEqualTo(1950));
+    expect(saved.first.rate, isNull);
+    expect(saved.last.rate, greaterThan(0));
+    expect(saved.last.rate, lessThanOrEqualTo(segment.length * 2 + 2));
+  });
+  test('speed, honest ETA and one percentage for 12/460', () async {
+    final base = (await japanese()).task(await fixture(2), false);
+    final task = base.copyWith(
+      status: DownloadStatus.downloading,
+      downloadedBytes: 1024,
+      totalBytes: 8192,
+      hls: {...base.hls!, 'done': 12, 'count': 460},
+    );
+    expect(hlsProgressText(task, true), '12/460 potongan · 2% · Menghitung kecepatan…');
+    expect(hlsProgressText(task, false), isNot(contains('time left')));
+    final measured = task.copyWith(bytesPerSecond: 1024);
+    expect(hlsProgressText(measured, true), contains('Kecepatan: 1.0 KB/s · Perkiraan sisa waktu: 00:07'));
+    expect(hlsProgressText(measured, false), contains('Speed: 1.0 KB/s · Estimated time left: 00:07'));
+    expect(measured.copyWith(status: DownloadStatus.paused).bytesPerSecond, isNull);
+    expect(DownloadTask.fromJson(measured.toJson()).bytesPerSecond, isNull);
+  });
+
+  for (final status in [403, 429, 503, 200]) {
+    test('parallel gap $status preserves successes beyond the gap and limits retries', () async {
+      final media = await fixture(8);
+      network.delay = (path) => path == '/0.ts' ? 90 : 15;
+      final good = network.files['/0.ts']!;
+      network.files['/0.ts'] = status == 200 ? 'broken media' : status;
+      await expectLater(
+        run(media),
+        throwsA(switch (status) {
+          403 => HlsFailure.expired,
+          429 => HlsFailure.busy,
+          200 => HlsFailure.segment,
+          _ => HlsFailure.network,
+        }),
+      );
+      expect(network.requests.where((r) => r.uri.path == '/0.ts'), hasLength(status == 503 ? 2 : 1));
+      expect(network.active, 0);
+      expect(network.requests.where((r) => r.uri.path == '/4.ts'), isEmpty);
+      expect(saved, isEmpty);
+      client.close();
+      client = open();
+      network.files['/0.ts'] = good;
+      network.files['/main.m3u8'] = network.files['/main.m3u8'].toString().replaceAll('old', 'fresh');
+      await run((await client.load()).single);
+      for (var i = 1; i < 8; i++) {
+        expect(network.requests.where((r) => r.uri.path == '/$i.ts'), hasLength(1));
+      }
+      final data = await partial.readAsBytes();
+      expect([for (var i = 0; i < 8; i++) data[i * segment.length + 12]], List.generate(8, (i) => i));
+    });
+  }
+  for (final revoke in [false, true]) {
+    test(
+      'in-flight ${revoke ? "VPN revocation" : "cancel"} drains the parallel window without refilling',
+      () async {
+        final media = await fixture(12);
+        network.delay = (_) {
+          if (network.active == 4) {
+            if (revoke) {
+              VpnRoute.close();
+              VpnRoute.blocked = false;
+            } else {
+              client.cancel.cancel();
+            }
+          }
+          return 80;
+        };
+        await expectLater(run(media), throwsA(HlsFailure.route));
+        expect(network.peak, 4);
+        expect(network.active, 0);
+        expect(network.finished, hasLength(4));
+        expect(saved, isEmpty);
+        expect(await partial.length(), 0);
+      },
+    );
+  }
+  test('one transient failure retries the missing position only', () async {
+    final media = await fixture(6);
+    var attempts = 0;
+    final good = network.files['/1.ts']!;
+    network.delay = (path) {
+      if (path == '/1.ts') network.files[path] = ++attempts == 1 ? 503 : good;
+      return 30;
+    };
+    await run(media);
+    expect(attempts, 2);
+    expect(network.finished, hasLength(7));
+    expect(saved.last.done, 6);
+  });
+
+  test('invalid prefetched bytes are discarded after pause, valid siblings are reused', () async {
+    final media = await fixture(5);
+    network.delay = (path) => path == '/0.ts' ? 110 : 10;
+    await expectLater(run(media, pause: true), throwsA(HlsFailure.route));
+    await hlsSlot(partial, 1).writeAsBytes(Uint8List(64 + segment.length));
+    client.close();
+    client = open();
+    await run(media);
+    expect(network.requests.where((r) => r.uri.path == '/1.ts'), hasLength(2));
+    expect(network.requests.where((r) => r.uri.path == '/2.ts'), hasLength(1));
+    expect(await partial.length(), segment.length * 5);
+  });
+  for (final id in [true, false]) {
+    testWidgets('speed choices ${id ? "ID" : "EN"} expose labels at large text size', (tester) async {
+      var choice = HlsSpeed.balanced;
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: Locale(id ? 'id' : 'en'),
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: Scaffold(
+            body: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+              child: SingleChildScrollView(
+                child: SizedBox(
+                  width: 300,
+                  child: StatefulBuilder(
+                    builder: (_, update) =>
+                        HlsSpeedOptions(value: choice, onChanged: (v) => update(() => choice = v)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text(id ? 'Kecepatan unduhan HLS' : 'HLS download speed'), findsOneWidget);
+      expect(find.textContaining(id ? 'dilanjutkan' : 'resumes'), findsOneWidget);
+      final labels = id
+          ? ['Stabil', 'Seimbang', 'Cepat', 'Otomatis']
+          : ['Stable', 'Balanced', 'Fast', 'Automatic'];
+      for (final mode in HlsSpeed.values) {
+        final label = find.text(labels[mode.index]);
+        await tester.ensureVisible(label);
+        await tester.pumpAndSettle();
+        await tester.tap(label);
+        await tester.pumpAndSettle();
+        expect(choice, mode);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   test('multibitrate only offers working variants and follows a subtitle playlist', () async {
     network.files['/main.m3u8'] = master;
@@ -263,14 +497,15 @@ void main() {
   test('Wi-Fi loss prevents the next segment and preserves the last checkpoint', () async {
     client.close();
     client = open(allowNetwork: () async => saved.isEmpty);
-    final media = (await client.load()).single;
+    final media = await fixture(6);
+    network.delay = (_) => 30;
     await expectLater(run(media), throwsA(HlsFailure.wifi));
-    expect(saved.single.done, 1);
-    expect(network.requests.last.uri.path, '/one.ts');
+    expect(saved.last.done, 4);
+    expect(network.requests.where((r) => r.uri.path == '/4.ts'), isEmpty);
     client.close();
     client = open(allowNetwork: () async => true);
     await run(media);
-    expect(network.requests.where((r) => r.uri.path == '/one.ts'), hasLength(1));
+    expect(network.requests.where((r) => r.uri.path == '/0.ts'), hasLength(1));
   });
   test('process restart restores segment counts; cancel deletes only temporary files', () async {
     final task = (await japanese()).task((await client.load()).single, false);
@@ -284,6 +519,7 @@ void main() {
     final temp = File('$path.hls.downloading');
     await temp.create(recursive: true);
     await temp.writeAsBytes(segment);
+    final ahead = await hlsSlot(temp, 3).writeAsBytes(segment);
     final keep = await File('$path.txt').writeAsString('keep');
     await queue.initialize();
     final restored = queue.tasks.singleWhere((t) => t.isHls);
@@ -292,6 +528,7 @@ void main() {
     await queue.pauseTask(task.id);
     await queue.hls.cancel(task);
     expect(await temp.exists(), isFalse);
+    expect(await ahead.exists(), isFalse);
     expect(await keep.readAsString(), 'keep');
   });
   test('a repair cannot overwrite an intervening edit; cancellation restores the old record', () async {

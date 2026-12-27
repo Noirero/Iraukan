@@ -55,7 +55,7 @@ public final class DownloadTools {
                         break;
                     case "hlsProgress":
                         HlsDownloadService.progress(app, call.argument("id"), call.argument("percent"),
-                                call.argument("indonesian"));
+                                call.argument("indonesian"), call.argument("progress"));
                         result.success(null);
                         break;
                     case "hlsStop":

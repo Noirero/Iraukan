@@ -17,6 +17,7 @@ import 'hls_transfer.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_icon_utils.dart';
 import '../utils/source_request_headers.dart';
+import '../utils/string_utils.dart' show formatBytes, formatDuration;
 import 'audio_file_url_resolver.dart';
 import 'browser_transfer.dart';
 import 'kikoflu_notification_service.dart';

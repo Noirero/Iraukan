@@ -29,6 +29,8 @@ class DownloadTask extends Equatable {
   // playlist, request headers and key material live in a transfer session.
   final Map<String, dynamic>? hls;
   bool get isHls => hls != null;
+  int get hlsPercent => status == DownloadStatus.completed
+      ? 100 : (hls!['done'] as int) * 100 ~/ (hls!['count'] as int);
   final int? totalBytes;
   final int downloadedBytes;
   final int? bytesPerSecond; // Current transfer only. Never restore a stale rate.

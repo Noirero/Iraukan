@@ -857,7 +857,7 @@ class _UnifiedResourceFilesState extends ConsumerState<UnifiedResourceFiles> {
         return Text(missing);
       case DownloadStatus.downloading:
         final percent = (task!.totalBytes ?? 0) > 0
-            ? '${(task.progress.clamp(0, 1) * 100).round()}%'
+            ? '${task.isHls ? task.hlsPercent : (task.progress.clamp(0, 1) * 100).round()}%'
             : '${task.downloadedBytes} B';
         return Text('${s.downloadStatusDownloading} · $percent');
       case DownloadStatus.pending:
