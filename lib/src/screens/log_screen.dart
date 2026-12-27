@@ -82,7 +82,7 @@ class _LogScreenState extends State<LogScreen> {
       case LogLevel.info:
         return Theme.of(context).colorScheme.primary;
       case LogLevel.warning:
-        return Colors.orange;
+        return Theme.of(context).colorScheme.tertiary;
       case LogLevel.error:
         return Theme.of(context).colorScheme.error;
     }
@@ -185,6 +185,7 @@ class _LogScreenState extends State<LogScreen> {
             : Text(l10n.logTitle),
         actions: [
           IconButton(
+            tooltip: _isSearching ? l10n.close : l10n.logSearchHint,
             icon: Icon(_isSearching ? Icons.close : Icons.search),
             onPressed: () {
               setState(() {
@@ -199,7 +200,10 @@ class _LogScreenState extends State<LogScreen> {
               });
             },
           ),
-          PopupMenuButton<LogLevel?>(
+          // A null popup result means dismissal. Wrap the nullable level so
+          // selecting All is distinct from closing the menu.
+          PopupMenuButton<({LogLevel? level})>(
+            tooltip: Localizations.localeOf(context).languageCode == 'id' ? 'Filter log' : 'Filter logs',
             icon: Icon(
               Icons.filter_list,
               color: _filterLevel != null
@@ -207,28 +211,28 @@ class _LogScreenState extends State<LogScreen> {
                   : null,
             ),
             onSelected: (level) {
-              _filterLevel = level;
+              _filterLevel = level.level;
               _updateFilteredLogs();
             },
             itemBuilder: (context) => [
               PopupMenuItem(
-                value: null,
+                value: (level: null),
                 child: Text(l10n.logFilterAll),
               ),
               const PopupMenuItem(
-                value: LogLevel.debug,
+                value: (level: LogLevel.debug),
                 child: Text('Debug'),
               ),
               const PopupMenuItem(
-                value: LogLevel.info,
+                value: (level: LogLevel.info),
                 child: Text('Info'),
               ),
               const PopupMenuItem(
-                value: LogLevel.warning,
+                value: (level: LogLevel.warning),
                 child: Text('Warning'),
               ),
               const PopupMenuItem(
-                value: LogLevel.error,
+                value: (level: LogLevel.error),
                 child: Text('Error'),
               ),
             ],
@@ -273,13 +277,14 @@ class _LogScreenState extends State<LogScreen> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
             color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            child: Row(
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Text(
                   l10n.logCount(_filteredLogs.length),
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
-                const Spacer(),
                 InkWell(
                   onTap: () {
                     setState(() {

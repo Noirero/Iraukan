@@ -12,7 +12,8 @@ class TranslationGlossaryScreen extends ConsumerWidget {
     final glossary = ref.watch(translationGlossaryProvider);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Glossary AI Translate')),
+      appBar: AppBar(title: Text(Localizations.localeOf(context).languageCode == 'id'
+          ? 'Glossary Terjemahan' : 'Translation Glossary')),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _addEntry(context, ref),
         icon: const Icon(Icons.add),

@@ -4,7 +4,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../services/ai_transcription_service.dart';
 import '../services/kikoflu_feature_settings.dart';
-import '../services/subtitle_language_settings.dart';
 
 class AiFeaturesScreen extends StatefulWidget {
   const AiFeaturesScreen({super.key});
@@ -15,7 +14,6 @@ class AiFeaturesScreen extends StatefulWidget {
 
 class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
   final _settings = KikoFluFeatureSettings.instance;
-  final _languages = SubtitleLanguageSettings.instance;
   final _service = AiTranscriptionService.instance;
 
   bool _checking = true;
@@ -37,7 +35,7 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
     final config = _config;
     final installed = await _service.isModelConfigInstalled(config);
     final size = await _service.modelConfigSize(config);
-    if (!mounted) return;
+    if (!mounted || config.id != _config.id) return;
     setState(() {
       _installed = installed;
       _installedSize = size;
@@ -139,50 +137,19 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
     }
   }
 
-  List<DropdownMenuItem<String>> _languageItems({
-    required String current,
-    required bool includeAuto,
-  }) {
-    final items = <DropdownMenuItem<String>>[];
-    if (includeAuto) {
-      items.add(
-        const DropdownMenuItem(
-          value: 'auto',
-          child: Text('Auto Detect'),
-        ),
-      );
-    }
-    for (final language in SubtitleLanguageSettings.commonLanguages) {
-      items.add(
-        DropdownMenuItem(
-          value: language.code,
-          child: Text(language.label),
-        ),
-      );
-    }
-    final known = current == 'auto' ||
-        SubtitleLanguageSettings.commonLanguages
-            .any((language) => language.code == current);
-    if (!known) {
-      items.add(
-        DropdownMenuItem(
-          value: current,
-          child: Text('Custom · $current'),
-        ),
-      );
-    }
-    return items;
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final config = _config;
-    final sourceLanguage = _languages.sourceLanguage;
-    final targetLanguage = _languages.targetLanguage;
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    String t(String indonesian, String english) => id ? indonesian : english;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Fitur AI')),
+      appBar: AppBar(
+        title: Text(
+          t('Transkripsi Lokal (Whisper)', 'Local Transcription (Whisper)'),
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -199,21 +166,23 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          'Fitur AI',
+                        const Text(
+                          'Whisper',
                           style: TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
-                        SizedBox(height: 6),
+                        const SizedBox(height: 6),
                         Text(
-                          'Transkripsi lokal dan pembuatan subtitle bertimestamp. '
-                          'Model tidak ditanam di APK dan hanya aktif setelah diunduh.',
+                          t(
+                            'Unduh model untuk membuat subtitle di perangkat. Atur bahasa di Bahasa & Terjemahan Online.',
+                            'Download a model to create subtitles on this device. Set languages in Online Language & Translation.',
+                          ),
                         ),
                       ],
                     ),
@@ -229,14 +198,19 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'AI Model',
-                    style: TextStyle(fontWeight: FontWeight.w700),
+                  Text(
+                    t('Model transkripsi', 'Transcription model'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
                     initialValue: config.id,
                     isExpanded: true,
+                    itemHeight: null,
+                    selectedItemBuilder: (_) => [
+                      for (final item in localAiModelConfigs)
+                        Text(item.displayName, overflow: TextOverflow.ellipsis),
+                    ],
                     decoration: const InputDecoration(
                       border: OutlineInputBorder(),
                     ),
@@ -278,13 +252,13 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Row(
+                  Wrap(
+                    spacing: 8,
                     children: [
-                      Icon(Icons.table_chart_outlined, size: 20),
-                      SizedBox(width: 8),
+                      const Icon(Icons.table_chart_outlined, size: 20),
                       Text(
-                        'Model Comparison',
-                        style: TextStyle(fontWeight: FontWeight.w700),
+                        t('Perbandingan model', 'Model comparison'),
+                        style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                     ],
                   ),
@@ -328,9 +302,7 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                               ),
                               DataCell(Text(item.sizeLabel)),
                               DataCell(
-                                Text(
-                                  List.filled(item.speedRating, '⚡').join(),
-                                ),
+                                Text(List.filled(item.speedRating, '⚡').join()),
                               ),
                               DataCell(Text(item.minRam)),
                             ],
@@ -350,12 +322,12 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                 children: [
                   _infoRow(
                     Icons.inventory_2_outlined,
-                    'Fitur AI',
+                    t('Status', 'Status'),
                     _checking
-                        ? 'Memeriksa…'
+                        ? t('Memeriksa…', 'Checking…')
                         : _installed
-                            ? 'Model terpasang'
-                            : 'Paket AI belum terinstal',
+                        ? t('Model terpasang', 'Installed')
+                        : t('Model belum terpasang', 'Not installed'),
                   ),
                   _infoRow(
                     Icons.model_training_outlined,
@@ -363,8 +335,8 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                     config.recommended
                         ? '${config.displayName} (Recommended)'
                         : config.badge == null
-                            ? config.displayName
-                            : '${config.displayName} · ${config.badge}',
+                        ? config.displayName
+                        : '${config.displayName} · ${config.badge}',
                   ),
                   if (_installedSize != null)
                     _infoRow(
@@ -375,14 +347,16 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                   const Divider(height: 24),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Gunakan Whisper Lokal'),
+                    title: Text(
+                      t('Gunakan Whisper lokal', 'Use local Whisper'),
+                    ),
                     subtitle: Text(
                       _installed
                           ? 'Suara → teks diproses di perangkat tanpa biaya server.'
                           : 'Unduh atau import model terlebih dahulu.',
                     ),
                     value: _settings.aiTranscriptionEnabled && _installed,
-                    onChanged: _installed
+                    onChanged: _installed && !_checking
                         ? (value) async {
                             await _settings.setAiTranscriptionEnabled(value);
                             if (mounted) setState(() {});
@@ -391,7 +365,12 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                   ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Otomatis buat subtitle jika tidak ada'),
+                    title: Text(
+                      t(
+                        'Otomatis buat subtitle jika tidak ada',
+                        'Generate missing subtitles',
+                      ),
+                    ),
                     subtitle: const Text(
                       'Subtitle sumber/lokal/cache tetap diprioritaskan. '
                       'Whisper hanya dipakai ketika tidak ada subtitle.',
@@ -405,43 +384,40 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                   const SizedBox(height: 12),
                   if (_progress != null && _busy)
                     LinearProgressIndicator(value: _progress),
-                  if (_progress != null && _busy)
-                    const SizedBox(height: 12),
+                  if (_progress != null && _busy) const SizedBox(height: 12),
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton.icon(
-                      onPressed: _busy
+                      onPressed: _busy || _checking
                           ? null
                           : _installed
-                              ? _deleteModel
-                              : _downloadModel,
+                          ? _deleteModel
+                          : _downloadModel,
                       icon: Icon(
                         _installed
                             ? Icons.delete_outline
                             : Icons.download_rounded,
                       ),
                       label: Text(
-                        _installed ? 'Hapus Model' : 'Unduh Model',
+                        _installed
+                            ? t('Hapus model', 'Delete model')
+                            : t('Unduh model', 'Download model'),
                       ),
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 8,
                     children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _busy ? null : _openBrowser,
-                          icon: const Icon(Icons.open_in_browser),
-                          label: const Text('Via Browser'),
-                        ),
+                      OutlinedButton.icon(
+                        onPressed: _busy ? null : _openBrowser,
+                        icon: const Icon(Icons.open_in_browser),
+                        label: Text(t('Lewat browser', 'Open in browser')),
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _busy ? null : _importModel,
-                          icon: const Icon(Icons.file_open_outlined),
-                          label: const Text('Import File'),
-                        ),
+                      OutlinedButton.icon(
+                        onPressed: _busy ? null : _importModel,
+                        icon: const Icon(Icons.file_open_outlined),
+                        label: Text(t('Impor berkas', 'Import file')),
                       ),
                     ],
                   ),
@@ -456,69 +432,12 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Bahasa subtitle',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: sourceLanguage,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Bahasa audio / sumber',
-                      border: OutlineInputBorder(),
-                    ),
-                    items: _languageItems(
-                      current: sourceLanguage,
-                      includeAuto: true,
-                    ),
-                    onChanged: (value) async {
-                      if (value == null) return;
-                      await _languages.setSourceLanguage(value);
-                      if (mounted) setState(() {});
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: targetLanguage,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Terjemahkan ke',
-                      border: OutlineInputBorder(),
-                    ),
-                    items: _languageItems(
-                      current: targetLanguage,
-                      includeAuto: false,
-                    ),
-                    onChanged: (value) async {
-                      if (value == null) return;
-                      await _languages.setTargetLanguage(value);
-                      if (mounted) setState(() {});
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Transcription Speed',
-                    style: TextStyle(fontWeight: FontWeight.w700),
+                  Text(
+                    t('Kecepatan transkripsi', 'Transcription speed'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      const Text('CPU Threads'),
-                      const Spacer(),
-                      Text('${_settings.whisperThreads} threads'),
-                    ],
-                  ),
+                  Text('CPU threads: ${_settings.whisperThreads}'),
                   Slider(
                     value: _settings.whisperThreads.toDouble(),
                     min: 1,
@@ -532,7 +451,7 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                   ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Mode Cepat'),
+                    title: Text(t('Mode cepat', 'Fast mode')),
                     subtitle: const Text(
                       'Memakai optimasi speed-up Whisper. Lebih cepat muncul, '
                       'dengan sedikit kompromi akurasi pada audio yang sulit.',
@@ -545,7 +464,9 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
                   ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Word-Level Timestamps'),
+                    title: Text(
+                      t('Penanda waktu per kata', 'Word-level timestamps'),
+                    ),
                     subtitle: const Text(
                       'OFF lebih cepat. ON membuat segmentasi lebih detail.',
                     ),
@@ -592,7 +513,7 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
       child: Row(
         children: [
           Expanded(child: Text(label)),
-          Text(value),
+          Flexible(child: Text(value)),
         ],
       ),
     );
@@ -606,12 +527,7 @@ class _AiFeaturesScreenState extends State<AiFeaturesScreen> {
           Icon(icon, size: 20),
           const SizedBox(width: 10),
           Expanded(child: Text(label)),
-          Flexible(
-            child: Text(
-              value,
-              textAlign: TextAlign.end,
-            ),
-          ),
+          Flexible(child: Text(value, textAlign: TextAlign.end)),
         ],
       ),
     );

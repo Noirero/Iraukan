@@ -1443,9 +1443,6 @@ class SZh extends S {
   String get relatedRecommendations => '相关推荐';
 
   @override
-  String get myTabsDisplaySettings => '\"我的\"界面设置';
-
-  @override
   String get showTab => '显示标签';
 
   @override
@@ -3481,6 +3478,9 @@ class SZh extends S {
   String get showAgeRatingOnCard => '显示作品卡片上的年龄分级';
 
   @override
+  String get myTabsDisplaySettings => '\"我的\"界面设置';
+
+  @override
   String get showOnlineMarks => '显示在线标记的作品';
 
   @override
@@ -5080,9 +5080,6 @@ class SZhHant extends SZh {
 
   @override
   String get relatedRecommendations => '相關推薦';
-
-  @override
-  String get myTabsDisplaySettings => '「我的」介面設定';
 
   @override
   String get showTab => '顯示標籤';
@@ -7118,6 +7115,9 @@ class SZhHant extends SZh {
 
   @override
   String get showAgeRatingOnCard => '顯示作品卡片上的年齡分級';
+
+  @override
+  String get myTabsDisplaySettings => '「我的」介面設定';
 
   @override
   String get showOnlineMarks => '顯示線上標記的作品';

@@ -1486,9 +1486,6 @@ class SRu extends S {
   String get relatedRecommendations => 'Похожие работы';
 
   @override
-  String get myTabsDisplaySettings => 'Настройки страницы «Моё»';
-
-  @override
   String get showTab => 'Показать вкладку';
 
   @override
@@ -3616,6 +3613,9 @@ class SRu extends S {
   @override
   String get showAgeRatingOnCard =>
       'Показывать возрастной рейтинг на карточке произведения';
+
+  @override
+  String get myTabsDisplaySettings => 'Настройки страницы «Моё»';
 
   @override
   String get showOnlineMarks => 'Показывать произведения с онлайн-метками';

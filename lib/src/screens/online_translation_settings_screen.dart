@@ -7,7 +7,6 @@ import '../providers/translation_provider.dart';
 import '../providers/translation_quality_provider.dart';
 import '../services/subtitle_language_settings.dart';
 import '../services/subtitle_translation_cache.dart';
-import 'translation_glossary_screen.dart';
 
 class OnlineTranslationSettingsScreen extends ConsumerStatefulWidget {
   const OnlineTranslationSettingsScreen({super.key});
@@ -154,6 +153,8 @@ class _OnlineTranslationSettingsScreenState
 
   @override
   Widget build(BuildContext context) {
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    String t(String text, String en) => id ? text : en;
     final engine = ref.watch(freeOnlineTranslationEngineProvider);
     final cacheStats = ref.watch(translationDocumentCacheStatsProvider);
     final quality = ref.watch(translationQualityProvider);
@@ -163,7 +164,7 @@ class _OnlineTranslationSettingsScreenState
     final asrEngine = _languages.asrEngine;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Subtitle & Translate Online')),
+      appBar: AppBar(title: Text(t('Bahasa & Terjemahan Online', 'Online Language & Translation'))),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -179,10 +180,8 @@ class _OnlineTranslationSettingsScreenState
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                   const SizedBox(height: 8),
-                  const Text(
-                    'ASR dan terjemahan diproses online. Hiraukan tidak '
-                    'menanam atau mengunduh model bahasa ke APK.',
-                  ),
+                  Text(t('Bahasa ini juga digunakan oleh Whisper lokal.',
+                      'These languages also apply to local Whisper transcription.')),
                   const SizedBox(height: 8),
                   Text('Translate engine: ${engine.displayName}'),
                   const SizedBox(height: 4),
@@ -204,7 +203,7 @@ class _OnlineTranslationSettingsScreenState
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Bahasa pipeline',
+                    t('Bahasa subtitle', 'Subtitle languages'),
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                   const SizedBox(height: 12),
@@ -212,9 +211,9 @@ class _OnlineTranslationSettingsScreenState
                     key: ValueKey('source-$sourceLanguage'),
                     initialValue: sourceLanguage,
                     isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Bahasa audio / subtitle sumber',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: t('Bahasa audio / subtitle sumber', 'Audio / subtitle language'),
+                      border: const OutlineInputBorder(),
                     ),
                     items: _languageItems(
                       current: sourceLanguage,
@@ -230,7 +229,7 @@ class _OnlineTranslationSettingsScreenState
                     child: TextButton.icon(
                       onPressed: () => _editLanguageCode(source: true),
                       icon: const Icon(Icons.edit_outlined),
-                      label: const Text('Kode bahasa lain'),
+                      label: Text(t('Kode bahasa lain', 'Other language code')),
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -238,9 +237,9 @@ class _OnlineTranslationSettingsScreenState
                     key: ValueKey('target-$targetLanguage'),
                     initialValue: targetLanguage,
                     isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Terjemahkan ke',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: t('Terjemahkan ke', 'Translate to'),
+                      border: const OutlineInputBorder(),
                     ),
                     items: _languageItems(
                       current: targetLanguage,
@@ -256,14 +255,14 @@ class _OnlineTranslationSettingsScreenState
                     child: TextButton.icon(
                       onPressed: () => _editLanguageCode(source: false),
                       icon: const Icon(Icons.edit_outlined),
-                      label: const Text('Kode bahasa lain'),
+                      label: Text(t('Kode bahasa lain', 'Other language code')),
                     ),
                   ),
                   const Divider(height: 24),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.graphic_eq_rounded),
-                    title: const Text('Engine ASR online (fallback)'),
+                    title: Text(t('Transkripsi online cadangan', 'Online transcription fallback')),
                     subtitle: Text(asrEngine),
                     trailing: const Icon(Icons.edit_outlined),
                     onTap: _editAsrEngine,
@@ -278,7 +277,7 @@ class _OnlineTranslationSettingsScreenState
               children: [
                 SwitchListTile(
                   secondary: const Icon(Icons.forum_outlined),
-                  title: const Text('Gunakan konteks baris sekitar'),
+                  title: Text(t('Gunakan konteks baris sekitar', 'Use surrounding lines for context')),
                   subtitle: const Text(
                     'Mencoba baris sebelum/sesudah untuk membantu memahami '
                     'kalimat. Jika mapping berubah, otomatis kembali ke '
@@ -292,7 +291,7 @@ class _OnlineTranslationSettingsScreenState
                 const Divider(height: 1),
                 SwitchListTile(
                   secondary: const Icon(Icons.play_circle_outline),
-                  title: const Text('Prioritaskan posisi playback'),
+                  title: Text(t('Utamakan posisi pemutaran', 'Prioritize playback position')),
                   subtitle: const Text(
                     'Terjemahkan subtitle dekat posisi yang sedang diputar '
                     'atau setelah seek lebih dahulu.',
@@ -305,7 +304,7 @@ class _OnlineTranslationSettingsScreenState
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.menu_book_outlined),
-                  title: const Text('Glossary / istilah khusus'),
+                  title: Text(t('Istilah khusus', 'Glossary entries')),
                   subtitle: Text(
                     glossary.when(
                       data: (value) =>
@@ -314,14 +313,6 @@ class _OnlineTranslationSettingsScreenState
                       error: (_, __) => 'Tidak tersedia',
                     ),
                   ),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const TranslationGlossaryScreen(),
-                      ),
-                    );
-                  },
                 ),
               ],
             ),
@@ -334,7 +325,7 @@ class _OnlineTranslationSettingsScreenState
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Audio tanpa subtitle',
+                    t('Audio tanpa subtitle', 'Audio without subtitles'),
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                   const SizedBox(height: 8),

@@ -1,552 +1,573 @@
-import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
+import '../providers/locale_provider.dart';
+import '../providers/proxy_provider.dart';
+import '../providers/settings_provider.dart';
+import '../services/subtitle_language_settings.dart';
+import '../services/user_scripts.dart';
+import '../services/vpn_controller.dart';
+import '../utils/l10n_extensions.dart';
+import '../utils/snackbar_util.dart';
 import '../widgets/detail_appearance_menu.dart';
+import '../widgets/settings_section.dart';
 import 'about_screen.dart';
 import 'account_management_screen.dart';
+import 'ai_features_screen.dart';
 import 'app_lock_settings_screen.dart';
+import 'asr_benchmark_lab_screen.dart';
 import 'audio_extensions_screen.dart';
+import 'audio_format_settings_screen.dart';
+import 'blocked_items_screen.dart';
 import 'download_path_settings_screen.dart';
+import 'downloads_screen.dart';
 import 'kikoflu_features_settings_screen.dart';
+import 'llm_settings_screen.dart';
 import 'log_screen.dart';
+import 'my_tabs_display_settings_screen.dart';
+import 'online_translation_settings_screen.dart';
 import 'permissions_screen.dart';
+import 'player_buttons_settings_screen.dart';
+import 'player_lyric_style_screen.dart';
+import 'portable_backup_screen.dart';
 import 'preferences_screen.dart';
 import 'privacy_mode_settings_screen.dart';
 import 'settings_screen.dart';
-import 'subtitle_language_hub_screen.dart';
+import 'subtitle_library_screen.dart';
 import 'theme_settings_screen.dart';
-import 'ui_settings_screen.dart';
+import 'translation_glossary_screen.dart';
+import 'user_scripts_screen.dart';
+import 'vpn_screen.dart';
+import 'work_card_display_settings_screen.dart';
+import 'work_detail_display_settings_screen.dart';
 
-/// User-facing settings information architecture.
-///
-/// Existing settings screens remain the implementation source of truth. This
-/// hub changes discovery and hierarchy only: core controls stay prominent,
-/// while legacy/experimental tooling is explicitly contained under Advanced.
-class SettingsHubScreen extends ConsumerWidget {
+class SettingsHubScreen extends ConsumerStatefulWidget {
   const SettingsHubScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final c = _Copy.of(context);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(S.of(context).settingsTitle),
-        scrolledUnderElevation: 0,
-      ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-        children: [
-          _IntroCard(copy: c),
-          const SizedBox(height: 18),
-          _Section(
-            title: c.sources,
-            subtitle: c.sourcesSubtitle,
-            items: [
-              _Item(
-                Icons.extension_outlined,
-                c.audioSources,
-                c.audioSourcesSubtitle,
-                () => _push(context, const AudioExtensionsScreen()),
-              ),
-              _Item(
-                Icons.manage_accounts_outlined,
-                S.of(context).accountManagement,
-                S.of(context).accountManagementSubtitle,
-                () => _push(context, const AccountManagementScreen()),
-              ),
-            ],
-          ),
-          _gap,
-          _Section(
-            title: c.playbackLanguage,
-            subtitle: c.playbackLanguageSubtitle,
-            items: [
-              _Item(
-                Icons.tune_rounded,
-                S.of(context).preferenceSettings,
-                c.playbackPreferencesSubtitle,
-                () => _push(context, const PreferencesScreen()),
-              ),
-              _Item(
-                Icons.subtitles_outlined,
-                c.subtitlesAi,
-                c.subtitlesAiSubtitle,
-                () => _push(context, const SubtitleLanguageHubScreen()),
-              ),
-            ],
-          ),
-          _gap,
-          _Section(
-            title: c.downloadsStorage,
-            subtitle: c.downloadsStorageSubtitle,
-            items: [
-              _Item(
-                Icons.folder_outlined,
-                S.of(context).downloadPath,
-                S.of(context).downloadPathSubtitle,
-                () => _push(context, const DownloadPathSettingsScreen()),
-              ),
-              _Item(
-                Icons.storage_outlined,
-                S.of(context).cacheManagement,
-                c.cacheSubtitle,
-                () => _push(context, const SettingsScreen()),
-              ),
-            ],
-          ),
-          _gap,
-          _Section(
-            title: c.privacySecurity,
-            subtitle: c.privacySecuritySubtitle,
-            items: [
-              _Item(
-                Icons.privacy_tip_outlined,
-                S.of(context).privacyMode,
-                c.privacySubtitle,
-                () => _push(context, const PrivacyModeSettingsScreen()),
-              ),
-              _Item(
-                Icons.lock_outline_rounded,
-                c.appLock,
-                c.appLockSubtitle,
-                () => _push(context, const AppLockSettingsScreen()),
-              ),
-              if (Platform.isAndroid)
-                _Item(
-                  Icons.security_outlined,
-                  S.of(context).permissionManagement,
-                  S.of(context).permissionManagementSubtitle,
-                  () => _push(context, const PermissionsScreen()),
-                ),
-            ],
-          ),
-          _gap,
-          _Section(
-            title: c.appearance,
-            subtitle: c.appearanceSubtitle,
-            items: [
-              _Item(
-                Icons.palette_outlined,
-                S.of(context).themeSettings,
-                S.of(context).themeSettingsSubtitle,
-                () => _push(context, const ThemeSettingsScreen()),
-              ),
-              _Item(
-                Icons.dashboard_customize_outlined,
-                S.of(context).uiSettings,
-                S.of(context).uiSettingsSubtitle,
-                () => _push(context, const UiSettingsScreen()),
-              ),
-              for (final item in appearanceChoices(context, ref, includeTags: true))
-                _Item(item.icon, item.title, item.value, item.open),
-            ],
-          ),
-          _gap,
-          _Section(
-            title: c.advanced,
-            subtitle: c.advancedSubtitle,
-            muted: true,
-            items: [
-              _Item(
-                Icons.settings_suggest_outlined,
-                c.advancedSettings,
-                c.advancedSettingsSubtitle,
-                () => _push(context, const SettingsScreen()),
-              ),
-              _Item(
-                Icons.science_outlined,
-                c.labs,
-                c.labsSubtitle,
-                () => _push(context, const KikoFluFeaturesSettingsScreen()),
-              ),
-              _Item(
-                Icons.article_outlined,
-                S.of(context).logTitle,
-                S.of(context).logSubtitle,
-                () => _push(context, const LogScreen()),
-              ),
-            ],
-          ),
-          _gap,
-          _Section(
-            title: c.about,
-            items: [
-              _Item(
-                Icons.info_outline_rounded,
-                S.of(context).aboutTitle,
-                S.of(context).aboutSubtitle,
-                () => _push(context, const AboutScreen()),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Center(
-            child: Text(
-              'Hiraukan',
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.4,
-                  ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  static const _gap = SizedBox(height: 16);
-
-  static void _push(BuildContext context, Widget screen) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => screen),
-    );
-  }
+  ConsumerState<SettingsHubScreen> createState() => _SettingsHubScreenState();
 }
 
-class _Item {
-  const _Item(this.icon, this.title, this.subtitle, this.onTap);
+class _SettingsHubScreenState extends ConsumerState<SettingsHubScreen> {
+  final _search = TextEditingController();
+  bool _editingScripts = false;
 
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final VoidCallback onTap;
-}
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
-class _IntroCard extends StatelessWidget {
-  const _IntroCard({required this.copy});
+  Future<void> _open(Widget screen) async {
+    FocusScope.of(context).unfocus();
+    await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => screen));
+  }
 
-  final _Copy copy;
+  Future<void> _scripts() async {
+    if (_editingScripts) return;
+    _editingScripts = true;
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    try {
+      final scripts = await UserScript.load();
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      final before = jsonEncode(scripts);
+      await _open(UserScriptsScreen(scripts: scripts));
+      if (jsonEncode(scripts) != before) await UserScript.save(scripts);
+    } catch (_) {
+      if (mounted) {
+        SnackBarUtil.showError(
+          context,
+          id
+              ? 'Script gagal dibaca atau disimpan. Buka kembali untuk memeriksa.'
+              : 'Could not read or save scripts. Reopen to check.',
+        );
+      }
+    } finally {
+      _editingScripts = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final dark = theme.brightness == Brightness.dark;
+    final s = S.of(context);
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    String t(String indonesian, String english) => id ? indonesian : english;
+    final android = Theme.of(context).platform == TargetPlatform.android;
+    final query = _search.text.trim().toLowerCase().split(RegExp(r'\s+'));
+    final groups = <Widget>[];
+    String heading = '';
+    final rows = <Widget>[];
 
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(24),
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            scheme.primaryContainer.withValues(alpha: dark ? 0.42 : 0.68),
-            scheme.surfaceContainerHigh,
-          ],
-        ),
-        border: Border.all(
-          color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.14),
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 46,
-            height: 46,
-            decoration: BoxDecoration(
-              color: scheme.primary.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Icon(Icons.tune_rounded, color: scheme.primary),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  copy.introTitle,
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.25,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  copy.introSubtitle,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                    height: 1.42,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Section extends StatelessWidget {
-  const _Section({
-    required this.title,
-    required this.items,
-    this.subtitle,
-    this.muted = false,
-  });
-
-  final String title;
-  final String? subtitle;
-  final List<_Item> items;
-  final bool muted;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-          child: Column(
+    // Filter the actual controls so search and browsing share every guard and action.
+    void group(String title) {
+      if (rows.isNotEmpty) {
+        groups.add(
+          Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                title,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  color: muted ? scheme.onSurfaceVariant : scheme.onSurface,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 20, 4, 8),
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    heading,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                  ),
                 ),
               ),
-              if (subtitle != null) ...[
-                const SizedBox(height: 2),
-                Text(
-                  subtitle!,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                    height: 1.35,
-                  ),
-                ),
-              ],
+              SettingsSectionList(children: List.of(rows)),
             ],
           ),
-        ),
-        Card(
-          margin: EdgeInsets.zero,
-          elevation: 0,
-          color: muted
-              ? scheme.surfaceContainerLow
-              : scheme.surfaceContainerHigh.withValues(alpha: 0.72),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-            side: BorderSide(
-              color: scheme.outlineVariant.withValues(alpha: 0.34),
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            children: [
-              for (var index = 0; index < items.length; index++) ...[
-                _DestinationTile(item: items[index]),
-                if (index != items.length - 1)
-                  Divider(
-                    height: 1,
-                    indent: 64,
-                    color: scheme.outlineVariant.withValues(alpha: 0.45),
-                  ),
-              ],
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
+        );
+        rows.clear();
+      }
+      heading = title;
+    }
 
-class _DestinationTile extends StatelessWidget {
-  const _DestinationTile({required this.item});
+    void item(String title, String keywords, Widget control) {
+      final text = '$heading $title $keywords'.toLowerCase();
+      if (query.every(text.contains)) rows.add(control);
+    }
 
-  final _Item item;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-
-    return ListTile(
-      minVerticalPadding: 12,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-      leading: Container(
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          color: scheme.primary.withValues(alpha: 0.10),
-          borderRadius: BorderRadius.circular(13),
-        ),
-        child: Icon(item.icon, size: 21, color: scheme.primary),
-      ),
-      title: Text(
-        item.title,
-        style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-      ),
-      subtitle: Text(
-        item.subtitle,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: scheme.onSurfaceVariant,
-          height: 1.35,
-        ),
-      ),
-      trailing: Icon(
-        Icons.chevron_right_rounded,
-        color: scheme.onSurfaceVariant,
-      ),
-      onTap: item.onTap,
-    );
-  }
-}
-
-class _Copy {
-  const _Copy({
-    required this.introTitle,
-    required this.introSubtitle,
-    required this.sources,
-    required this.sourcesSubtitle,
-    required this.audioSources,
-    required this.audioSourcesSubtitle,
-    required this.playbackLanguage,
-    required this.playbackLanguageSubtitle,
-    required this.playbackPreferencesSubtitle,
-    required this.subtitlesAi,
-    required this.subtitlesAiSubtitle,
-    required this.downloadsStorage,
-    required this.downloadsStorageSubtitle,
-    required this.cacheSubtitle,
-    required this.privacySecurity,
-    required this.privacySecuritySubtitle,
-    required this.privacySubtitle,
-    required this.appLock,
-    required this.appLockSubtitle,
-    required this.appearance,
-    required this.appearanceSubtitle,
-    required this.advanced,
-    required this.advancedSubtitle,
-    required this.advancedSettings,
-    required this.advancedSettingsSubtitle,
-    required this.labs,
-    required this.labsSubtitle,
-    required this.about,
-  });
-
-  final String introTitle;
-  final String introSubtitle;
-  final String sources;
-  final String sourcesSubtitle;
-  final String audioSources;
-  final String audioSourcesSubtitle;
-  final String playbackLanguage;
-  final String playbackLanguageSubtitle;
-  final String playbackPreferencesSubtitle;
-  final String subtitlesAi;
-  final String subtitlesAiSubtitle;
-  final String downloadsStorage;
-  final String downloadsStorageSubtitle;
-  final String cacheSubtitle;
-  final String privacySecurity;
-  final String privacySecuritySubtitle;
-  final String privacySubtitle;
-  final String appLock;
-  final String appLockSubtitle;
-  final String appearance;
-  final String appearanceSubtitle;
-  final String advanced;
-  final String advancedSubtitle;
-  final String advancedSettings;
-  final String advancedSettingsSubtitle;
-  final String labs;
-  final String labsSubtitle;
-  final String about;
-
-  static _Copy of(BuildContext context) {
-    if (Localizations.localeOf(context).languageCode == 'id') {
-      return const _Copy(
-        introTitle: 'Pengaturan yang lebih sederhana',
-        introSubtitle:
-            'Fitur utama dikelompokkan berdasarkan tujuan. Kontrol teknis tetap tersedia di bagian Lanjutan.',
-        sources: 'Sumber & Akun',
-        sourcesSubtitle:
-            'Kelola katalog dan identitas server yang digunakan Hiraukan.',
-        audioSources: 'Sumber Audio',
-        audioSourcesSubtitle: 'Aktifkan katalog audio yang ingin dipakai.',
-        playbackLanguage: 'Pemutaran, Subtitle & Bahasa',
-        playbackLanguageSubtitle:
-            'Atur perilaku dengar, subtitle, terjemahan, dan AI lokal.',
-        playbackPreferencesSubtitle:
-            'Pemutaran, terjemahan, preload, dan perilaku aplikasi.',
-        subtitlesAi: 'Subtitle & Bahasa',
-        subtitlesAiSubtitle:
-            'Library subtitle, terjemahan, glossary, tampilan, dan transkripsi lokal.',
-        downloadsStorage: 'Unduhan & Penyimpanan',
-        downloadsStorageSubtitle: 'Lokasi file dan penggunaan penyimpanan.',
-        cacheSubtitle: 'Pengelolaan cache dan batas penyimpanan lanjutan.',
-        privacySecurity: 'Privasi & Keamanan',
-        privacySecuritySubtitle:
-            'Lindungi tampilan, notifikasi, dan akses aplikasi.',
-        privacySubtitle: 'Samarkan cover/judul dan atur perlindungan privasi.',
-        appLock: 'Kunci Aplikasi',
-        appLockSubtitle:
-            'Lindungi Hiraukan dengan PIN atau biometrik perangkat.',
-        appearance: 'Tampilan',
-        appearanceSubtitle: 'Tema, navigasi, player, kartu, dan kepadatan UI.',
-        advanced: 'Lanjutan',
-        advancedSubtitle: 'Kontrol teknis dan diagnostik untuk power user.',
-        advancedSettings: 'Semua Pengaturan Lanjutan',
-        advancedSettingsSubtitle:
-            'Akses pengaturan lengkap dan kontrol kompatibilitas lama.',
-        labs: 'Labs & Diagnostik',
-        labsSubtitle:
-            'Benchmark ASR, batch transcription, Hi-Res probe, FCM, dan eksperimen audio.',
-        about: 'Tentang',
+    void link(IconData icon, String title, VoidCallback action, {String? hint, String keywords = ''}) {
+      item(
+        title,
+        '$keywords ${hint ?? ''}',
+        SettingsNavigationTile(icon: icon, title: title, subtitle: hint, onTap: action),
       );
     }
 
-    return const _Copy(
-      introTitle: 'Settings, without the clutter',
-      introSubtitle:
-          'Core controls are grouped by purpose. Technical controls remain available under Advanced.',
-      sources: 'Sources & Accounts',
-      sourcesSubtitle: 'Manage the catalogs and server identities Hiraukan uses.',
-      audioSources: 'Audio Sources',
-      audioSourcesSubtitle:
-          'Enable the audio catalogs you want to browse and search.',
-      playbackLanguage: 'Playback, Subtitles & Language',
-      playbackLanguageSubtitle:
-          'Listening behavior, subtitles, translation, and local AI.',
-      playbackPreferencesSubtitle:
-          'Playback, translation, preload, and app behavior.',
-      subtitlesAi: 'Subtitles & Language',
-      subtitlesAiSubtitle:
-          'Subtitle library, translation, glossary, presentation, and local transcription.',
-      downloadsStorage: 'Downloads & Storage',
-      downloadsStorageSubtitle: 'File location and storage usage.',
-      cacheSubtitle: 'Advanced cache and storage-limit management.',
-      privacySecurity: 'Privacy & Security',
-      privacySecuritySubtitle: 'Protect content presentation and app access.',
-      privacySubtitle: 'Mask covers/titles and configure privacy protection.',
-      appLock: 'App Lock',
-      appLockSubtitle: 'Protect Hiraukan with a PIN or device biometrics.',
-      appearance: 'Appearance',
-      appearanceSubtitle: 'Theme, navigation, player, cards, and UI density.',
-      advanced: 'Advanced',
-      advancedSubtitle: 'Technical and diagnostic controls for power users.',
-      advancedSettings: 'All Advanced Settings',
-      advancedSettingsSubtitle:
-          'Access the complete compatibility and legacy settings surface.',
-      labs: 'Labs & Diagnostics',
-      labsSubtitle:
-          'ASR benchmarks, batch transcription, Hi-Res probes, FCM, and audio experiments.',
-      about: 'About',
+    group(t('Sumber & Akun', 'Sources & Accounts'));
+    link(
+      Icons.extension_outlined,
+      t('Sumber Audio', 'Audio Sources'),
+      () => _open(const AudioExtensionsScreen()),
+      keywords: 'katalog extensions asmr.one erovoice',
+    );
+    link(
+      Icons.manage_accounts_outlined,
+      s.accountManagement,
+      () => _open(const AccountManagementScreen()),
+      keywords: 'server login masuk daftar cookie',
+    );
+
+    group(t('Jaringan & VPN', 'Network & VPN'));
+    if (android) {
+      item(t('VPN Hiraukan', 'Hiraukan VPN'), 'wireguard config profil ip', const VpnTile());
+    }
+    final proxy = ref.watch(proxySettingsProvider);
+    item(
+      s.proxySettingsOptional,
+      'proxy proksi manual system langsung direct',
+      ListenableBuilder(
+        listenable: VpnController.instance,
+        builder: (context, _) {
+          final locked = android && VpnController.instance.wanted;
+          return SettingsListTile(
+            icon: Icons.vpn_lock_outlined,
+            title: s.proxySettingsOptional,
+            subtitle: locked ? vpnProxyNotice(context) : proxy.mode.localizedName(context),
+            enabled: !locked,
+            onTap: locked ? null : () => showProxySettingsDialog(context),
+          );
+        },
+      ),
+    );
+
+    group(t('Katalog & Pencarian', 'Catalog & Search'));
+    final sort = ref.watch(defaultSortProvider);
+    link(
+      Icons.sort,
+      t('Urutan bawaan Beranda', 'Default home sort'),
+      () => showDefaultSortDialog(context, ref),
+      hint: '${sort.order.localizedLabel(context)} · ${sort.direction.localizedLabel(context)}',
+    );
+    final size = ref.watch(pageSizeProvider);
+    link(
+      Icons.format_list_numbered,
+      s.pageSizeSettings,
+      () => showPageSizeDialog(context, ref, size),
+      hint: s.pageSizeCurrent(size),
+    );
+    link(
+      Icons.block,
+      t('Konten yang diblokir', 'Blocked content'),
+      () => _open(const BlockedItemsScreen()),
+      keywords: 'blokir tag pengisi suara voice actor circle',
+    );
+
+    group(t('Pemutaran', 'Playback'));
+    link(
+      Icons.playlist_play,
+      s.audioTapPlaylistMode,
+      () => showAudioTapPlaylistModeDialog(context, ref),
+      hint: s.currentSettingLabel(ref.watch(audioTapPlaylistModeProvider).localizedName(context)),
+      keywords: 'antrean playlist queue daftar putar',
+    );
+    link(
+      Icons.audio_file,
+      s.audioFormatPreference,
+      () => _open(const AudioFormatSettingsScreen()),
+      keywords: 'mp3 wav flac opus m4a aac',
+    );
+    link(
+      Icons.fast_forward,
+      s.preloadNextTitle,
+      () => showPreloadThresholdDialog(context),
+      hint: s.currentSettingLabel(preloadValueLabel(context, ref.watch(preloadNextSettingsProvider))),
+      keywords: 'preload muat',
+    );
+    item(
+      s.keepScreenAwake,
+      s.keepScreenAwakeDesc,
+      SettingsSwitchTile(
+        icon: Icons.screen_lock_portrait,
+        title: s.keepScreenAwake,
+        subtitle: s.keepScreenAwakeDesc,
+        value: ref.watch(keepScreenAwakeProvider),
+        onChanged: ref.read(keepScreenAwakeProvider.notifier).setEnabled,
+      ),
+    );
+    link(
+      Icons.graphic_eq,
+      t('Audio lanjutan', 'Advanced audio'),
+      () => _open(const AdvancedAudioScreen()),
+      hint: [
+        s.audioGain,
+        if (android || Theme.of(context).platform == TargetPlatform.iOS) s.audioHaptics,
+        if ([
+          TargetPlatform.android,
+          TargetPlatform.windows,
+          TargetPlatform.macOS,
+        ].contains(Theme.of(context).platform))
+          s.audioPassthrough,
+      ].join(' · '),
+      keywords: 'gain db haptics passthrough',
+    );
+
+    group(t('Subtitle & Terjemahan', 'Subtitles & Translation'));
+    link(
+      Icons.library_books_outlined,
+      s.subtitleLibrary,
+      () => _open(const SubtitleLibraryScreen()),
+      keywords: 'impor import lrc srt',
+    );
+    link(
+      Icons.low_priority,
+      s.subtitleLibraryPriority,
+      () => showSubtitleLibraryPriorityDialog(context, ref),
+      hint: ref.watch(subtitleLibraryPriorityProvider).localizedName(context),
+    );
+    link(
+      Icons.format_size,
+      t('Tampilan Subtitle Pemutar', 'Player Subtitle Style'),
+      () => _open(const PlayerLyricStyleScreen()),
+      keywords: 'font ukuran huruf lyrics player',
+    );
+    link(
+      Icons.picture_in_picture_alt,
+      t('Subtitle Mengambang', 'Floating subtitles'),
+      () => _open(const FloatingSubtitleScreen()),
+      keywords: 'floating lyric gaya style kunci lock bayangan shadow',
+    );
+    final source = ref.watch(translationSourceProvider);
+    link(
+      Icons.translate,
+      s.translationSource,
+      () => showTranslationSourceDialog(context, ref),
+      hint: source.localizedName(context),
+      keywords: 'google youdao microsoft llm gratis online',
+    );
+    if (source != TranslationSource.freeOnline) {
+      link(
+        Icons.language,
+        s.translationTargetLanguage,
+        () => showTranslationTargetLanguageDialog(context, ref),
+        hint: targetLanguageLabel(
+          context,
+          ref.watch(translationLanguagePreferencesProvider),
+          source == TranslationSource.llm,
+        ),
+      );
+      item(
+        s.autoSaveTranslatedLyrics,
+        s.autoSaveTranslatedLyricsDesc,
+        SettingsSwitchTile(
+          icon: Icons.save_alt,
+          title: s.autoSaveTranslatedLyrics,
+          subtitle: s.autoSaveTranslatedLyricsDesc,
+          value: ref.watch(autoSaveTranslatedLyricsProvider),
+          onChanged: ref.read(autoSaveTranslatedLyricsProvider.notifier).setEnabled,
+        ),
+      );
+    }
+    final languages = SubtitleLanguageSettings.instance;
+    link(
+      Icons.cloud_outlined,
+      t('Bahasa & Terjemahan Online', 'Online Language & Translation'),
+      () async {
+        await _open(const OnlineTranslationSettingsScreen());
+        if (mounted) setState(() {});
+      },
+      hint:
+          '${SubtitleLanguageSettings.labelFor(languages.sourceLanguage)} → ${SubtitleLanguageSettings.labelFor(languages.targetLanguage)}',
+      keywords: 'gratis online free offline asr konteks playback bahasa tujuan target language',
+    );
+    link(
+      Icons.menu_book_outlined,
+      t('Glossary Terjemahan', 'Translation Glossary'),
+      () => _open(const TranslationGlossaryScreen()),
+      keywords: 'kamus istilah',
+    );
+    link(
+      Icons.hub_outlined,
+      t('Penyedia LLM', 'LLM Provider'),
+      () => _open(const LLMSettingsScreen()),
+      keywords: 'provider model api prompt',
+    );
+    link(
+      Icons.mic_none,
+      t('Transkripsi Lokal (Whisper)', 'Local Transcription (Whisper)'),
+      () async {
+        await _open(const AiFeaturesScreen());
+        if (mounted) setState(() {});
+      },
+      keywords: 'ai model otomatis auto asr cpu threads q5 q8',
+    );
+
+    group(t('Bahasa Aplikasi', 'App Language'));
+    final locale = ref.watch(localeProvider);
+    link(
+      Icons.language,
+      s.settingsLanguage,
+      () => showLanguagePicker(context, ref),
+      hint: languageOptions(context).where((e) => e.$2 == locale).firstOrNull?.$1 ?? locale?.toLanguageTag(),
+      keywords: 'bahasa indonesia english language sistem system 简体中文 繁體中文 日本語 русский',
+    );
+
+    group(t('Unduhan & Penyimpanan', 'Downloads & Storage'));
+    link(
+      Icons.folder_outlined,
+      s.downloadPath,
+      () => _open(const DownloadPathSettingsScreen()),
+      keywords: 'lokasi folder migrasi path',
+    );
+    link(
+      Icons.speed,
+      t('Kecepatan unduhan HLS', 'HLS download speed'),
+      () => showHlsSettings(context),
+      hint: t('Hanya Wi-Fi · Hanya malam · Batas kecepatan', 'Wi-Fi only · Overnight only · Speed limit'),
+      keywords:
+          'kecepatan unduhan download speed wifi jadwal malam kuota bandwidth limit stabil seimbang cepat otomatis stable balanced fast automatic',
+    );
+    link(
+      Icons.storage,
+      s.cacheManagement,
+      () => showCacheManagement(context),
+      hint: t(
+        'Batas ukuran, bersihkan cache dan cache terjemahan',
+        'Size limit, clear cache and translation cache',
+      ),
+      keywords: 'hapus penyimpanan storage',
+    );
+    link(Icons.downloading, s.downloadTasks, () => _open(const DownloadsScreen()), keywords: 'antrean queue');
+
+    group(t('Koleksi & Data', 'Library & Data'));
+    link(
+      Icons.backup_outlined,
+      'Backup & Restore',
+      () => _open(const PortableBackupScreen()),
+      hint: t(
+        'Cadangkan atau pulihkan data koleksi dan riwayat, tanpa audio.',
+        'Back up or restore library data and history, excluding audio.',
+      ),
+      keywords: 'cadangan impor ekspor favorit mark rating moments',
+    );
+    link(
+      Icons.tab,
+      s.myTabsDisplaySettings,
+      () => _open(const MyTabsDisplaySettingsScreen()),
+      keywords: 'my tab riwayat playlist tanda online subtitle',
+    );
+
+    group(t('Privasi & Keamanan', 'Privacy & Security'));
+    link(
+      Icons.privacy_tip_outlined,
+      s.privacyMode,
+      () => _open(const PrivacyModeSettingsScreen()),
+      keywords: 'samarkan judul cover blur title',
+    );
+    link(
+      Icons.lock_outline,
+      t('Kunci Aplikasi', 'App Lock'),
+      () => _open(const AppLockSettingsScreen()),
+      keywords: 'pin biometrik biometric otomatis',
+    );
+    if (android) {
+      link(
+        Icons.security,
+        s.permissionManagement,
+        () => _open(const PermissionsScreen()),
+        keywords: 'baterai latar belakang battery background',
+      );
+    }
+
+    group(t('Tampilan', 'Appearance'));
+    link(
+      Icons.palette_outlined,
+      s.themeSettings,
+      () => _open(const ThemeSettingsScreen()),
+      keywords: 'gelap terang warna dark light color liquid glass',
+    );
+    for (final choice in appearanceChoices(context, ref, includeTags: true)) {
+      link(choice.icon, choice.title, choice.open, hint: choice.value);
+    }
+    link(
+      Icons.visibility,
+      s.workDetailDisplaySettings,
+      () => _open(const WorkDetailDisplaySettingsScreen()),
+      keywords: 'tanggal harga rating durasi tautan',
+    );
+    link(
+      Icons.grid_view,
+      s.workCardDisplaySettings,
+      () => _open(const WorkCardDisplaySettingsScreen()),
+      keywords: 'ukuran teks font harga rating',
+    );
+    link(
+      Icons.tune,
+      s.playerButtonSettings,
+      () => _open(const PlayerButtonsSettingsScreen()),
+      keywords: 'urutan tombol player order timer',
+    );
+
+    void notifications() => _open(
+      FeatureScreen(
+        FeatureGroup.notifications,
+        t('Notifikasi tugas dan push', 'Task and push notifications'),
+      ),
+    );
+    group(t('Notifikasi', 'Notifications'));
+    if (android) {
+      link(
+        Icons.notifications_outlined,
+        t('Izin notifikasi', 'Notification permission'),
+        () => _open(const PermissionsScreen()),
+        hint: t(
+          'Izinkan Android menampilkan pemberitahuan aplikasi.',
+          'Allow Android to show app notifications.',
+        ),
+      );
+    }
+    link(
+      Icons.notifications_active_outlined,
+      t('Notifikasi tugas dan push', 'Task and push notifications'),
+      notifications,
+      hint: t(
+        'Progres tugas di perangkat dan pesan dari server.',
+        'On-device progress and messages from the server.',
+      ),
+      keywords: 'firebase fcm',
+    );
+    if (android) {
+      final title = t('Unduhan di latar belakang', 'Background downloads');
+      item(
+        title,
+        'hls wajib required',
+        ListTile(
+          leading: const Icon(Icons.info_outline),
+          title: Text(title),
+          subtitle: Text(
+            t(
+              'Android mewajibkan notifikasi selama unduhan HLS berjalan. Sakelar tugas tidak mematikannya.',
+              'Android requires a notification while HLS downloads run. The task switch does not turn it off.',
+            ),
+          ),
+        ),
+      );
+    }
+
+    group(t('Lanjutan & Diagnostik', 'Advanced & Diagnostics'));
+    final labs = t('Labs: audio dan transkripsi', 'Audio and transcription labs');
+    link(
+      Icons.science_outlined,
+      labs,
+      () => _open(FeatureScreen(FeatureGroup.labs, labs)),
+      hint: t(
+        'Konversi WAV otomatis, transkripsi folder, pemeriksaan Hi-Res / DAC',
+        'Automatic WAV conversion, batch transcription, Hi-Res / DAC check',
+      ),
+      keywords: 'batch flac alac aac',
+    );
+    link(
+      Icons.timer_outlined,
+      t('Uji kinerja transkripsi', 'ASR Benchmark Lab'),
+      () => _open(const AsrBenchmarkLabScreen()),
+      keywords: 'benchmark asr whisper',
+    );
+    link(
+      Icons.article_outlined,
+      s.logTitle,
+      () => _open(const LogScreen()),
+      keywords: 'app logs debug error',
+    );
+    link(Icons.notifications_active_outlined, t('Notifikasi tugas', 'Task notifications'), notifications);
+    if (android) {
+      link(
+        Icons.code,
+        t('Script pengguna browser tautan', 'Link browser user scripts'),
+        _scripts,
+        keywords: 'erovoice skrip userscript greasyfork',
+      );
+    }
+
+    group(t('Tentang', 'About'));
+    link(
+      Icons.info_outline,
+      'Hiraukan',
+      () => _open(const AboutScreen()),
+      hint: t(
+        'Versi, Periksa Pembaruan, repositori, kredit dan lisensi',
+        'Version, check for updates, repositories, credits and licenses',
+      ),
+      keywords: 'github',
+    );
+    group('');
+
+    return Scaffold(
+      appBar: AppBar(title: Text(s.settingsTitle), scrolledUnderElevation: 0),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        children: [
+          TextField(
+            controller: _search,
+            onChanged: (_) => setState(() {}),
+            textInputAction: TextInputAction.search,
+            decoration: InputDecoration(
+              labelText: t('Cari pengaturan', 'Search settings'),
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _search.text.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: t('Hapus pencarian', 'Clear search'),
+                      onPressed: () => setState(_search.clear),
+                      icon: const Icon(Icons.clear),
+                    ),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          if (groups.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(t('Tidak ada pengaturan yang cocok.', 'No matching settings.')),
+            ),
+          ...groups,
+        ],
+      ),
     );
   }
 }
