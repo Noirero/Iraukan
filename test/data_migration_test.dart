@@ -312,6 +312,22 @@ void main() {
     await expectLater(service(source).export(), throwsA(MigrationIssue.unsafe));
   });
 
+  test('a persisted traversal cannot become an ordinary unfinished download', () async {
+    final task = DownloadTask(
+      id: 'pending',
+      workId: work.id,
+      workTitle: work.title,
+      fileName: r'..\missing.rar',
+      status: DownloadStatus.failed,
+      downloadUrl: '',
+      createdAt: now,
+    );
+    await prefs.setString('download_tasks', jsonEncode([task]));
+    await queue.initialize();
+    await expectLater(service(source).export(), throwsA(MigrationIssue.unsafe));
+    expect(doc.created, isFalse);
+  });
+
   test('low space blocks document creation and import before copying', () async {
     doc.available = 256 * 1024 * 1024;
     await expectLater(service(source).export(), throwsA(MigrationIssue.space));

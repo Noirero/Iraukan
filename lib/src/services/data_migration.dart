@@ -11,7 +11,6 @@ import '../sources/source_html_parser.dart';
 import '../sources/unified_source_registry.dart';
 import 'browser_transfer.dart';
 import 'download_chapters.dart';
-import 'download_file_path_service.dart';
 import 'download_service.dart';
 import 'local_work_metadata_service.dart';
 import 'migration_metadata.dart';
@@ -297,7 +296,9 @@ class DataMigration {
     final files = <JsonMap>[];
     final tasks = <String, DownloadTask>{};
     for (final task in queue.tasks.where((t) => t.workId == id)) {
-      final path = DownloadFilePathService.normalizeRelativePath(task.fileName);
+      // Never collapse a traversal segment into a different file's identity.
+      final path = task.fileName.replaceAll('\\', '/');
+      checkMigrationPath(path);
       if (tasks.containsKey(path)) throw MigrationIssue.unsafe;
       tasks[path] = task;
     }
