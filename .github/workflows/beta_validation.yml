@@ -80,6 +80,7 @@ jobs:
             test/source_capabilities_test.dart \
             test/additional_audio_extensions_test.dart \
             test/chapter_audio_engine_test.dart \
+            test/hls_download_test.dart \
             test/history_resume_test.dart \
             test/playback_history_service_test.dart \
             test/audio_stream_strategy_test.dart \
@@ -162,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
@@ -232,6 +233,7 @@ jobs:
           grep -Fx 'TLS received: download.test' "$RUNNER_TEMP/routes.log"
           kill "$sink"
           grep -r --include='*.xml' 'name="catalogUsesAppTunWhileBrowserAndFileFollowTheOutsideNetworkThenOtherVpn"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="remuxAndDecodeLocalAudioAndRefuseWrongDuration"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="notificationTurnsOffWithoutAnActivityOrFlutterEngine"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="documentStartEndAndIdleRespectLocalPageAndExclusions"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="storedRarAndNestedZipYieldRealWav"' build/app/outputs/androidTest-results

@@ -204,6 +204,12 @@ class _LocalLibraryState extends ConsumerState<LocalLibrary> with WidgetsBinding
     final collections = ref.watch(localCollectionsProvider);
     final history = ref.watch(libraryHistoryProvider);
     final downloads = ref.watch(libraryDownloadsProvider);
+    final sizes = <UnifiedSourceKind, int>{};
+    if (tab == LibraryTab.downloads) {
+      for (final d in downloads.valueOrNull ?? <LibraryDownload>[]) {
+        if (d.bytes > 0) sizes[d.source] = (sizes[d.source] ?? 0) + d.bytes;
+      }
+    }
     final layout = ref.watch(libraryLayoutProvider);
     final folders = collections.collections;
     final selected = tab == LibraryTab.collections && folders.any((f) => f.id == folder) ? folder : null;
@@ -296,6 +302,11 @@ class _LocalLibraryState extends ConsumerState<LocalLibrary> with WidgetsBinding
             ),
           ],
         ),
+        if (sizes.isNotEmpty)
+          Wrap(spacing: 12, children: [
+            for (final item in sizes.entries)
+              Text('${item.key.label} · ${formatBytes(item.value)}', style: Theme.of(context).textTheme.bodySmall),
+          ]),
         if (searching)
           TextField(
             autofocus: true,

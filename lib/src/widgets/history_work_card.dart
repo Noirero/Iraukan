@@ -558,12 +558,13 @@ class HistoryWorkCard extends ConsumerWidget {
 
     try {
       List<AudioTrack>? local;
-      if (lastTrack.isSegmented && source?.canDownload == true && source != UnifiedSourceKind.asmrOne) {
+      if (source?.canDownload == true && source != UnifiedSourceKind.asmrOne) {
         final disk = ref.read(unifiedDownloadsProvider);
         for (final task in disk.tasks) {
           if (task.workId != work.id || task.status != DownloadStatus.completed ||
               task.chapters?['source'] != source!.id || task.chapters?['work'] != lastTrack.sourceWorkId ||
-              (task.hash != lastTrack.hash && task.chapters?['media'] != lastTrack.hash)) {
+              (!task.isHls && (!lastTrack.isSegmented ||
+                  task.hash != lastTrack.hash && task.chapters?['media'] != lastTrack.hash))) {
             continue;
           }
           String? path;
