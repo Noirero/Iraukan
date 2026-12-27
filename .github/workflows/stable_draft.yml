@@ -58,7 +58,7 @@ jobs:
       - name: Validate before exposing signing inputs
         run: |
           set -euo pipefail
-          python3 -m unittest test.android_release_test
+          PYTHONPATH=test python3 -m unittest -v android_release_test
           flutter pub get
           flutter gen-l10n
           flutter analyze --no-fatal-infos

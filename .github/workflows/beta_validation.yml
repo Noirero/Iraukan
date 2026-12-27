@@ -65,7 +65,7 @@ jobs:
       - name: Test release metadata, draft boundaries and signing policy
         run: |
           set -euo pipefail
-          python3 -m unittest test.android_release_test
+          PYTHONPATH=test python3 -m unittest -v android_release_test
           classes="$(mktemp -d)"
           javac --release 17 -d "$classes" android/buildSrc/src/main/java/hiraukan/ProductionSigning.java \
             test/android/ProductionSigningTest.java
