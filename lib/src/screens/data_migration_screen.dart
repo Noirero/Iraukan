@@ -14,6 +14,18 @@ import '../services/download_service.dart';
 import '../services/migration_metadata.dart';
 import '../utils/string_utils.dart' show formatBytes;
 
+final migrationSizeProvider = FutureProvider.autoDispose.family<int?, bool>((ref, includeDownloads) async {
+  final custom = DownloadPathService.getCustomPath();
+  final root = custom != null && custom.isNotEmpty
+      ? Directory(custom)
+      : await DownloadService.instance.getDownloadDirectory();
+  return DataMigration(
+    root,
+    MigrationDocument(),
+    (_, _, _, _) {},
+  ).estimate(includeDownloads: includeDownloads);
+});
+
 class DataMigrationScreen extends ConsumerStatefulWidget {
   const DataMigrationScreen({super.key});
   @override
@@ -22,12 +34,20 @@ class DataMigrationScreen extends ConsumerStatefulWidget {
 
 class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
   bool _busy = false;
+  bool _includeDownloads = true;
   MigrationReport? _report;
   MigrationIssue? _error;
   MigrationPhase? _phase;
   String _title = '';
   int _bytes = 0, _total = 0;
   String t(String id, String en) => Localizations.localeOf(context).languageCode == 'id' ? id : en;
+
+  String _size(AsyncValue<int?> estimate) {
+    if (estimate.isLoading) return t('Menghitung ukuran…', 'Estimating size…');
+    final bytes = estimate.valueOrNull;
+    if (bytes == null) return t('Ukuran belum dapat dihitung.', 'Size estimate unavailable.');
+    return t('Perkiraan: ${formatBytes(bytes)}', 'Estimated size: ${formatBytes(bytes)}');
+  }
 
   String _reason(MigrationIssue issue) => switch (issue) {
     MigrationIssue.space => t(
@@ -157,6 +177,8 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
     setState(() {
       _busy = true;
       _phase = null;
+      _title = '';
+      _bytes = _total = 0;
       _error = null;
       _report = null;
     });
@@ -164,22 +186,27 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
     DataMigration? migration;
     var picked = false;
     try {
+      final metadataOnly = export && !_includeDownloads;
       final custom = DownloadPathService.getCustomPath();
-      if (custom != null && custom.isNotEmpty && !await Directory(custom).exists()) {
+      if (!metadataOnly && custom != null && custom.isNotEmpty && !await Directory(custom).exists()) {
         throw MigrationIssue.storage;
       }
       final queue = DownloadService.instance;
-      await queue.initialize();
-      if (queue.migrationBusy) throw MigrationIssue.busy;
-      final root = await queue.getDownloadDirectory();
+      if (!metadataOnly) {
+        await queue.initialize();
+        if (queue.migrationBusy) throw MigrationIssue.busy;
+      }
+      final root = metadataOnly && custom != null && custom.isNotEmpty
+          ? Directory(custom)
+          : await queue.getDownloadDirectory();
       picked = await doc.pick(export);
       if (!picked || !mounted) return;
-      if (custom != DownloadPathService.getCustomPath() || !await root.exists()) {
+      if (!metadataOnly && (custom != DownloadPathService.getCustomPath() || !await root.exists())) {
         throw MigrationIssue.changed;
       }
       migration = DataMigration(root, doc, _progress);
       if (export) {
-        await migration.export();
+        await migration.export(includeDownloads: _includeDownloads);
       } else {
         await migration.import(
           resolve: (incoming, local, both) => _conflict(
@@ -218,6 +245,7 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
         }
       }
       if (mounted) {
+        if (picked && !export) ref.invalidate(migrationSizeProvider);
         setState(() {
           _report = migration?.report;
           _busy = false;
@@ -229,6 +257,8 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
   @override
   Widget build(BuildContext context) {
     final report = _report;
+    final full = ref.watch(migrationSizeProvider(true));
+    final metadata = ref.watch(migrationSizeProvider(false));
     final phase = switch (_phase) {
       MigrationPhase.scanning => t('Memeriksa karya', 'Checking works'),
       MigrationPhase.copying => t('Menyalin', 'Copying'),
@@ -257,20 +287,50 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
             const SizedBox(height: 12),
             Text(
               t(
-                'Unduhan lengkap, chapter, favorit, Mark, rating, koleksi, riwayat, progres dan pengaturan terpilih ikut disalin. Akun, PIN dan VPN tidak ikut. Simpan paket secara pribadi karena isinya tidak dienkripsi.',
-                'Copies completed downloads, chapters, favorites, marks, ratings, collections, history, progress and selected settings. Accounts, PINs and VPNs stay behind. Keep the unencrypted package private.',
+                'Kedua pilihan membawa Favorit, Mark, rating pribadi, Koleksi, Riwayat, progres dan pengaturan terpilih. Akun, PIN dan konfigurasi VPN tidak ikut. Paket tidak dienkripsi. Simpan secara pribadi.',
+                'Both options include favorites, marks, personal ratings, collections, history, progress and selected settings. Accounts, PINs and VPN settings stay behind. The package is unencrypted. Keep it private.',
               ),
             ),
             const SizedBox(height: 12),
             Text(
               t(
-                'Sumber tetap utuh. Biarkan layar ini terbuka. Bila terputus, ulangi dengan paket lengkap. Abaikan berkas .partial.',
-                'The source stays intact. Keep this screen open. If interrupted, retry with a complete package. Ignore .partial files.',
+                'Sumber tetap utuh. Biarkan layar ini terbuka. Bila terputus, ulangi prosesnya. Abaikan berkas .partial.',
+                'The source stays intact. Keep this screen open. If interrupted, try again. Ignore .partial files.',
               ),
             ),
             const SizedBox(height: 20),
+            Text(t('Isi paket ekspor', 'Export contents'), style: Theme.of(context).textTheme.titleMedium),
+            RadioGroup<bool>(
+              groupValue: _includeDownloads,
+              onChanged: (value) {
+                if (!_busy && value != null) setState(() => _includeDownloads = value);
+              },
+              child: Column(
+                children: [
+                  RadioListTile<bool>(
+                    contentPadding: EdgeInsets.zero,
+                    value: true,
+                    enabled: !_busy,
+                    title: Text(t('Bawa file unduhan', 'Include downloaded files')),
+                    subtitle: Text(
+                      '${t('Termasuk audio, chapter, sampul, subtitle dan bonus yang sudah diunduh.', 'Includes downloaded audio, chapters, covers, subtitles and extras.')}\n${_size(full)}',
+                    ),
+                  ),
+                  RadioListTile<bool>(
+                    contentPadding: EdgeInsets.zero,
+                    value: false,
+                    enabled: !_busy,
+                    title: Text(t('Metadata saja', 'Metadata only')),
+                    subtitle: Text(
+                      '${t('Tanpa file unduhan. Untuk mendengarkan secara offline, unduh lagi audio yang belum ada di tujuan.', 'No downloaded files. For offline listening, download any audio missing on the destination.')}\n${_size(metadata)}',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             FilledButton.icon(
-              onPressed: _busy ? null : () => _run(true),
+              onPressed: _busy || full.isLoading || metadata.isLoading ? null : () => _run(true),
               icon: const Icon(Icons.folder_open),
               label: Text(t('Ekspor ke folder', 'Export to folder')),
             ),
@@ -292,6 +352,13 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
               ),
             if (report != null) ...[
               if (report.document != null) SelectableText(report.document!),
+              if (report.metadataOnly)
+                Text(
+                  t(
+                    'Metadata saja · File unduhan tidak diubah.',
+                    'Metadata only · Downloaded files are unchanged.',
+                  ),
+                ),
               Semantics(
                 liveRegion: true,
                 child: Text(

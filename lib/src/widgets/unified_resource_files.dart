@@ -26,10 +26,24 @@ import '../services/translation_service.dart';
 import '../sources/ero_voice_source_adapter.dart';
 import '../sources/unified_source_models.dart';
 import '../utils/file_tree_utils.dart';
+import '../utils/file_icon_utils.dart';
 import '../utils/local_file_url.dart';
 import '../utils/string_utils.dart' show formatBytes;
 
 final unifiedDownloadsProvider = Provider((ref) => DownloadService.instance);
+
+// Metadata-only records retain their position but have no playback URL.
+// Re-enable them only for the matching, verified download on this device.
+AudioTrack? playableSavedTrack(WidgetRef ref, AudioTrack track) {
+  if (track.url.isNotEmpty) return track;
+  final id = track.workId;
+  if (id == null || track.hash == null) return null;
+  final source = UnifiedSourceKind.values.where((kind) => kind.id == track.sourceKey).firstOrNull ??
+      UnifiedSourceKind.asmrOne;
+  final path = ref.watch(unifiedOfflineProvider((id, source))).valueOrNull?[track.hash];
+  if (path == null || !FileIconUtils.isAudioFile({'title': path})) return null;
+  return track.copyWith(url: LocalFileUrl.fromPath(path), playbackHeaders: const {});
+}
 
 // Share the same on-disk check between detail and History. Queue progress
 // from other works must not trigger another scan of every completed file.

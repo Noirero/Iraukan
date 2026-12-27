@@ -67,8 +67,11 @@ class HistoryWorkCard extends ConsumerWidget {
     final hasSourcePath = isUnifiedExternal && pathSource != null && pathSource == source;
     final work = hasSourcePath ? record.work.copyWith(sourceUrl: track!.sourcePath) : record.work;
     final showAgeRating = ref.watch(workCardDisplayProvider).showAgeRating;
+    final needsFile = track != null && track.url.isEmpty;
+    final missing = needsFile && (track.workId != work.id || playableSavedTrack(ref, track) == null);
     final canResume =
         track != null &&
+        !missing &&
         (source != UnifiedSourceKind.eroVoice ||
             (record.lastPositionMs > 0 &&
                 track.workId == work.id &&
@@ -83,7 +86,7 @@ class HistoryWorkCard extends ConsumerWidget {
     if (resumeLabel != null) {
       if (!canResume || record.lastPositionMs <= 0) return const SizedBox.shrink();
       return TextButton(
-        onPressed: () => isUnifiedExternal
+        onPressed: () => isUnifiedExternal || needsFile
             ? _resumeUnifiedPlayback(context, ref, work, source)
             : _resumePlayback(context, ref),
         child: Text(resumeLabel!),
@@ -192,6 +195,20 @@ class HistoryWorkCard extends ConsumerWidget {
                       right: 8,
                       child: AgeRatingChip(age: work.age, compact: true),
                     ),
+                  if (missing)
+                    Positioned(
+                      left: 8,
+                      bottom: 8,
+                      right: 8,
+                      child: Material(
+                        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                        child: Text(
+                          Localizations.localeOf(context).languageCode == 'id' ? 'Belum diunduh' : 'Not downloaded',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.labelMedium,
+                        ),
+                      ),
+                    ),
                   if (canResume)
                     Positioned(
                       right: 8,
@@ -202,7 +219,7 @@ class HistoryWorkCard extends ConsumerWidget {
                         elevation: 4,
                         child: InkWell(
                           customBorder: const CircleBorder(),
-                          onTap: () => isUnifiedExternal
+                          onTap: () => isUnifiedExternal || needsFile
                               ? _resumeUnifiedPlayback(context, ref, work, source)
                               : _resumePlayback(context, ref),
                           child: Padding(
@@ -527,14 +544,15 @@ class HistoryWorkCard extends ConsumerWidget {
 
     // Do not resolve a network stream or fall back to a historical URL for
     // a download-only work. Verify the same task again at the time of use.
-    if (source == UnifiedSourceKind.eroVoice) {
+    if (source == UnifiedSourceKind.eroVoice || lastTrack.url.isEmpty) {
       try {
         final path = await ref
             .read(unifiedDownloadsProvider)
             .getDownloadedFilePath(work.id, lastTrack.hash);
         if (!context.mounted) return;
-        if (path == null || !EroVoiceFile.audio.contains(EroVoiceFile.extension(path))) {
-          ref.invalidate(unifiedOfflineProvider((work.id, UnifiedSourceKind.eroVoice)));
+        if (path == null ||
+            (source == UnifiedSourceKind.eroVoice && !EroVoiceFile.audio.contains(EroVoiceFile.extension(path)))) {
+          ref.invalidate(unifiedOfflineProvider((work.id, source ?? UnifiedSourceKind.asmrOne)));
           return;
         }
         final controller = ref.read(audioPlayerControllerProvider.notifier);

@@ -342,6 +342,7 @@ void main() {
     expect(find.text('JapaneseASMR'), findsOneWidget);
     expect(find.text('Continue listening'), findsNothing);
     for (final layout in LibraryLayout.values) {
+      expect(find.text('Not downloaded'), findsOneWidget);
       final surface = tester.widget<WorkCardSurface>(find.byType(WorkCardSurface));
       expect(surface.list, layout == LibraryLayout.list);
       expect(surface.details == null, layout == LibraryLayout.cover);

@@ -10,6 +10,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
+import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/models/download_task.dart';
 import 'package:kikoeru_flutter/src/models/history_record.dart';
 import 'package:kikoeru_flutter/src/models/listening_moment.dart';
@@ -249,6 +250,153 @@ void main() {
     expect(repeated.existing, 1);
     expect(prefs.getInt('theme_mode'), 2);
     expect(queue.tasks.where((t) => t.hash == hash), hasLength(1));
+  });
+
+  test('estimates match both documents; default export keeps the original full format', () async {
+    await write(source, 'EroVoice/album.rar.browser.downloading', 'partial');
+    final migration = service(source);
+    final full = await migration.estimate(includeDownloads: true);
+    final small = await migration.estimate(includeDownloads: false);
+    expect(full, greaterThan(small!));
+    expect(doc.created, isFalse);
+    expect(migration.report.omissions, isEmpty);
+    final report = await migration.export();
+    expect(report.metadataOnly, isFalse);
+    expect(report.omissions.values.single, 1);
+    expect(doc.bytes.length, full);
+    expect(ascii.decode(doc.bytes.take(8).toList()), 'HIRAU001');
+    final size = ByteData.sublistView(Uint8List.fromList(doc.bytes.sublist(8, 12))).getUint32(0);
+    final JsonMap header = jsonDecode(utf8.decode(doc.bytes.sublist(44, 44 + size)));
+    expect(header.containsKey('metadataOnly'), isFalse);
+    await select(target);
+    expect((await restore()).copied, 1);
+    expect(await file(target, audio).readAsString(), 'fixture-audio');
+  });
+
+  test('metadata alone keeps library records, chapters and progress without playable files', () async {
+    final track = AudioTrack(
+      id: 'rain-2',
+      title: 'Rain',
+      workId: work.id,
+      hash: hash,
+      sourceKey: 'hentai_asmr',
+      sourceTrackId: 'rain-2',
+      url: 'file://${file(source, audio).path}',
+      startOffset: const Duration(seconds: 5),
+      playbackHeaders: const {'Cookie': 'dummy-secret'},
+    );
+    await history.addOrUpdate(
+      HistoryRecord(work: work, lastPlayedTime: now, lastTrack: track, lastPositionMs: 3100),
+    );
+    await ListeningMomentService.instance.save([
+      ListeningMoment(
+        id: '1',
+        trackIdentity: 'rain',
+        track: track.copyWith(url: 'https://example.test/song'),
+        positionMs: 1200,
+        createdAt: now,
+      ),
+    ]);
+    await TrackPlaybackProgressStore.instance.save(track, const Duration(milliseconds: 3100));
+    await LocalCollectionService.instance.save([
+      LocalCollection(id: 'list', name: 'Rain', createdAt: now, updatedAt: now, works: [work]),
+    ]);
+    await marks.save([
+      LocalWorkMark(
+        key: 'source:RJ123456',
+        work: work,
+        isFavorite: true,
+        rating: 4,
+        status: LocalMarkStatus.listening,
+        updatedAt: now,
+      ),
+    ]);
+    await prefs.setInt('theme_mode', 2);
+    for (final key in ['account', 'pin', 'token', 'cookie', 'vpn_config', 'password']) {
+      await prefs.setString(key, 'dummy-$key');
+    }
+    final migration = service(source);
+    final size = await migration.estimate(includeDownloads: false);
+    final report = await migration.export(includeDownloads: false);
+    expect(report.metadataOnly, isTrue);
+    expect(report.records, 4);
+    expect(report.copied, 0);
+    expect(doc.bytes.length, size);
+    expect(phases, isEmpty);
+    final payload = utf8.decode(doc.bytes.sublist(44));
+    expect(jsonDecode(payload)['works'], isEmpty);
+    for (final value in ['dummy-', 'fixture-audio', 'example.test/song', source.path, 'hiraukan-file:']) {
+      expect(payload, isNot(contains(value)));
+    }
+    expect(await file(source, audio).readAsString(), 'fixture-audio');
+    await select(target);
+    final result = await restore();
+    expect(result.metadataOnly, isTrue);
+    expect(result.records, 4);
+    expect(result.failures, isEmpty);
+    expect(target.listSync(), isEmpty);
+    expect(queue.tasks, isEmpty);
+    expect(await queue.getDownloadedFilePath(work.id, hash), isNull);
+    final row = (await history.getAllHistory()).single;
+    expect(row.lastPositionMs, 3100);
+    expect(row.lastTrack!.url, isEmpty);
+    expect(row.lastTrack!.startOffset, track.startOffset);
+    expect((await ListeningMomentService.instance.load()).single.track.url, isEmpty);
+    expect((await TrackPlaybackProgressStore.instance.load(row.lastTrack!))!.position.inMilliseconds, 3100);
+    expect((await LocalCollectionService.instance.load()).single.works.single.id, work.id);
+    final mark = (await marks.load()).single;
+    expect(mark.isFavorite, isTrue);
+    expect(mark.rating, 4);
+    expect(mark.status, LocalMarkStatus.listening);
+    expect(prefs.getInt('theme_mode'), 2);
+    expect((await restore()).records, 0);
+    expect(await service(target).estimate(includeDownloads: false), isNotNull);
+  });
+
+  test('metadata replacement cannot touch existing audio or its queue', () async {
+    await prefs.setInt('theme_mode', 2);
+    await service(source).export(includeDownloads: false);
+    await select(target);
+    await prefs.setInt('theme_mode', 1);
+    await write(target, 'work_metadata.json', jsonEncode(work));
+    final existing = await write(target, audio, 'keep');
+    await queue.initialize();
+    final saved = prefs.getString('download_tasks');
+    expect(queue.tasks, isNotEmpty);
+    final result = await restore(
+      choice: ConflictChoice.replace,
+      resolve: (_, _, _) async => fail('metadata must never offer a folder swap'),
+    );
+    expect(result.conflicts, 1);
+    expect(prefs.getInt('theme_mode'), 2);
+    expect(await existing.readAsString(), 'keep');
+    expect(prefs.getString('download_tasks'), saved);
+    expect(target.listSync(), hasLength(1));
+  });
+
+  test('unavailable downloads leave a usable metadata estimate, space check and checksum', () async {
+    final migration = service(Directory('${temp.path}/unmounted'));
+    expect(await migration.estimate(includeDownloads: true), isNull);
+    final size = (await migration.estimate(includeDownloads: false))!;
+    doc.available = 256 * 1024 * 1024 + size - 1;
+    await expectLater(migration.export(includeDownloads: false), throwsA(MigrationIssue.space));
+    expect(doc.created, isFalse);
+    doc.available++;
+    await migration.export(includeDownloads: false);
+    expect(doc.bytes.length, size);
+    doc.bytes.last ^= 1;
+    await select(target);
+    await expectLater(restore(), throwsA(MigrationIssue.damaged));
+    expect(target.listSync(), isEmpty);
+  });
+
+  test('a metadata-only declaration cannot smuggle a file into the destination', () async {
+    await service(source).export();
+    doc.edit((header) => header['metadataOnly'] = true);
+    await select(target);
+    await expectLater(restore(), throwsA(MigrationIssue.damaged));
+    expect(target.listSync(), isEmpty);
+    expect(queue.tasks, isEmpty);
   });
 
   test('same title and numeric slot are not shared identity; skip and replace are explicit', () async {
@@ -565,9 +713,16 @@ void main() {
   });
 
   testWidgets('large text in both palettes exposes labeled actions to accessibility', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     for (final id in [true, false]) {
       await tester.pumpWidget(
         ProviderScope(
+          key: ValueKey(id),
+          overrides: [
+            migrationSizeProvider.overrideWith((_, include) async => include ? (id ? 2097152 : null) : 512),
+          ],
           child: MaterialApp(
             locale: Locale(id ? 'id' : 'en'),
             supportedLocales: const [Locale('en'), Locale('id')],
@@ -581,7 +736,20 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.drag(find.byType(ListView), const Offset(0, -3000));
+      final full = find.text(id ? 'Bawa file unduhan' : 'Include downloaded files');
+      final small = find.text(id ? 'Metadata saja' : 'Metadata only');
+      await tester.scrollUntilVisible(full, 300, scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
+      bool selection() => tester.widget<RadioGroup<bool>>(find.byType(RadioGroup<bool>)).groupValue!;
+      expect(selection(), isTrue);
+      expect(find.textContaining(id ? 'Perkiraan: 2.0 MB' : 'Size estimate unavailable.'), findsOneWidget);
+      expect(find.textContaining(id ? 'Perkiraan: 512 B' : 'Estimated size: 512 B'), findsOneWidget);
+      await tester.ensureVisible(small);
+      await tester.pumpAndSettle();
+      await tester.tap(small);
+      await tester.pumpAndSettle();
+      expect(selection(), isFalse);
+      await tester.drag(find.byType(ListView), const Offset(0, -1200));
       await tester.pumpAndSettle();
       expect(find.bySemanticsLabel(id ? 'Ekspor ke folder' : 'Export to folder'), findsOneWidget);
       expect(find.bySemanticsLabel(id ? 'Impor paket migrasi' : 'Import migration package'), findsOneWidget);

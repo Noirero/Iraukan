@@ -291,7 +291,7 @@ class DataMigration {
     return cleanWork(first.workMetadata ?? {'id': id, 'title': first.workTitle}, id);
   }
 
-  Future<_Work?> _scan(int id, Directory dir, {bool local = false}) async {
+  Future<_Work?> _scan(int id, Directory dir, {bool local = false, bool estimating = false}) async {
     final meta = await _metadata(id, dir);
     final files = <JsonMap>[];
     final tasks = <String, DownloadTask>{};
@@ -341,12 +341,13 @@ class DataMigration {
         report.omit(id, ExportOmission.privateFile, relative);
         continue;
       }
-      final digest = await _hash(entry);
+      // The manifest always stores 64 hex digits. Only real exports read and hash media.
+      final digest = estimating ? '0' * 64 : await _hash(entry);
       final task = tasks[relative];
       final length = await entry.length();
       final expected = task?.totalBytes ?? task?.downloadedBytes ?? 0;
       if (length == 0 || (expected > 0 && expected != length)) throw MigrationIssue.damaged;
-      if (task?.isHls == true && task!.hls!['digest'] != digest) throw MigrationIssue.damaged;
+      if (!estimating && task?.isHls == true && task!.hls!['digest'] != digest) throw MigrationIssue.damaged;
       files.add({
         'path': relative,
         'bytes': length,
@@ -387,13 +388,14 @@ class DataMigration {
     return work;
   }
 
-  Future<MigrationReport> export() async {
-    final dirs = await _directories();
+  Future<({Map<int, Directory> dirs, List<_Work> works, JsonMap snapshot, Uint8List header, int bytes})>
+  _prepare({required bool includeDownloads, required bool estimating}) async {
+    final dirs = includeDownloads ? await _directories() : <int, Directory>{};
     final works = <_Work>[];
     for (final entry in dirs.entries) {
       progress(MigrationPhase.scanning, '#${entry.key}', 0, 0);
       try {
-        final work = await _scan(entry.key, entry.value);
+        final work = await _scan(entry.key, entry.value, estimating: estimating);
         if (work != null) works.add(work);
       } on MigrationIssue catch (e) {
         if (e == MigrationIssue.unsafe) rethrow;
@@ -406,14 +408,34 @@ class DataMigration {
       root.path,
       {for (final w in works) w.id: w.paths},
       exporting: true,
+      metadataOnly: !includeDownloads,
       folders: dirs.map((id, d) => MapEntry(id, p.basename(d.path))),
     );
-    final payload = jsonEncode({...snapshot, 'works': works});
+    final payload = jsonEncode({...snapshot, if (!includeDownloads) 'metadataOnly': true, 'works': works});
     if (containsMigrationSecret(payload)) throw MigrationIssue.unsafe;
     final header = utf8.encode(payload);
     if (header.length > _maxHeader) throw MigrationIssue.unsupported;
-    _total = works.fold<int>(0, (sum, w) => sum + w.size);
-    if (await document.space() < _total + header.length + 44 + storageReserve) throw MigrationIssue.space;
+    final bytes = works.fold<int>(44 + header.length, (sum, w) => sum + w.size);
+    return (dirs: dirs, works: works, snapshot: snapshot, header: header, bytes: bytes);
+  }
+
+  Future<int?> estimate({required bool includeDownloads}) async {
+    // Preview omissions and counts must never affect the actual export report.
+    final preview = DataMigration(root, document, (_, _, _, _) {});
+    try {
+      return (await preview._prepare(includeDownloads: includeDownloads, estimating: true)).bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<MigrationReport> export({bool includeDownloads = true}) async {
+    final (:dirs, :works, :snapshot, :header, :bytes) = await _prepare(
+      includeDownloads: includeDownloads,
+      estimating: false,
+    );
+    _total = bytes - header.length - 44;
+    if (await document.space() < bytes + storageReserve) throw MigrationIssue.space;
     await document.create();
     await document.write(
       Uint8List.fromList([
@@ -538,9 +560,12 @@ class DataMigration {
     final payload = utf8.decode(header);
     if (containsMigrationSecret(payload)) throw MigrationIssue.unsafe;
     final JsonMap data = jsonDecode(payload);
+    if (data.containsKey('metadataOnly') && data['metadataOnly'] is! bool) throw MigrationIssue.damaged;
+    report.metadataOnly = data['metadataOnly'] == true;
+    if (report.metadataOnly && (data['works'] as List).isNotEmpty) throw MigrationIssue.damaged;
     final works = _parse(data);
     final verify = expected != null;
-    final folders = verify ? <int, Directory>{} : await _directories();
+    final folders = verify || report.metadataOnly ? <int, Directory>{} : await _directories();
     final locations = <String, int>{};
     if (!verify) {
       await _checkDestination();
@@ -639,6 +664,7 @@ class DataMigration {
         root.path,
         accepted,
         exporting: false,
+        metadataOnly: report.metadataOnly,
         folders: folders.map((id, d) => MapEntry(id, p.basename(d.path))),
       );
       await _checkDestination();

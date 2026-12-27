@@ -35,6 +35,7 @@ enum ExportOmission { unfinished, missing, format, privateFile, emptyFolder }
 enum ConflictChoice { skip, replace, both }
 
 class MigrationReport {
+  bool metadataOnly = false;
   int copied = 0, existing = 0, conflicts = 0, skipped = 0, records = 0, settings = 0;
   final failures = <String, MigrationIssue>{};
   // Only counts and short extensions reach the UI, never paths or task URLs.
@@ -127,14 +128,17 @@ void rewriteTracks(
   String root,
   Map<int, Set<String>> files, {
   required bool exporting,
+  bool metadataOnly = false,
   Map<int, String> folders = const {},
 }) {
   void rewrite(JsonMap track, int? workId) {
     track.remove('playbackHeaders');
     track.remove('subtitleWorkDirPath');
+    // Keep the logical track and position, never a playable source-device URL.
+    if (metadataOnly) track['url'] = '';
     for (final field in ['url', 'artworkUrl', 'lyricUrl', 'sourcePath']) {
       final value = track[field];
-      if (value is! String) continue;
+      if (value is! String || value.isEmpty) continue;
       final folder = p.join(root, folders[workId] ?? '$workId');
       final path = LocalFileUrl.pathFromUrlOrPath(value)!;
       if (exporting && p.isAbsolute(path) && p.isWithin(folder, path)) {

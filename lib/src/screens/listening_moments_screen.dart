@@ -6,6 +6,7 @@ import '../models/listening_moment.dart';
 import '../providers/audio_provider.dart';
 import '../providers/listening_moments_provider.dart';
 import '../widgets/privacy_blur_cover.dart';
+import '../widgets/unified_resource_files.dart' show playableSavedTrack;
 
 class ListeningMomentsScreen extends ConsumerWidget {
   const ListeningMomentsScreen({super.key});
@@ -124,6 +125,7 @@ class _MomentTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
     final artwork = moment.track.artworkUrl;
+    final track = playableSavedTrack(ref, moment.track);
 
     return Card(
       margin: EdgeInsets.zero,
@@ -137,7 +139,7 @@ class _MomentTile extends ConsumerWidget {
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
-        onTap: () => _play(context, ref),
+        onTap: track == null ? null : () => _play(context, ref, track),
         child: Padding(
           padding: const EdgeInsets.all(10),
           child: Row(
@@ -164,6 +166,8 @@ class _MomentTile extends ConsumerWidget {
                             fontWeight: FontWeight.w800,
                           ),
                     ),
+                    if (track == null)
+                      Text(Localizations.localeOf(context).languageCode == 'id' ? 'Belum diunduh' : 'Not downloaded'),
                     const SizedBox(height: 4),
                     Row(
                       children: [
@@ -244,10 +248,10 @@ class _MomentTile extends ConsumerWidget {
     );
   }
 
-  Future<void> _play(BuildContext context, WidgetRef ref) async {
+  Future<void> _play(BuildContext context, WidgetRef ref, AudioTrack track) async {
     try {
       final controller = ref.read(audioPlayerControllerProvider.notifier);
-      await controller.playTracks(<AudioTrack>[moment.track]);
+      await controller.playTracks(<AudioTrack>[track]);
       await controller.seekAndPersist(moment.position);
     } catch (error) {
       if (!context.mounted) return;
