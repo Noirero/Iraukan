@@ -11,6 +11,7 @@ import '../sources/source_html_parser.dart';
 import '../sources/unified_source_registry.dart';
 import 'browser_transfer.dart';
 import 'download_chapters.dart';
+import 'download_file_path_service.dart';
 import 'download_service.dart';
 import 'local_work_metadata_service.dart';
 import 'migration_metadata.dart';
@@ -115,9 +116,13 @@ const _mediaTypes = {
   '.tif',
   '.tiff',
 };
-bool _allowed(String path) {
+bool _supported(String path) {
   final ext = p.extension(path).toLowerCase();
-  return (_textTypes.contains(ext) || _mediaTypes.contains(ext)) &&
+  return _textTypes.contains(ext) || _mediaTypes.contains(ext);
+}
+
+bool _allowed(String path) {
+  return _supported(path) &&
       !RegExp(
         r'(?:^|[/_. -])(wireguard|vpn|credentials?|cookies?|token|passwords?|pin|private[_ -]?key)(?:$|[/_. -])',
         caseSensitive: false,
@@ -283,33 +288,56 @@ class DataMigration {
       return cleanWork(jsonDecode(await file.readAsString()), id);
     }
     final first = tasks.firstOrNull;
-    if (first == null) throw MigrationIssue.unsupported;
+    if (first == null) throw MigrationIssue.noMetadata;
     return cleanWork(first.workMetadata ?? {'id': id, 'title': first.workTitle}, id);
   }
 
-  Future<_Work> _scan(int id, Directory dir, {bool local = false}) async {
+  Future<_Work?> _scan(int id, Directory dir, {bool local = false}) async {
     final meta = await _metadata(id, dir);
     final files = <JsonMap>[];
-    final tasks = {for (final t in queue.tasks.where((t) => t.workId == id)) t.fileName: t};
-    if (tasks.length != queue.tasks.where((t) => t.workId == id).length) throw MigrationIssue.unsafe;
-    if (tasks.values.any((t) => t.status != DownloadStatus.completed)) throw MigrationIssue.busy;
+    final tasks = <String, DownloadTask>{};
+    for (final task in queue.tasks.where((t) => t.workId == id)) {
+      final path = DownloadFilePathService.normalizeRelativePath(task.fileName);
+      if (tasks.containsKey(path)) throw MigrationIssue.unsafe;
+      tasks[path] = task;
+    }
+    // Paused/failed tasks and leftover browser parts can share a work with
+    // finished tracks. Never replace a destination containing either.
+    final unfinished = {
+      for (final entry in tasks.entries)
+        if (entry.value.status != DownloadStatus.completed) entry.key,
+    };
+    if (local && unfinished.isNotEmpty) throw MigrationIssue.busy;
+    final parts = <String>{};
+    var excluded = false;
     await for (final entry in dir.list(recursive: true, followLinks: false)) {
       if (entry is Link) throw MigrationIssue.unsafe;
       if (entry is! File) continue;
       final relative = p.relative(entry.path, from: dir.path);
       if (relative == _meta) continue;
-      if (relative.endsWith('.downloading')) throw MigrationIssue.busy;
+      if (relative.endsWith('.downloading')) {
+        if (local) throw MigrationIssue.busy;
+        final finalName = relative.replaceFirst(
+          RegExp(r'(?:\.browser|\.mux|\.hls(?:\.\d+)?|(?<=\.m4a)\.vtt)?\.downloading$'),
+          '',
+        );
+        parts.add(finalName);
+        continue;
+      }
+      if (unfinished.contains(relative)) continue;
       if (!_allowed(relative)) {
-        if (local) throw MigrationIssue.unsupported;
+        report.omit(id, _supported(relative) ? ExportOmission.privateFile : ExportOmission.format, relative);
+        if (local) throw MigrationIssue.noCompleteFiles;
         tasks.remove(relative);
-        report.skipped++;
+        excluded = true;
         continue;
       }
       await _regular(dir, relative);
       if (_textTypes.contains(p.extension(relative).toLowerCase()) && await _sensitiveText(entry)) {
         if (local) throw MigrationIssue.unsafe;
         tasks.remove(relative);
-        report.skipped++;
+        excluded = true;
+        report.omit(id, ExportOmission.privateFile, relative);
         continue;
       }
       final digest = await _hash(entry);
@@ -327,7 +355,34 @@ class DataMigration {
     }
     files.sort((a, b) => (a['path'] as String).compareTo(b['path']));
     final work = _Work(meta, files);
-    if (files.isEmpty || !work.paths.containsAll(tasks.keys)) throw MigrationIssue.unsupported;
+    final paths = work.paths;
+    if (local) {
+      if (!paths.containsAll(tasks.keys)) throw MigrationIssue.missingFiles;
+      if (files.isEmpty) throw MigrationIssue.noResources;
+      return work;
+    }
+    for (final path in {...unfinished, ...parts}) {
+      report.omit(id, ExportOmission.unfinished, path);
+    }
+    // A final file shadowed by its own part has ambiguous completion. Keep
+    // the same protection as DownloadService._completeFile.
+    if (parts.any(paths.contains)) throw MigrationIssue.partialConflict;
+    final missing = tasks.keys.where(
+      (path) => !unfinished.contains(path) && !parts.contains(path) && !paths.contains(path),
+    );
+    for (final path in missing) {
+      report.omit(id, ExportOmission.missing, path);
+    }
+    if (files.isEmpty) {
+      if (excluded || unfinished.isNotEmpty || parts.isNotEmpty) throw MigrationIssue.noCompleteFiles;
+      if (tasks.isNotEmpty || (meta['children'] as List?)?.isNotEmpty == true) {
+        throw MigrationIssue.missingFiles;
+      }
+      report.omit(id, ExportOmission.emptyFolder);
+      report.skipped++;
+      return null;
+    }
+    if (work.tasks().isEmpty) throw MigrationIssue.noResources;
     return work;
   }
 
@@ -337,7 +392,8 @@ class DataMigration {
     for (final entry in dirs.entries) {
       progress(MigrationPhase.scanning, '#${entry.key}', 0, 0);
       try {
-        works.add(await _scan(entry.key, entry.value));
+        final work = await _scan(entry.key, entry.value);
+        if (work != null) works.add(work);
       } on MigrationIssue catch (e) {
         if (e == MigrationIssue.unsafe) rethrow;
         report.failures['#${entry.key}'] = e;
@@ -602,7 +658,7 @@ class DataMigration {
     final tasks = w.tasks();
     final incomingPaths = w.paths;
     if (old != null) {
-      final local = await _scan(w.id, old, local: true);
+      final local = (await _scan(w.id, old, local: true))!;
       final existing = {for (final f in local.files) f['path']: f};
       final same = _identity(w.meta) != null && _identity(w.meta) == _identity(local.meta);
       final compatible =

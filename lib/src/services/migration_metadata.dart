@@ -14,13 +14,39 @@ import 'track_playback_progress_store.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
-enum MigrationIssue { unsafe, damaged, space, busy, changed, storage, metadata, unsupported }
+enum MigrationIssue {
+  unsafe,
+  damaged,
+  space,
+  busy,
+  changed,
+  storage,
+  metadata,
+  unsupported,
+  missingFiles,
+  noMetadata,
+  noCompleteFiles,
+  partialConflict,
+  noResources,
+}
+
+enum ExportOmission { unfinished, missing, format, privateFile, emptyFolder }
 
 enum ConflictChoice { skip, replace, both }
 
 class MigrationReport {
   int copied = 0, existing = 0, conflicts = 0, skipped = 0, records = 0, settings = 0;
   final failures = <String, MigrationIssue>{};
+  // Only counts and short extensions reach the UI, never paths or task URLs.
+  final omissions = <({int id, ExportOmission reason, String format}), int>{};
+
+  void omit(int id, ExportOmission reason, [String path = '']) {
+    final ext = p.extension(path).toLowerCase();
+    final format = RegExp(r'^\.[a-z0-9]{1,12}$').hasMatch(ext) ? ext : '';
+    final key = (id: id, reason: reason, format: format);
+    omissions[key] = (omissions[key] ?? 0) + 1;
+  }
+
   String? document;
 }
 

@@ -55,14 +55,60 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
       'Some records could not be restored. Check the destination before retrying.',
     ),
     MigrationIssue.unsupported => t(
-      'Pilih paket lengkap dari penyimpanan internal. Beberapa format tidak didukung.',
-      'Choose a complete package on internal storage. Some formats are unsupported.',
+      'Pilih berkas .hiraukan yang sudah selesai di penyimpanan internal. Periksa juga apakah isi paket cocok dengan versi ini.',
+      'Choose a finished .hiraukan file on internal storage. Check that this version supports the package contents.',
+    ),
+    MigrationIssue.noMetadata => t(
+      'Tidak ada data karya atau catatan unduhan untuk mengenali folder ini.',
+      'No work details or download records identify this folder.',
+    ),
+    MigrationIssue.missingFiles => t(
+      'Daftar berkas masih ada, tetapi berkasnya tidak ditemukan di folder karya. Periksa lokasi unduhan.',
+      'Files are listed but missing from the work folder. Check the download location.',
+    ),
+    MigrationIssue.noCompleteFiles => t(
+      'Karya ini tidak dapat disalin dengan aman. Lihat rincian di bawah.',
+      'This work could not be copied safely. See details below.',
+    ),
+    MigrationIssue.partialConflict => t(
+      'Berkas akhir dan unduhan sementara untuk berkas yang sama ditemukan. Periksa statusnya di Unduhan.',
+      'A final file and its temporary download both exist. Check its status in Downloads.',
+    ),
+    MigrationIssue.noResources => t(
+      'Tidak ada berkas karya yang dapat dibuka dari folder ini. Sampul saja tidak cukup.',
+      'No usable work files found in this folder. A cover alone is not enough.',
     ),
     MigrationIssue.storage => t(
       'Gagal membaca atau menyimpan. Periksa izin dan ruang lalu ulangi.',
       'Read or write failed. Check permissions and space, then retry.',
     ),
   };
+
+  String _omission(ExportOmission reason, String extension) {
+    final kind = extension.isEmpty ? t('Tanpa format yang dikenali', 'Unrecognized format') : extension;
+    return switch (reason) {
+      ExportOmission.emptyFolder => t(
+        'Hanya ada informasi karya. Folder kosong dilewati.',
+        'Only work details remain. Skipped the empty folder.',
+      ),
+      ExportOmission.unfinished => t(
+        '$kind: unduhan belum selesai atau ada berkas sementara. Periksa Unduhan. Sumber tetap utuh.',
+        '$kind: unfinished download or temporary file. Check Downloads. The source is untouched.',
+      ),
+      ExportOmission.missing => t(
+        '$kind: tercatat di Unduhan tetapi tidak ditemukan di folder karya.',
+        '$kind: listed in Downloads but missing from the work folder.',
+      ),
+      ExportOmission.privateFile => t(
+        '$kind: nama atau isi berkas mungkin memuat data pribadi.',
+        '$kind: the file name or contents may include private data.',
+      ),
+      ExportOmission.format => t(
+        '$kind: format ini belum bisa diperiksa dengan aman untuk migrasi.',
+        '$kind: this format cannot yet be checked safely for migration.',
+      ),
+    };
+  }
 
   Future<ConflictChoice> _conflict(String message, bool both) async {
     if (!mounted) return ConflictChoice.skip;
@@ -256,6 +302,12 @@ class _DataMigrationScreenState extends ConsumerState<DataMigrationScreen> {
                 ),
               ),
               for (final e in report.failures.entries) Text('${e.key}: ${_reason(e.value)}'),
+              if (report.omissions.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(t('Tidak ikut disalin', 'Not copied'), style: Theme.of(context).textTheme.titleMedium),
+                for (final e in report.omissions.entries)
+                  Text('#${e.key.id} · ${e.value} × ${_omission(e.key.reason, e.key.format)}'),
+              ],
               if (report.document == null && report.settings > 0)
                 Text(
                   t(

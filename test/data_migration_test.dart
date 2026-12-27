@@ -357,15 +357,140 @@ void main() {
     expect(await other.exists(), isTrue);
   });
 
-  test('an unfinished file blocks its work, without deleting the source', () async {
+  test('a final file beside its own part is ambiguous and never published', () async {
     final partial = await write(source, '$audio.downloading', 'not done');
     final report = await service(source).export();
     expect(report.copied, 0);
-    expect(report.failures['#123456'], MigrationIssue.busy);
+    expect(report.failures['#123456'], MigrationIssue.partialConflict);
     expect(await partial.readAsString(), 'not done');
     await select(target);
     expect((await restore()).copied, 0);
     expect(queue.tasks, isEmpty);
+  });
+
+  test('an incomplete browser archive does not hide finished tracks and bonuses', () async {
+    const archive = 'EroVoice/album.rar';
+    final part = await write(source, '$archive.browser.downloading', 'private-dummy-bytes');
+    final resources = [
+      for (var i = 1; i <= 9; i++) 'EroVoice/$i.mp3',
+      'EroVoice/art.jpg',
+      'EroVoice/page.jpg',
+      'EroVoice/notes.txt',
+    ];
+    for (final path in resources) {
+      await write(source, path, 'finished $path');
+    }
+    await prefs.setString(
+      'download_tasks',
+      jsonEncode([
+        DownloadTask(
+          id: 'pending',
+          workId: work.id,
+          workTitle: work.title,
+          fileName: archive,
+          hash: 'ero_voice:browser:fixture',
+          status: DownloadStatus.failed,
+          downloadUrl: '',
+          createdAt: now,
+        ),
+      ]),
+    );
+    await queue.initialize();
+    final saved = prefs.getString('download_tasks');
+    final report = await service(source).export();
+    expect(report.copied, 1);
+    expect(report.failures, isEmpty);
+    expect(report.omissions, {(id: work.id, reason: ExportOmission.unfinished, format: '.rar'): 1});
+    expect(prefs.getString('download_tasks'), saved);
+    expect(await part.readAsString(), 'private-dummy-bytes');
+    expect(utf8.decode(doc.bytes, allowMalformed: true), isNot(contains('private-dummy-bytes')));
+    await select(target);
+    expect((await restore()).copied, 1);
+    for (final path in resources) {
+      expect(await file(target, path).readAsString(), 'finished $path');
+    }
+    expect(await file(target, '$archive.browser.downloading').exists(), isFalse);
+    expect(queue.tasks.any((t) => t.fileName == archive), isFalse);
+    expect((await restore()).existing, 1);
+  });
+
+  test('a leftover browser part without a queue row is skipped; destination parts block swaps', () async {
+    const partial = 'EroVoice/old.rar.browser.downloading';
+    await write(source, partial, 'incomplete');
+    final report = await service(source).export();
+    expect(report.copied, 1);
+    expect(report.omissions.keys.single.format, '.rar');
+    await select(target);
+    await write(target, 'work_metadata.json', jsonEncode(work));
+    final pending = await write(target, partial, 'keep');
+    final result = await restore(choice: ConflictChoice.replace);
+    expect(result.failures.values, contains(MigrationIssue.busy));
+    expect(await pending.readAsString(), 'keep');
+    expect(await file(target, audio).exists(), isFalse);
+  });
+
+  test('metadata listing missing files is not a format error or a completed work', () async {
+    final root = await temp.createTemp('missing');
+    await select(root);
+    final meta = await write(
+      root,
+      'work_metadata.json',
+      jsonEncode({
+        ...work.toJson(),
+        'children': [
+          for (var i = 0; i < 24; i++)
+            {'type': 'audio', 'title': '$i.mp3', 'localRelativePath': 'tracks/$i.mp3'},
+        ],
+      }),
+    );
+    final original = await meta.readAsString();
+    final report = await service(root).export();
+    expect(report.copied, 0);
+    expect(report.failures, {'#123456': MigrationIssue.missingFiles});
+    expect(report.omissions, isEmpty);
+    expect(await meta.readAsString(), original);
+    await select(target);
+    expect((await restore()).copied, 0);
+    expect(target.listSync(), isEmpty);
+  });
+
+  test('an empty folder with work details is skipped without a false format failure', () async {
+    final root = await temp.createTemp('empty');
+    await select(root);
+    await write(root, 'work_metadata.json', jsonEncode({...work.toJson(), 'children': []}));
+    await Directory(file(root, 'empty').path).create();
+    final report = await service(root).export();
+    expect(report.copied, 0);
+    expect(report.skipped, 1);
+    expect(report.failures, isEmpty);
+    expect(report.omissions.keys.single.reason, ExportOmission.emptyFolder);
+    await select(target);
+    expect((await restore()).copied, 0);
+    expect(target.listSync(), isEmpty);
+  });
+
+  test('unsupported and private files have separate reasons without exposing names or contents', () async {
+    await write(source, 'hidden-name.INI', 'dummy-private');
+    await write(source, 'sensitive.txt', 'PrivateKey=dummy-secret');
+    final report = await service(source).export();
+    expect(report.copied, 1);
+    expect(report.omissions, {
+      (id: work.id, reason: ExportOmission.format, format: '.ini'): 1,
+      (id: work.id, reason: ExportOmission.privateFile, format: '.txt'): 1,
+    });
+    expect(utf8.decode(doc.bytes, allowMalformed: true), isNot(contains('dummy-')));
+  });
+
+  test('an unsupported-only folder reports the extension and never publishes its contents', () async {
+    final root = await temp.createTemp('format');
+    await select(root);
+    await write(root, 'work_metadata.json', jsonEncode(work));
+    await write(root, 'setup.INI', 'dummy-private');
+    final report = await service(root).export();
+    expect(report.copied, 0);
+    expect(report.failures['#123456'], MigrationIssue.noCompleteFiles);
+    expect(report.omissions, {(id: work.id, reason: ExportOmission.format, format: '.ini'): 1});
+    expect(utf8.decode(doc.bytes, allowMalformed: true), isNot(contains('dummy-private')));
   });
 
   test('destination changing during confirmation cancels replacement', () async {
