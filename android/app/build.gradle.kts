@@ -1,3 +1,6 @@
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.X509Certificate
 import java.util.Properties
 
 plugins {
@@ -7,14 +10,43 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-val keystoreProperties = Properties()
-val keystorePropertiesFile = rootProject.file("key.properties")
-if (keystorePropertiesFile.exists()) {
-    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+// Never inherit the historical Android key.properties or a CI test key.
+fun externalFile(path: String): File {
+    val file = File(path)
+    require(file.isAbsolute && file.isFile &&
+        !file.canonicalFile.toPath().startsWith(rootDir.parentFile.canonicalFile.toPath())) {
+        "Hiraukan production signing requires private files outside the checkout."
+    }
+    return file.canonicalFile
 }
-val releaseKeystoreFile = keystoreProperties.getProperty("storeFile")?.let(rootProject::file)
-val hasReleaseKeystore = releaseKeystoreFile?.exists() == true
-val betaKeystoreFile = rootProject.file("hiraukan-beta-key.jks")
+
+val production = providers.environmentVariable("HIRAUKAN_PROD_SIGNING_FILE").orNull?.let { path ->
+    val props = Properties()
+    externalFile(path).inputStream().use { props.load(it) }
+    fun field(name: String) = requireNotNull(props.getProperty(name)?.takeIf { it.isNotBlank() }) {
+        "Missing Hiraukan production signing field: $name"
+    }
+    val store = KeyStore.getInstance(externalFile(field("storeFile")), field("storePassword").toCharArray())
+    val alias = field("keyAlias")
+    field("keyPassword")
+    require(store.isKeyEntry(alias))
+    val cert = store.getCertificate(alias) as X509Certificate
+    val fingerprint = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+        .joinToString("") { "%02x".format(it) }
+    require(fingerprint == field("certificateSha256").lowercase() &&
+        fingerprint != "c078bbb5af0d981625e1f05b52e0618c1111002c4ff2b2f11dc08a7bab702505" &&
+        fingerprint != "b49fcc1a879b7dab15f223f7431dfbee447dbe268d1578fc549340c430ddc87f" &&
+        !cert.subjectX500Principal.name.contains("CN=Android Debug", ignoreCase = true)) {
+        "Invalid Hiraukan production signing certificate."
+    }
+    props
+}
+
+androidComponents {
+    beforeVariants(selector().withFlavor("distribution" to "prod").withBuildType("release")) {
+        it.enable = production != null
+    }
+}
 
 android {
     // Only the userspace backend is used. Do not ship the root CLI tools.
@@ -49,17 +81,17 @@ android {
 
     signingConfigs {
         create("hiraukanBeta") {
-            storeFile = betaKeystoreFile
+            storeFile = rootProject.file("hiraukan-beta-key.jks")
             storePassword = "hiraukan-test-only-2026"
             keyAlias = "hiraukan-test"
             keyPassword = "hiraukan-test-only-2026"
         }
-        create("release") {
-            if (hasReleaseKeystore && releaseKeystoreFile != null) {
-                storeFile = releaseKeystoreFile
-                storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
+        production?.let { props ->
+            create("hiraukanProduction") {
+                storeFile = externalFile(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
             }
         }
     }
@@ -76,9 +108,7 @@ android {
         create("prod") {
             dimension = "distribution"
             manifestPlaceholders["appLabel"] = "Hiraukan"
-            if (hasReleaseKeystore) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            signingConfig = signingConfigs.findByName("hiraukanProduction")
         }
     }
 

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
 import 'package:kikoeru_flutter/src/screens/about_screen.dart';
+import 'package:kikoeru_flutter/src/services/hiraukan_update.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -42,12 +43,18 @@ void main() {
           return true;
         });
         addTearDown(() => messenger.setMockMethodCallHandler(launcher, null));
+        var checks = 0;
         await tester.pumpWidget(
           MaterialApp(
             locale: Locale(language),
             localizationsDelegates: S.localizationsDelegates,
             supportedLocales: S.supportedLocales,
-            home: const AboutScreen(),
+            home: AboutScreen(
+              check: () async {
+                checks++;
+                return (status: UpdateStatus.noRelease, version: null);
+              },
+            ),
           ),
         );
         await tester.pumpAndSettle();
@@ -60,18 +67,17 @@ void main() {
           findsOneWidget,
         );
 
-        final message = beta
-            ? 'Pembaruan Hiraukan belum tersedia melalui aplikasi.'
-            : 'Hiraukan updates are not yet available through the app.';
-        expect(find.text(message), findsOneWidget);
+        expect(checks, 0);
         await tester.tap(
           find.text(beta ? 'Periksa Pembaruan' : 'Check for Updates'),
         );
         await tester.pumpAndSettle();
+        expect(checks, 1);
         expect(
-          find.descendant(
-            of: find.byType(SnackBar),
-            matching: find.text(message),
+          find.text(
+            beta
+                ? 'Belum ada rilis Hiraukan Beta.'
+                : 'No Hiraukan releases yet.',
           ),
           findsOneWidget,
         );

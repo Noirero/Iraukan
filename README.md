@@ -1,21 +1,17 @@
 <div align="center">
-  <img src="assets/icons/app_icon_opaque.png" alt="KikoFlu" width="120" height="120">
+  <img src="assets/icons/app_icon_opaque.png" alt="Hiraukan" width="120" height="120">
 
-  # KikoFlu
+  # Hiraukan
 
   [English](README_EN.md) | [日本語](README_JA.md) | 简体中文
   
   一个跨平台同人音声客户端，支持连接 Kikoeru 自建服务器或在线服务
 
-  [![Flutter](https://img.shields.io/badge/Flutter-3.0+-02569B?logo=flutter)](https://flutter.dev)
+  [![Flutter](https://img.shields.io/badge/Flutter-3.44.7-02569B?logo=flutter)](https://flutter.dev)
   [![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#)
   [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 
-</div>
-
-<div align="center">
-  <img src="screenshots/8.png" width="900" alt="KikoFlu 截图">
 </div>
 
 ## 特性
@@ -65,7 +61,7 @@
 
 ### ⚙️ 设置
 - 多账户支持
-- 自定义服务器地址（[使用指南](https://github.com/pa-jesusf/KikoFlu/wiki/%E4%BD%BF%E7%94%A8%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF%E6%9C%8D%E5%8A%A1%E5%99%A8)），可测试连接延迟
+- 自定义服务器地址，可测试连接延迟
 - 自定义缓存大小限制与清理策略
 - 主题模式、配色方案自由选择
 - 翻译目标语言可单独设置，LLM 模式支持自定义目标语言
@@ -83,60 +79,22 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/pa-jesusf/KikoFlu/releases/latest) 下载最新版本。
-
-支持平台：Android（universal / arm64-v8a）、iOS（未签名 IPA）、Windows（安装包 / 便携版）、macOS（DMG）、Linux（x64 / arm64）
-
-### AltStore / SideStore
-
-iOS 用户可通过 AltStore 或 SideStore 添加软件源来安装和更新 KikoFlu：
-
-**源地址：** `https://raw.githubusercontent.com/pa-jesusf/KikoFlu/main/altstore-source.json`
-
----
+Android 版本可在[项目发布页](https://github.com/Noirero/Iraukan/releases)查看。Hiraukan 与 Hiraukan Beta 可并存，数据独立。请保留原安装及其下载文件。详情请参阅 [Android 分发与备份](docs/ANDROID_DISTRIBUTION.md)。
 
 ## 源码构建
 
-### 环境要求
-- Flutter SDK 3.44.1+
-- Dart SDK 3.12.1+
+Flutter 3.44.7 · JDK 17
 
 ```bash
-git clone https://github.com/pa-jesusf/KikoFlu.git
-cd KikoFlu
+git clone --branch beta https://github.com/Noirero/Iraukan.git
+cd Iraukan
 flutter pub get
+flutter gen-l10n
+flutter run --flavor beta
 ```
-
-### 构建命令
-
-| 平台 | 命令 |
-|------|------|
-| Android | `flutter build apk --release --split-per-abi` |
-| Windows | `flutter build windows --release` |
-| macOS | `flutter build macos --release` |
-| Linux | `flutter build linux --release` |
-| iOS | `./build_ios_xcode.sh` |
-
----
-
-## 相关项目
-
-- [Kikoeru](https://github.com/Number178/kikoeru-express) — 自建后端服务器
-- [asmr.one](https://www.asmr.one) — 在线服务
 
 ## 开源协议
 
-[GPL-3.0 License](LICENSE)
+[GPL-3.0](LICENSE) · Based on [KikoFlu / Kikoeru-Flutter](https://github.com/Meteor-Sage/Kikoeru-Flutter) by Meteor-Sage.
 
-## 联系方式
-
-- **问题反馈**：[Issues](https://github.com/pa-jesusf/KikoFlu/issues)
-- **交流群组**：[Telegram](https://t.me/+PrkiN-pZrXs4ZTU1)
-
----
-
-<div align="center">
-
-  **如果这个项目对你有帮助，请给个 ⭐ Star 支持一下！**
-
-</div>
+[Issues](https://github.com/Noirero/Iraukan/issues)

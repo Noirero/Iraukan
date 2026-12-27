@@ -21,6 +21,8 @@ class PortableBackupSanitizer {
     'accesskey',
     'accesskeyid',
     'password',
+    'pin',
+    'pinhash',
     'secret',
     'secretkey',
     'privatekey',
@@ -93,6 +95,11 @@ class PortableBackupSanitizer {
   bool _isSensitiveMapKey(String key) {
     final normalized = _normalizeKey(key);
     return _sensitiveMapKeys.contains(normalized) ||
+        normalized.endsWith('lockpin') ||
+        normalized.endsWith('pinhash') ||
+        normalized.contains('cookie') ||
+        normalized.endsWith('vpnconfig') ||
+        normalized.endsWith('wireguardconfig') ||
         normalized.endsWith('token') ||
         normalized.contains('authorization') ||
         normalized.contains('apikey') ||
@@ -108,7 +115,7 @@ class PortableBackupSanitizer {
 
   bool _isSensitiveQueryKey(String key) {
     final normalized = _normalizeKey(key);
-    return _sensitiveMapKeys.contains(normalized) ||
+    return _isSensitiveMapKey(key) ||
         normalized == 'key' ||
         normalized == 'auth' ||
         normalized == 'sig' ||
