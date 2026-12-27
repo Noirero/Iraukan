@@ -549,6 +549,8 @@ class _LibraryCard extends ConsumerWidget {
     final tags = work.tags ?? const [];
     final compact = ref.watch(libraryTagsProvider) == LibraryTags.compact;
     final coverOnly = layout == LibraryLayout.cover;
+    final missing = entry.downloads.isEmpty && ref.watch(libraryDownloadsProvider).asData != null;
+    final notDownloaded = id ? 'Belum diunduh' : 'Not downloaded';
     final mark = entry.mark;
     final local = entry.downloads.map((d) => d.cover).nonNulls.firstOrNull;
     final width = resolveWorkCoverCacheWidth(
@@ -620,6 +622,13 @@ class _LibraryCard extends ConsumerWidget {
                       ),
               ),
             ),
+            if (coverOnly && missing)
+              Positioned(
+                left: 6,
+                right: 6,
+                bottom: 6,
+                child: Align(alignment: Alignment.bottomLeft, child: pill(notDownloaded)),
+              ),
             if (!coverOnly && work is! LocalDownloadWork && (work.sourceId != null || work.id > 0))
               Positioned(
                 top: 6,
@@ -659,7 +668,9 @@ class _LibraryCard extends ConsumerWidget {
                       if (entry.audio != null)
                         pill('Offline', accent: true)
                       else if (entry.downloads.isNotEmpty)
-                        pill(id ? 'Tanpa audio offline' : 'No offline audio'),
+                        pill(id ? 'Tanpa audio offline' : 'No offline audio')
+                      else if (missing)
+                        pill(notDownloaded),
                       if (entry.bytes > 0) pill(formatBytes(entry.bytes)),
                       for (final tag in tags.take(compact ? 2 : tags.length)) pill(tag.name),
                       if (compact && tags.length > 2) pill('+${tags.length - 2}'),

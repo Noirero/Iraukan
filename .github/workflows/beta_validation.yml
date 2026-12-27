@@ -117,6 +117,7 @@ jobs:
             test/listening_moment_service_test.dart
             test/portable_backup_service_test.dart
             test/portable_backup_sanitizer_test.dart
+            test/data_migration_test.dart
             test/offline_package_service_test.dart
             test/player_buttons_default_hierarchy_test.dart
             test/player_buttons_persisted_order_test.dart
@@ -172,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence || "$GITHUB_REF_NAME" == feat/beta-data-migration ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
@@ -264,6 +265,7 @@ jobs:
           grep -r --include='*.xml' 'name="notificationTurnsOffWithoutAnActivityOrFlutterEngine"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="documentStartEndAndIdleRespectLocalPageAndExclusions"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="storedRarAndNestedZipYieldRealWav"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="migrationOnlyUsesSelectedLocalTreeAndFinishedDocuments"' build/app/outputs/androidTest-results
           grep -r --include='*.xml' 'name="clearingTheTabRemovesOnlyItsProfileCookies"' build/app/outputs/androidTest-results
           adb emu kill
           wait "$emu" || true

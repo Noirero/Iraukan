@@ -1,17 +1,32 @@
 """AVD route proof: accept two synthetic TLS ClientHellos, never serve a file."""
 import socket
 
-with socket.create_server(("127.0.0.1", 18058)) as server:
+hosts = (b"browser.test", b"download.test")
+received = set()
+with socket.create_server(("127.0.0.1", 18058)) as server, \
+        socket.create_server(("127.0.0.1", 18059)) as receipt:
     while True:
         with server.accept()[0] as client:
             client.settimeout(5)
             try:
-                header = client.recv(5, socket.MSG_WAITALL)
-                if header[:1] != b"\x16":
+                # A timed recv can return only the first TCP fragment.
+                with client.makefile("rb") as stream:
+                    header = stream.read(5)
+                    if len(header) != 5 or header[0] != 0x16:
+                        continue
+                    size = int.from_bytes(header[3:], "big")
+                    record = stream.read(size)
+                if len(record) != size or record[:1] != b"\x01":
                     continue
-                record = client.recv(int.from_bytes(header[3:], "big"), socket.MSG_WAITALL)
-                for host in (b"browser.test", b"download.test"):
-                    if record[:1] == b"\x01" and b"\x00" + len(host).to_bytes(2, "big") + host in record:
+                for host in hosts:
+                    if b"\x00" + len(host).to_bytes(2, "big") + host in record:
                         print("TLS received:", host.decode(), flush=True)
+                        received.add(host)
+                        break
             except OSError:
                 continue
+        # Let the emulator change VPN only after both names reached this runner.
+        if len(received) == len(hosts):
+            with receipt.accept()[0] as client:
+                client.sendall(b"Y")
+            received.clear()

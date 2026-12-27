@@ -22,6 +22,7 @@ import 'asr_benchmark_lab_screen.dart';
 import 'audio_extensions_screen.dart';
 import 'audio_format_settings_screen.dart';
 import 'blocked_items_screen.dart';
+import 'data_migration_screen.dart';
 import 'download_path_settings_screen.dart';
 import 'downloads_screen.dart';
 import 'kikoflu_features_settings_screen.dart';
@@ -386,6 +387,13 @@ class _SettingsHubScreenState extends ConsumerState<SettingsHubScreen> {
       ),
       keywords: 'cadangan impor ekspor favorit mark rating moments',
     );
+    if (android) {
+      link(Icons.drive_file_move_outline, t('Migrasi data Hiraukan', 'Hiraukan data migration'),
+        () => _open(const DataMigrationScreen()),
+        hint: t('Salin unduhan, koleksi, riwayat dan pengaturan antarversi.',
+            'Copy downloads, library, history and settings between versions.'),
+        keywords: 'beta produksi production transfer export import ekspor impor pindah');
+    }
     link(
       Icons.tab,
       s.myTabsDisplaySettings,

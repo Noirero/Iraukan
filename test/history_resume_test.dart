@@ -307,6 +307,26 @@ void main() {
   }
 
   for (final shelf in [false, true]) {
+    testWidgets('${shelf ? "Shelf" : "History"} only resumes metadata after matching audio arrives', (tester) async {
+      final disk = _Disk();
+      addTearDown(disk.updates.close);
+      final track = _saved.copyWith(url: '', workId: _work.id, hash: 'japanese_asmr:123456:rain');
+      await showCard(tester, _work, track, shelf: shelf, disk: disk);
+      await tester.pumpAndSettle();
+      expect(find.text('Not downloaded'), findsOneWidget);
+      expect(find.byIcon(Icons.play_arrow), findsNothing);
+      final task = disk.tasks.first.copyWith(hash: track.hash);
+      disk.tasks = [task];
+      disk.updates.add(disk.tasks);
+      await tester.pumpAndSettle();
+      expect(find.text('Not downloaded'), findsNothing);
+      await resume(tester);
+      expect(player.selected?.url, 'file:///device/rain.mp3');
+      expect(player.relative, const Duration(seconds: 42));
+      expect(api.requests, isEmpty);
+      expect(adapters[_japanese]!.calls, 0);
+    });
+
     testWidgets(
       '${shelf ? "Continue Listening" : "History"} rechecks EroVoice files without a streaming fallback',
       (tester) async {

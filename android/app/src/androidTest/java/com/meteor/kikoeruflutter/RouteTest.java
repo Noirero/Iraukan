@@ -210,6 +210,11 @@ public final class RouteTest {
                     } catch (java.util.concurrent.TimeoutException e) {
                         throw new AssertionError("Protected connections reached: " + reached, e);
                     }
+                    // dial() finishes before CONNECT replies and forwards either ClientHello.
+                    try (Socket receipt = listener.connectOutside(physical, new InetSocketAddress("10.0.2.2", 18059))) {
+                        receipt.setSoTimeout(15000);
+                        assertEquals("Missing TLS receipt from route sink", 'Y', receipt.getInputStream().read());
+                    }
                     assertEquals(bound, cm.getBoundNetworkForProcess());
                     assertEquals(bound, cm.getActiveNetwork());
                     try (ParcelFileDescriptor other = app.getContentResolver().openFileDescriptor(

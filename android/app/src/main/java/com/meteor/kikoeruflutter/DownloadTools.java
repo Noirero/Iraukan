@@ -31,6 +31,7 @@ public final class DownloadTools {
     private final MethodChannel channel;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Context app;
+    private final MigrationDocument migration;
     private Activity activity;
     private MethodChannel.Result folderResult;
     private File folderTemp;
@@ -41,11 +42,20 @@ public final class DownloadTools {
 
     private DownloadTools(Context context, BinaryMessenger messenger) {
         app = context.getApplicationContext();
+        migration = new MigrationDocument(app.getContentResolver());
         if (context instanceof Activity) activity = (Activity) context;
         HlsDownloadService.actions = new MethodChannel(messenger, "hiraukan/hls");
         channel = new MethodChannel(messenger, "hiraukan/download-tools");
         channel.setMethodCallHandler((call, result) -> {
             try {
+                if (call.method.equals("migrationPick")) {
+                    migration.pick(activity, Boolean.TRUE.equals(call.arguments), result);
+                    return;
+                }
+                if (call.method.startsWith("migration")) {
+                    migration.run(call, result);
+                    return;
+                }
                 switch (call.method) {
                     case "hlsWifi":
                         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
@@ -131,6 +141,7 @@ public final class DownloadTools {
     }
 
     public boolean handleActivityResult(int code, int status, Intent data) {
+        if (migration.handle(code, status, data)) return true;
         if (code == EXPORT_AUDIO) {
             MethodChannel.Result pending = exportResult;
             exportResult = null;
@@ -167,6 +178,7 @@ public final class DownloadTools {
     }
 
     public void detachActivity() {
+        migration.detach();
         // AudioService keeps the engine alive. Background transfers still
         // need network, free-space checks and extraction without a screen.
         activity = null;
