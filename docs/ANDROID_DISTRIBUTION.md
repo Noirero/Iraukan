@@ -31,51 +31,48 @@ Beta uses a public test key. Obtain APKs only from a trusted build and check
 their SHA-256 against the build record. Anyone with the public test key can
 sign a Beta APK.
 
-The owner controls one permanent **production** key. Losing that key or its
+The owner controls one permanent **production** key. Losing that key or either
 password means existing production installations cannot be updated with a
 different key. Preserve the original installation and its data. Stop if the
 recorded fingerprint changes. Never generate a replacement to unblock a build.
 
 ### Owner setup (once, on a trusted Linux computer)
 
-1. Use JDK 17 and a private, encrypted home directory outside any repository
-   or shared folder. If a permanent key exists, **skip generation**. Confirm
-   its alias, validity and SHA-256 with the original owner record. Otherwise
-   use a password manager to create a random password of at least 24 characters
-   using letters, digits, `_` and `-`. Keep it in the password manager. Run:
-
-   ```sh
-   umask 077
-   mkdir -m 700 "$HOME/hiraukan-private" && cd "$HOME/hiraukan-private" &&
-   keytool -genkeypair -keystore production.p12 -storetype PKCS12 \
-     -alias hiraukan-prod -keyalg RSA -keysize 4096 -validity 15000
-   ```
-
-   Enter the password only at the hidden prompts. Use the same password for
-   the key and the store. Use a public project name for the certificate;
-   certificate details are visible to anyone who receives the app. If the
-   folder already exists, stop and check for an existing key first.
-2. From that private directory run
-   `keytool -list -v -storetype PKCS12 -keystore production.p12 -alias hiraukan-prod`.
-   Check `PrivateKeyEntry`. Record the certificate **SHA256** separately:
+1. Keep the existing PKCS12 file and alias `hiraukan`. Use JDK 17 and a private,
+   encrypted directory outside any repository or shared folder. The store
+   password opens the file. The key password unlocks the private signing entry.
+   Keep both in a password manager. They may be different or identical. Each
+   must have at least 24 characters, using only ASCII letters, digits, `_` or
+   `-`. Never change an existing key to accommodate the workflow.
+2. From that private directory run the following, substituting the existing
+   filename for `production.p12`. Enter the store password at the hidden prompt:
+   `keytool -list -v -storetype PKCS12 -keystore production.p12 -alias hiraukan`.
+   Check `PrivateKeyEntry`, validity and the owner record. Listing the certificate
+   does not test the key password. Record the certificate **SHA256** separately:
    remove colons and use 64 lowercase hexadecimal characters. This fingerprint
    identifies the signer; the APK file hash changes with each build. Keep an
-   encrypted offline backup of the store and a separate password recovery
-   method. Check the backup with the same command before relying on it.
+   encrypted offline backup of the store and a separate recovery method for both
+   passwords. Check the backup with the same command before relying on it.
 3. Wait for a separate review reconciling the historical `main` branch.
    Protect `main` and review the entire signing workflow, build scripts,
    actions and dependencies at the intended SHA. On GitHub, open
-   **Noirero/Iraukan → Settings → Environments → New environment**. Name it
-   `hiraukan-production`. Restrict deployments to the **branch** `main` only
-   (no tags), require owner review, and disable administrator bypass. Use a
+   **Noirero/Iraukan → Settings → Environments → hiraukan-production**.
+   Confirm deployments are restricted to the **branch** `main` only
+   (no tags), owner review is required and administrator bypass is disabled. Use a
    separate authorized dispatcher if self-review is disabled. Stop if these
    controls cannot be enforced. Never put signing secrets in repository-wide
    or organization-wide settings.
-4. In that environment add **variables** `HIRAUKAN_PROD_ALIAS` (normally
-   `hiraukan-prod`, letters/digits/`_`/`-`) and `HIRAUKAN_PROD_CERT_SHA256`
-   (the independently recorded fingerprint). Add **environment secrets**
-   `HIRAUKAN_PROD_PASSWORD` and `HIRAUKAN_PROD_KEYSTORE_B64`. For the password,
-   use the private GitHub secret field. For the keystore, use authenticated
+4. In **Environment variables**, set `HIRAUKAN_PROD_ALIAS` to `hiraukan` and
+   `HIRAUKAN_PROD_CERT_SHA256` to the independently recorded fingerprint.
+   Under **Environment secrets**, choose **Add environment secret** separately
+   for each password (or update the named entry). Enter each value only in
+   GitHub's private secret field, then save:
+
+   - `HIRAUKAN_PROD_STORE_PASSWORD` → the PKCS12 file password.
+   - `HIRAUKAN_PROD_KEY_PASSWORD` → the password of the `hiraukan` key.
+
+   Both entries are required, even if their values match. There is no fallback
+   to a shared secret. For `HIRAUKAN_PROD_KEYSTORE_B64`, use authenticated
    GitHub CLI from the private directory, piping directly into the secret:
 
    ```sh
@@ -96,8 +93,10 @@ the checkout with owner-only permissions. Gradle checks both absolute paths,
 private key access, certificate validity and the pin. It rejects the Beta,
 historical KikoFlu and standard Android debug certificates. Never provide
 these inputs to a PR, Beta build or shared runner. Production uses a fresh
-GitHub-hosted Linux runner, no Flutter cache, and removes both temporary files
-on exit. A missing or invalid input blocks the build.
+GitHub-hosted Linux runner and no Flutter cache. The helper clears both password
+variables before the build and registers an exit trap to remove both temporary
+files on success or failure. Forced runner termination can interrupt cleanup.
+A missing or invalid input blocks the build.
 
 ## Build and release boundaries
 

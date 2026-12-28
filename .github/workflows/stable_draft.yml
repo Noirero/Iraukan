@@ -67,21 +67,14 @@ jobs:
       - name: Sign one production ARM64 APK
         env:
           STORE_B64: ${{ secrets.HIRAUKAN_PROD_KEYSTORE_B64 }}
-          PASSWORD: ${{ secrets.HIRAUKAN_PROD_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.HIRAUKAN_PROD_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.HIRAUKAN_PROD_KEY_PASSWORD }}
           KEY_ALIAS: ${{ vars.HIRAUKAN_PROD_ALIAS }}
           BUILD_NUMBER: ${{ steps.plan.outputs.number }}
           GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.configuration-cache=false
         run: |
           set -euo pipefail
-          umask 077
-          [[ -n "$STORE_B64" && "$PASSWORD" =~ ^[A-Za-z0-9_-]{24,}$ && "$KEY_ALIAS" =~ ^[A-Za-z0-9_-]+$ ]]
-          private="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXXXX")"
-          trap 'rm -f "$private/key.p12" "$private/signing.properties"; rmdir "$private"' EXIT
-          printf %s "$STORE_B64" | base64 -d > "$private/key.p12"
-          export HIRAUKAN_PROD_SIGNING_FILE="$private/signing.properties"
-          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\ncertificateSha256=%s\n' \
-            "$private/key.p12" "$PASSWORD" "$KEY_ALIAS" "$PASSWORD" "$CERT_SHA256" > "$HIRAUKAN_PROD_SIGNING_FILE"
-          unset PASSWORD STORE_B64 KEY_ALIAS
+          source scripts/prepare_android_signing.sh
           flutter build apk --no-pub --release --flavor prod --target-platform android-arm64 --split-per-abi \
             --build-name="${{ steps.plan.outputs.version }}" --build-number="$BUILD_NUMBER" >/dev/null 2>&1 || {
               echo "::error::Production build failed. Check the reviewed source and private signing setup."

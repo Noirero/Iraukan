@@ -1,4 +1,9 @@
+import base64
+import hashlib
 import os
+import secrets
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,10 +121,58 @@ class AndroidReleaseTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.check_draft(draft, metadata, assets)
 
+    def test_private_signing_inputs(self):
+        # Exercise the actual pre-build helper with inert bytes. Never invoke Gradle or publish.
+        store = secrets.token_hex(11) + "_-"
+        key = secrets.token_urlsafe(24)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=temp, KEY_ALIAS="hiraukan", CERT_SHA256=PIN,
+                       STORE_B64=base64.b64encode(b"fixture").decode(), PYTHON=sys.executable,
+                       GITHUB_OUTPUT=str(root / "output"), GITHUB_STEP_SUMMARY=str(root / "summary"))
+            probe = """source scripts/prepare_android_signing.sh
+"$PYTHON" - <<'PY'
+import hashlib, os, pathlib, stat
+assert not {'STORE_PASSWORD', 'KEY_PASSWORD', 'STORE_B64'} & os.environ.keys()
+p = pathlib.Path(os.environ['HIRAUKAN_PROD_SIGNING_FILE'])
+props = dict(line.split('=', 1) for line in p.read_text().splitlines())
+k = pathlib.Path(props['storeFile'])
+assert k.parent == p.parent and p.parent.parent == pathlib.Path(os.environ['RUNNER_TEMP']).resolve()
+assert stat.S_IMODE(p.parent.stat().st_mode) == 0o700
+assert all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in (p, k))
+assert k.read_bytes() == b'fixture' and props['keyAlias'] == 'hiraukan'
+assert props['certificateSha256'] == os.environ['CERT_SHA256']
+for name in ('storePassword', 'keyPassword'):
+    assert hashlib.sha256(props[name].encode()).hexdigest() == os.environ[name]
+PY
+exit "$RESULT"
+"""
+            for a, b, result in [(store, key, 0), (key, key, 0), (key, store, 17)]:
+                values = dict(env, STORE_PASSWORD=a, KEY_PASSWORD=b, RESULT=str(result),
+                              storePassword=hashlib.sha256(a.encode()).hexdigest(),
+                              keyPassword=hashlib.sha256(b.encode()).hexdigest())
+                run = subprocess.run(["bash", "-c", probe], env=values, capture_output=True)
+                self.assertEqual(run.returncode, result)
+                self.assertTrue(not run.stdout and not run.stderr)
+                self.assertFalse(list(root.iterdir()))
+            for field in ("STORE_PASSWORD", "KEY_PASSWORD"):
+                for invalid in ("", store[:-1], key + "!", key + "\n", key + "é"):
+                    values = dict(env, STORE_PASSWORD=store, KEY_PASSWORD=key)
+                    values[field] = invalid
+                    run = subprocess.run(["bash", "-c", "source scripts/prepare_android_signing.sh"],
+                                         env=values, capture_output=True)
+                    self.assertEqual(run.returncode, 1)
+                    self.assertTrue(not run.stdout and run.stderr == b"::error::Missing or invalid signing inputs.\n")
+                    self.assertFalse(list(root.iterdir()))
+
     def test_workflows_stay_separate(self):
         root = Path(".github/workflows")
         stable = (root / "stable_draft.yml").read_text()
         self.assertIn("on:\n  workflow_dispatch:", stable)
+        for field in ("STORE_PASSWORD", "KEY_PASSWORD"):
+            self.assertIn(field + ": ${{ secrets.HIRAUKAN_PROD_" + field + " }}", stable)
+        self.assertNotIn("secrets.HIRAUKAN_PROD_PASSWORD", stable)
+        self.assertIn("source scripts/prepare_android_signing.sh", stable)
         for required in ("refs/heads/main", "inputs.candidate_sha == github.sha", "environment: hiraukan-production",
                          "--flavor prod --target-platform android-arm64 --split-per-abi",
                          "plan stable", "verify stable", "stage stable"):
