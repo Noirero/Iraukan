@@ -1,7 +1,4 @@
-import java.security.KeyStore
-import java.security.MessageDigest
-import java.security.cert.X509Certificate
-import java.util.Properties
+import hiraukan.ProductionSigning
 
 plugins {
     id("com.android.application")
@@ -10,37 +7,9 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// Never inherit the historical Android key.properties or a CI test key.
-fun externalFile(path: String): File {
-    val file = File(path)
-    require(file.isAbsolute && file.isFile &&
-        !file.canonicalFile.toPath().startsWith(rootDir.parentFile.canonicalFile.toPath())) {
-        "Hiraukan production signing requires private files outside the checkout."
-    }
-    return file.canonicalFile
-}
-
-val production = providers.environmentVariable("HIRAUKAN_PROD_SIGNING_FILE").orNull?.let { path ->
-    val props = Properties()
-    externalFile(path).inputStream().use { props.load(it) }
-    fun field(name: String) = requireNotNull(props.getProperty(name)?.takeIf { it.isNotBlank() }) {
-        "Missing Hiraukan production signing field: $name"
-    }
-    val store = KeyStore.getInstance(externalFile(field("storeFile")), field("storePassword").toCharArray())
-    val alias = field("keyAlias")
-    field("keyPassword")
-    require(store.isKeyEntry(alias))
-    val cert = store.getCertificate(alias) as X509Certificate
-    val fingerprint = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
-        .joinToString("") { "%02x".format(it) }
-    require(fingerprint == field("certificateSha256").lowercase() &&
-        fingerprint != "c078bbb5af0d981625e1f05b52e0618c1111002c4ff2b2f11dc08a7bab702505" &&
-        fingerprint != "b49fcc1a879b7dab15f223f7431dfbee447dbe268d1578fc549340c430ddc87f" &&
-        !cert.subjectX500Principal.name.contains("CN=Android Debug", ignoreCase = true)) {
-        "Invalid Hiraukan production signing certificate."
-    }
-    props
-}
+val production = ProductionSigning.load(
+    rootDir.parentFile, providers.environmentVariable("HIRAUKAN_PROD_SIGNING_FILE").orNull
+)
 
 androidComponents {
     beforeVariants(selector().withFlavor("distribution" to "prod").withBuildType("release")) {
@@ -88,7 +57,7 @@ android {
         }
         production?.let { props ->
             create("hiraukanProduction") {
-                storeFile = externalFile(props.getProperty("storeFile"))
+                storeFile = File(props.getProperty("storeFile"))
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")
                 keyPassword = props.getProperty("keyPassword")
