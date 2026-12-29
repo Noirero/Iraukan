@@ -73,12 +73,45 @@ class HistoryDatabase {
   }
 
   Future<void> addOrUpdate(HistoryRecord record) async {
-    final db = await instance.database;
+    await _replace(await database, record);
+  }
+
+  Future<void> _replace(DatabaseExecutor db, HistoryRecord record) async {
     await db.insert(
       'history',
       record.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  Future<bool> restoreBackup(
+    Iterable<HistoryRecord> records,
+    List<HistoryRecord> before,
+  ) async {
+    final expected = {
+      for (final record in before) record.work.id: record.toMap(),
+    };
+    final db = await database;
+    return db.transaction((transaction) async {
+      final current = {
+        for (final row in await transaction.query('history'))
+          row['work_id']: HistoryRecord.fromMap(row).toMap(),
+      };
+      for (final record in records) {
+        final old = expected[record.work.id];
+        final now = current[record.work.id];
+        if (old == null
+            ? now != null
+            : now == null ||
+                  old.entries.any((entry) => now[entry.key] != entry.value)) {
+          return false;
+        }
+      }
+      for (final record in records) {
+        await _replace(transaction, record);
+      }
+      return true;
+    });
   }
 
   Future<List<HistoryRecord>> getAllHistory({

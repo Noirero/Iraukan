@@ -118,22 +118,12 @@ class AudioFileUrlResolver {
 
     final mediaStreamUrl = FileTreeUtils.property(file, 'mediaStreamUrl');
     if (mediaStreamUrl != null && mediaStreamUrl.toString().isNotEmpty) {
-      return _withToken(
-        _absoluteMediaUrl(
-          mediaStreamUrl.toString(),
-          host,
-        ),
-        token,
-      );
+      return mediaUrl(mediaStreamUrl.toString(), host, token);
     }
 
     if (host.isEmpty || fileHash == null) return null;
 
-    final normalizedHost =
-        host.startsWith('http://') || host.startsWith('https://')
-            ? host
-            : 'https://$host';
-    return '$normalizedHost/api/media/stream/$fileHash?token=$token';
+    return mediaUrl('/api/media/stream/$fileHash', host, token);
   }
 
   Future<String?> resolveOffline({
@@ -238,17 +228,68 @@ class AudioFileUrlResolver {
     return null;
   }
 
-  static String _absoluteMediaUrl(String url, String host) {
-    if (!url.startsWith('/')) return url;
-    if (host.isEmpty) return url;
-    return '${normalizeMediaHost(host)}$url';
+  static Uri? httpUri(String url) {
+    try {
+      final uri = Uri.tryParse(url);
+      if (uri == null || !const {'http', 'https'}.contains(uri.scheme) ||
+          uri.host.isEmpty || uri.host.contains('%') || uri.userInfo.isNotEmpty ||
+          uri.port <= 0 || uri.port > 65535 || url.contains(r'\')) {
+        return null;
+      }
+      return uri;
+    } on FormatException {
+      return null;
+    }
   }
 
-  static String _withToken(String url, String token) {
-    if (token.isEmpty || url.contains('token=')) {
+  static Uri? serverUri(String? host) {
+    if (host == null || host.trim().isEmpty) return null;
+    final server = httpUri(normalizeMediaHost(host.trim()));
+    return server == null || server.hasQuery || server.hasFragment ? null : server;
+  }
+
+  static String? mediaUrl(String value, String host, String token) {
+    final server = serverUri(host);
+    var url = value.trim();
+    if (url.startsWith('/')) {
+      if (server == null) return null;
+      url = url.startsWith('//')
+          ? '${server.scheme}:$url'
+          : '${server.toString().replaceFirst(RegExp(r'/+$'), '')}$url';
+    }
+    final uri = httpUri(url);
+    if (uri == null) return null;
+    // Signed media URLs must not be rebuilt or have their query reordered.
+    if (uri.origin != server?.origin) {
+      return withoutSessionToken(url, token);
+    }
+    if (token.isEmpty || uri.queryParameters.containsKey('token')) {
       return url;
     }
-    return url.contains('?') ? '$url&token=$token' : '$url?token=$token';
+    final fragment = url.indexOf('#');
+    final end = fragment < 0 ? url.length : fragment;
+    return url.replaceRange(end, end,
+        '${uri.hasQuery ? '&' : '?'}token=${Uri.encodeQueryComponent(token)}');
+  }
+
+  // Older queues may already contain an app token on a CDN URL. Only strip
+  // exact matches; a provider's own token and signed bytes belong to it.
+  static String withoutSessionToken(String url, String token) {
+    final start = url.indexOf('?');
+    if (token.isEmpty || start < 0) return url;
+    final fragment = url.indexOf('#');
+    final end = fragment < 0 ? url.length : fragment;
+    if (end <= start) return url;
+    final parts = url.substring(start + 1, end).split('&');
+    final count = parts.length;
+    parts.removeWhere((part) {
+      final split = part.indexOf('=');
+      return split > 0 &&
+          Uri.decodeQueryComponent(part.substring(0, split)).toLowerCase() == 'token' &&
+          Uri.decodeQueryComponent(part.substring(split + 1)) == token;
+    });
+    if (parts.length == count) return url;
+    return url.replaceRange(start, end, parts.isEmpty ? '' : '?${parts.join('&')}');
   }
 
   static String normalizeMediaHost(String host) {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -17,18 +18,24 @@ import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
 import 'package:sqlite3/open.dart' as sqlite3_open;
 
-import 'src/screens/login_screen.dart';
 import 'src/screens/main_screen.dart';
+import 'src/screens/downloads_screen.dart';
+import 'src/screens/vpn_screen.dart';
+import 'src/services/vpn_controller.dart';
 import 'src/widgets/desktop_floating_lyric.dart';
 import 'src/utils/theme.dart';
 import 'src/services/storage_service.dart';
+import 'src/services/hiraukan_update.dart';
 import 'src/services/proxy_config.dart';
 import 'src/services/account_database.dart';
 import 'src/services/cache_service.dart';
 import 'src/services/download_service.dart';
+import 'src/sources/unified_source_provider.dart';
+import 'src/services/kikoflu_notification_service.dart';
 import 'src/services/audio_haptics_service.dart';
 import 'src/services/floating_lyric_service.dart';
 import 'src/services/log_service.dart';
+import 'src/services/log_export_redactor.dart';
 import 'src/services/audio_player_service.dart';
 import 'src/services/playback_history_service.dart';
 import 'src/services/platform_appearance_service.dart';
@@ -38,7 +45,6 @@ import 'src/providers/audio_provider.dart';
 import 'src/providers/auth_provider.dart';
 import 'src/providers/locale_provider.dart';
 import 'src/providers/theme_provider.dart';
-import 'src/providers/update_provider.dart';
 import 'src/utils/desktop_window_options.dart';
 import 'src/utils/global_keys.dart';
 import 'src/utils/system_ui_style.dart';
@@ -254,6 +260,7 @@ void main(List<String> args) async {
   // 初始化代理配置，并让所有 HttpClient（API/下载/音频流）走代理
   await ProxyConfig.init();
   HttpOverrides.global = KikoFluHttpOverrides();
+  if (Platform.isAndroid) await VpnController.instance.initialize();
 
   // 初始化日志系统，拦截 print/debugPrint 输出
   setupLogCapture();
@@ -358,6 +365,7 @@ void main(List<String> args) async {
     },
     zoneSpecification: ZoneSpecification(
       print: (self, parent, zone, line) {
+        if (containsVpnSecret(line)) return;
         parent.print(zone, line);
         LogService.instance.captureOutput(line);
       },
@@ -375,11 +383,95 @@ class KikoeruApp extends ConsumerStatefulWidget {
 class _KikoeruAppState extends ConsumerState<KikoeruApp>
     with WindowListener, WidgetsBindingObserver {
   final _appearanceService = PlatformAppearanceService.instance;
+  StreamSubscription<ConnectivityResult>? _connectivity;
+  bool _online = false;
+  int _networkRevision = 0;
+  final _navigator = GlobalKey<NavigatorState>();
+  bool _notified = false;
+
+  void _vpnChanged() {
+    final failed = VpnController.instance.phase == VpnPhase.failed;
+    if (failed && !_notified) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = _navigator.currentContext;
+        if (!mounted || ctx == null || VpnController.instance.phase != VpnPhase.failed) return;
+        final id = Localizations.localeOf(ctx).languageCode == 'id';
+        rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
+          content: Text(id
+              ? 'VPN gagal. Unduhan dijeda. Coba lagi atau matikan perlindungan VPN.'
+              : 'VPN failed. Downloads paused. Retry or turn off VPN protection.'),
+          action: SnackBarAction(
+            label: 'VPN',
+            onPressed: () => _navigator.currentState?.push(MaterialPageRoute(builder: (_) => const VpnScreen())),
+          ),
+        ));
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+    _notified = failed;
+    if (VpnController.instance.phase case VpnPhase.off || VpnPhase.connected) {
+      _syncDownloads(ref.read(authProvider));
+    }
+  }
+
+  void _syncDownloads(AuthState auth) {
+    final host = _online ? auth.readyHost : null;
+    DownloadService.instance.updateSession(
+      host: host,
+      token: host != null ? auth.token : null,
+    );
+  }
+
+  void _networkChanged(ConnectivityResult result) {
+    if (!mounted) return;
+    _networkRevision++;
+    _online = result != ConnectivityResult.none;
+    _syncDownloads(ref.read(authProvider));
+  }
+
+  Future<void> _checkNetwork() async {
+    final revision = ++_networkRevision;
+    ConnectivityResult result;
+    try {
+      result = await Connectivity().checkConnectivity();
+    } catch (_) {
+      // Platforms without a connectivity plugin can still use Dio. A failed
+      // connection stays pending until foreground, session change or Resume.
+      result = ConnectivityResult.other;
+    }
+    if (revision == _networkRevision) _networkChanged(result);
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ref.listenManual(authProvider, (_, auth) => _syncDownloads(auth));
+    if (Platform.isAndroid) {
+      DownloadService.instance.hls.bind(() => ref.read(unifiedSourceServiceProvider),
+          () => VpnController.instance.phase == VpnPhase.connected);
+      VpnScreen.notification.setMethodCallHandler((call) async {
+        if (call.method == 'open') VpnScreen.openFromNotification(_navigator);
+      });
+      ref.listenManual(localeProvider, (_, locale) {
+        unawaited(VpnController.channel.invokeMethod<void>('notificationLocale', {
+          'language': locale?.languageCode,
+        }));
+      }, fireImmediately: true);
+      KikoFluNotificationService.instance.openDownloads = () {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _navigator.currentState?.push(MaterialPageRoute(builder: (_) => const DownloadsScreen()));
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
+      };
+      VpnController.instance.addListener(_vpnChanged);
+      _vpnChanged();
+    }
+    _connectivity = Connectivity().onConnectivityChanged.listen(
+      _networkChanged,
+      onError: (Object _) => unawaited(_checkNetwork()),
+    );
+    unawaited(_checkNetwork());
     if (Platform.isMacOS) {
       _appearanceService.addListener(_handleAppearanceChanged);
       unawaited(_initializeMacOSAppearance());
@@ -391,9 +483,6 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initPlaybackHistoryService();
       ref.read(audioPlayerControllerProvider.notifier).initialize();
-
-      // Silent update check on startup
-      _checkForUpdates();
     });
   }
 
@@ -424,6 +513,10 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
 
   @override
   void dispose() {
+    if (Platform.isAndroid) VpnScreen.notification.setMethodCallHandler(null);
+    KikoFluNotificationService.instance.openDownloads = null;
+    VpnController.instance.removeListener(_vpnChanged);
+    _connectivity?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isMacOS) {
       _appearanceService.removeListener(_handleAppearanceChanged);
@@ -438,6 +531,8 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     final isForegroundActive = state == AppLifecycleState.resumed;
+    if (isForegroundActive) unawaited(_checkNetwork());
+    if (isForegroundActive && Platform.isAndroid) unawaited(VpnController.instance.refresh());
     AudioHapticsService.instance.setForegroundActive(isForegroundActive);
 
     // 应用进入后台时立即 flush 播放历史
@@ -461,25 +556,6 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
       await FloatingLyricService.instance.hide();
     }
     super.onWindowClose();
-  }
-
-  /// Silently check for updates on startup
-  Future<void> _checkForUpdates() async {
-    try {
-      final updateService = ref.read(updateServiceProvider);
-      final updateInfo = await updateService.checkForUpdates();
-
-      if (updateInfo != null && updateInfo.hasNewVersion) {
-        ref.read(updateInfoProvider.notifier).state = updateInfo;
-        ref.read(hasNewVersionProvider.notifier).state = true;
-
-        // Check if red dot should be shown
-        final shouldShow = await updateService.shouldShowRedDot();
-        ref.read(showUpdateRedDotProvider.notifier).state = shouldShow;
-      }
-    } catch (e) {
-      // Silent failure - no user notification
-    }
   }
 
   @override
@@ -529,8 +605,9 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
             : requestedMode;
 
         return MaterialApp(
+          navigatorKey: _navigator,
           scaffoldMessengerKey: rootScaffoldMessengerKey,
-          title: 'Kikoeru',
+          title: Distribution.current.product,
           debugShowCheckedModeBanner: false,
           localizationsDelegates: S.localizationsDelegates,
           supportedLocales: S.supportedLocales,
@@ -546,21 +623,20 @@ class _KikoeruAppState extends ConsumerState<KikoeruApp>
             effectiveLocale,
           ),
           themeMode: mode,
-          home: ScreenAwakeObserver(child: _buildHomeScreen()),
+          // The lock covers notification routes; its PIN field needs an overlay.
+          builder: Platform.isAndroid
+              ? (_, child) => Overlay.wrap(child: ScreenAwakeObserver(child: child!))
+              : null,
+          home: Platform.isAndroid ? _buildHomeScreen() : ScreenAwakeObserver(child: _buildHomeScreen()),
         );
       },
     );
   }
 
   Widget _buildHomeScreen() {
-    final authState = ref.watch(authProvider);
-
-    // 如果有用户信息（包括离线模式），显示主页
-    // 这样用户可以访问本地下载的内�?
-    if (authState.currentUser != null) {
-      return const MainScreen();
-    } else {
-      return const LoginScreen();
-    }
+    // Authentication is optional. Hiraukan always opens into the main
+    // experience; individual sources/extensions may request authentication
+    // only when their own manifest declares it.
+    return const MainScreen();
   }
 }

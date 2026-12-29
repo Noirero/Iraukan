@@ -26,6 +26,8 @@ class AgeRatingFormatter {
       'allages',
       'g',
       '全年齢',
+      '全年齢向け',
+      'sfw',
       '全年龄',
     }.contains(compact)) {
       return AgeRatingLevel.general;
@@ -33,7 +35,7 @@ class AgeRatingFormatter {
     if (const {'r15', 'r15+', '15', '15+'}.contains(compact)) {
       return AgeRatingLevel.r15;
     }
-    if (const {'adult', 'r18', 'r18+', '18', '18+'}.contains(compact)) {
+    if (const {'adult', 'nsfw', 'r18', 'r18+', '18', '18+'}.contains(compact)) {
       return AgeRatingLevel.r18;
     }
     return AgeRatingLevel.unknown;

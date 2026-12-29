@@ -9,7 +9,7 @@ class SRu extends S {
   SRu([String locale = 'ru']) : super(locale);
 
   @override
-  String get appTitle => 'KikoFlu';
+  String get appTitle => 'Hiraukan';
 
   @override
   String get navHome => 'Главная';
@@ -1484,9 +1484,6 @@ class SRu extends S {
 
   @override
   String get relatedRecommendations => 'Похожие работы';
-
-  @override
-  String get myTabsDisplaySettings => 'Настройки страницы «Моё»';
 
   @override
   String get showTab => 'Показать вкладку';
@@ -3616,6 +3613,9 @@ class SRu extends S {
   @override
   String get showAgeRatingOnCard =>
       'Показывать возрастной рейтинг на карточке произведения';
+
+  @override
+  String get myTabsDisplaySettings => 'Настройки страницы «Моё»';
 
   @override
   String get showOnlineMarks => 'Показывать произведения с онлайн-метками';

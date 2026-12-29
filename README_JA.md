@@ -1,21 +1,17 @@
 <div align="center">
-  <img src="assets/icons/app_icon_opaque.png" alt="KikoFlu" width="120" height="120">
+  <img src="assets/icons/app_icon_opaque.png" alt="Hiraukan" width="120" height="120">
 
-  # KikoFlu
+  # Hiraukan
 
   [English](README_EN.md) | 日本語 | [简体中文](README.md)
   
   クロスプラットフォーム同人音声クライアント。Kikoeru 自前サーバーおよびオンラインサービスに対応。
 
-  [![Flutter](https://img.shields.io/badge/Flutter-3.0+-02569B?logo=flutter)](https://flutter.dev)
+  [![Flutter](https://img.shields.io/badge/Flutter-3.44.7-02569B?logo=flutter)](https://flutter.dev)
   [![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#)
   [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 
-</div>
-
-<div align="center">
-  <img src="screenshots/8.png" width="900" alt="KikoFlu スクリーンショット">
 </div>
 
 ## 機能
@@ -65,7 +61,7 @@
 
 ### ⚙️ 設定
 - マルチアカウント対応
-- カスタムサーバーアドレス（[ガイド](https://github.com/pa-jesusf/KikoFlu/wiki/%E4%BD%BF%E7%94%A8%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF%E6%9C%8D%E5%8A%A1%E5%99%A8)）、接続遅延テスト可能
+- カスタムサーバーアドレス、接続遅延テスト可能
 - キャッシュサイズ制限とクリーンアップ戦略
 - テーマ・カラースキームのカスタマイズ
 - 翻訳ターゲット言語を個別に設定可能、LLM モードではカスタム言語入力に対応
@@ -83,52 +79,22 @@
 
 ## ダウンロード
 
-最新バージョンは [Releases](https://github.com/pa-jesusf/KikoFlu/releases/latest) からダウンロードできます。
-
-対応プラットフォーム：Android（universal / arm64-v8a）、iOS（未署名 IPA）、Windows（インストーラー / ポータブル）、macOS（DMG）、Linux（x64 / arm64）
-
-### AltStore / SideStore
-
-iOS ユーザーは AltStore または SideStore にソースを追加して、KikoFlu を簡単にインストール・更新できます：
-
-**ソース URL：** `https://raw.githubusercontent.com/pa-jesusf/KikoFlu/main/altstore-source.json`
-
----
+Android 版は[リリース一覧](https://github.com/Noirero/Iraukan/releases)で確認できます。Hiraukan と Hiraukan Beta は別々にデータを保存します。元のアプリとダウンロードは残してください。詳しくは [Android の配布とバックアップ](docs/ANDROID_DISTRIBUTION.md)を参照してください。
 
 ## ソースからビルド
 
-### 必要環境
-- Flutter SDK 3.0+
-- Dart SDK 3.0+
+Flutter 3.44.7 · JDK 17
 
 ```bash
-git clone https://github.com/pa-jesusf/KikoFlu.git
-cd KikoFlu
+git clone --branch beta https://github.com/Noirero/Iraukan.git
+cd Iraukan
 flutter pub get
+flutter gen-l10n
+flutter run --flavor beta
 ```
-
-### ビルドコマンド
-
-| プラットフォーム | コマンド |
-|------------------|---------|
-| Android | `flutter build apk --release --split-per-abi` |
-| Windows | `flutter build windows --release` |
-| macOS | `flutter build macos --release` |
-| Linux | `flutter build linux --release` |
-| iOS | `./build_ios_xcode.sh` |
-
----
-
-## 関連プロジェクト
-
-- [Kikoeru](https://github.com/Number178/kikoeru-express) — セルフホスト型バックエンドサーバー
-- [asmr.one](https://www.asmr.one) — オンラインサービス
 
 ## ライセンス
 
-[GPL-3.0 License](LICENSE)
+[GPL-3.0](LICENSE) · Based on [KikoFlu / Kikoeru-Flutter](https://github.com/Meteor-Sage/Kikoeru-Flutter) by Meteor-Sage.
 
-## お問い合わせ
-
-- **バグ報告**：[Issues](https://github.com/pa-jesusf/KikoFlu/issues)
-- **コミュニティ**：[Telegram](https://t.me/+PrkiN-pZrXs4ZTU1)
+[Issues](https://github.com/Noirero/Iraukan/issues)

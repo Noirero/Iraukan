@@ -1,6 +1,12 @@
 package com.meteor.kikoeruflutter
 
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
 import android.view.WindowManager
 import com.ryanheise.audioservice.AudioServiceFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -14,11 +20,47 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var floatingLyricPlugin: FloatingLyricPlugin? = null
     private var audioHapticsBridge: AudioHapticsBridge? = null
     private var subtitleDirectoryPicker: SubtitleDirectoryPicker? = null
+    private var documentExporter: DocumentExporter? = null
+    private var vpn: VpnBridge? = null
+    private var openVpn = false
+    private var vpnNotification: MethodChannel? = null
+    private var downloadTools: DownloadTools? = null
     private val screenAwakeChannelName = "com.meteor.kikoeruflutter/screen_awake"
     private val systemProxyChannelName = "com.meteor.kikoeruflutter/system_proxy"
+    private val aiBenchmarkChannelName = "com.meteor.kikoeruflutter/ai_benchmark"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) takeVpnIntent(intent)
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeVpnIntent(intent)
+    }
+
+    private fun takeVpnIntent(intent: Intent) {
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 ||
+            !intent.getBooleanExtra(IraukanVpnService.OPEN, false)) return
+        intent.removeExtra(IraukanVpnService.OPEN)
+        openVpn = true
+        deliverVpnIntent()
+    }
+
+    private fun deliverVpnIntent() {
+        val channel = vpnNotification ?: return
+        if (!openVpn) return
+        openVpn = false
+        channel.invokeMethod("open", null)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        downloadTools = DownloadTools.register(this, flutterEngine.dartExecutor.binaryMessenger)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "hiraukan/download-page",
+            DownloadPage.Factory(flutterEngine.dartExecutor.binaryMessenger)
+        )
         
         // 注册悬浮字幕插件
         floatingLyricPlugin = FloatingLyricPlugin.getInstance(this)
@@ -36,6 +78,11 @@ class MainActivity : AudioServiceFragmentActivity() {
             activity = this,
             messenger = flutterEngine.dartExecutor.binaryMessenger
         )
+        documentExporter = DocumentExporter(this, flutterEngine.dartExecutor.binaryMessenger)
+        vpn = VpnBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        // A dedicated channel buffers a cold tap independently of VPN status.
+        vpnNotification = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "hiraukan/vpn-notification")
+        deliverVpnIntent()
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -66,6 +113,97 @@ class MainActivity : AudioServiceFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            aiBenchmarkChannelName
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getTelemetry" -> result.success(getAiBenchmarkTelemetry())
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        downloadTools?.detachActivity()
+        downloadTools = null
+        vpn?.dispose()
+        vpn = null
+        vpnNotification = null
+        documentExporter?.dispose()
+        documentExporter = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun getAiBenchmarkTelemetry(): Map<String, Any?> {
+        val batteryManager =
+            getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val powerManager =
+            getSystemService(Context.POWER_SERVICE) as PowerManager
+        val batteryIntent = registerReceiver(
+            null,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        )
+
+        fun validInt(value: Int): Int? =
+            if (value == Int.MIN_VALUE) null else value
+
+        fun validLong(value: Long): Long? =
+            if (value == Long.MIN_VALUE) null else value
+
+        val batteryLevel = batteryIntent?.getIntExtra(
+            BatteryManager.EXTRA_LEVEL,
+            Int.MIN_VALUE
+        )
+        val batteryScale = batteryIntent?.getIntExtra(
+            BatteryManager.EXTRA_SCALE,
+            Int.MIN_VALUE
+        )
+
+        val batteryPercent = if (
+            batteryLevel != null &&
+            batteryScale != null &&
+            batteryLevel != Int.MIN_VALUE &&
+            batteryScale > 0
+        ) {
+            (batteryLevel * 100.0 / batteryScale)
+        } else {
+            validInt(
+                batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            )?.toDouble()
+        }
+
+        return mapOf(
+            "sdkInt" to Build.VERSION.SDK_INT,
+            "thermalStatus" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                powerManager.currentThermalStatus
+            } else {
+                null
+            },
+            "batteryPercent" to batteryPercent,
+            "batteryCurrentMicroAmps" to validInt(
+                batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            ),
+            "batteryChargeCounterMicroAh" to validInt(
+                batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+            ),
+            "batteryEnergyCounterNanoWh" to validLong(
+                batteryManager.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER)
+            ),
+            "batteryTemperatureTenthsC" to batteryIntent?.getIntExtra(
+                BatteryManager.EXTRA_TEMPERATURE,
+                Int.MIN_VALUE
+            )?.takeIf { it != Int.MIN_VALUE },
+            "batteryVoltageMv" to batteryIntent?.getIntExtra(
+                BatteryManager.EXTRA_VOLTAGE,
+                Int.MIN_VALUE
+            )?.takeIf { it != Int.MIN_VALUE },
+            "batteryPlugged" to batteryIntent?.getIntExtra(
+                BatteryManager.EXTRA_PLUGGED,
+                0
+            )
+        )
     }
 
     private fun getSystemProxy(): String? {
@@ -98,6 +236,8 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (downloadTools?.handleActivityResult(requestCode, resultCode, data) == true) return
+        if (vpn?.handleActivityResult(requestCode, resultCode, data) == true) return
         if (subtitleDirectoryPicker?.handleActivityResult(requestCode, resultCode, data) == true) {
             return
         }

@@ -108,7 +108,7 @@ class HistoryNotifier extends StateNotifier<HistoryState> {
         offset: offset,
       );
       final records = await Future.wait(
-        storedRecords.map(_hydrateUnifiedHistoryRecord),
+        storedRecords.map(hydrateUnifiedHistoryRecord),
       );
       final totalCount = await HistoryDatabase.instance.getHistoryCount();
       if (!_requestGate.isCurrent(token)) return;
@@ -140,12 +140,9 @@ class HistoryNotifier extends StateNotifier<HistoryState> {
     }
   }
 
-  /// Hydrates source mirrors before history cards are built. HistoryWorkCard's
-  /// existing external/unified path is selected by sourceUrl, so a work whose
-  /// primary source was ASMR.one but which also has an external mirror receives
-  /// a transient external source URL in UI state. The database row itself is
-  /// left untouched until the user actually plays it again.
-  Future<HistoryRecord> _hydrateUnifiedHistoryRecord(
+  /// Restore mirrors without replacing the original source with the first
+  /// external result. A search hit for the same RJ is not playback evidence.
+  static Future<HistoryRecord> hydrateUnifiedHistoryRecord(
     HistoryRecord record,
   ) async {
     try {
@@ -153,26 +150,17 @@ class HistoryNotifier extends StateNotifier<HistoryState> {
       if (bundle == null) return record;
       UnifiedSourceRegistry.instance.register(bundle);
 
-      UnifiedSourceRef? externalRef;
-      for (final source in bundle.sources) {
-        if (source.source != UnifiedSourceKind.asmrOne) {
-          externalRef = source;
-          break;
-        }
-      }
-      if (externalRef == null) return record;
-
-      final currentHost = Uri.tryParse(record.work.sourceUrl ?? '')
-              ?.host
-              .toLowerCase() ??
-          '';
-      if (currentHost.contains('hentaiasmr.moe') ||
-          currentHost.contains('erovoice.us')) {
+      if (record.lastTrack?.sourceKey?.isNotEmpty == true ||
+          UnifiedSourceRegistry.sourceForUrl(record.lastTrack?.sourcePath) !=
+              null ||
+          UnifiedSourceRegistry.sourceForUrl(record.work.sourceUrl) != null ||
+          bundle.sources.length != 1 ||
+          bundle.sources.single.source == UnifiedSourceKind.asmrOne) {
         return record;
       }
 
       return record.copyWith(
-        work: record.work.copyWith(sourceUrl: externalRef.detailUrl),
+        work: record.work.copyWith(sourceUrl: bundle.sources.single.detailUrl),
       );
     } catch (error) {
       logOutput('Failed to hydrate unified history metadata: $error');

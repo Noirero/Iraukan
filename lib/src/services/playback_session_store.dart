@@ -102,7 +102,7 @@ class SharedPreferencesPlaybackSessionStore implements PlaybackSessionStore {
       );
     } catch (error) {
       LogService.instance.captureOutput(
-        '[AudioSession] Ignoring invalid saved session: $error',
+        '[AudioSession] Ignoring invalid saved session: ${error.runtimeType}',
       );
       await prefs.remove(storageKey);
       await prefs.remove(positionKey);

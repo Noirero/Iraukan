@@ -1,0 +1,359 @@
+name: Hiraukan Beta Validation
+
+# Automatic validation never uploads an APK. The manual PR acceptance
+# candidate is distinct from the official, beta-only Hiraukan Beta Build.
+on:
+  pull_request:
+    branches:
+      - beta
+      - main
+  push:
+    branches:
+      - beta
+  workflow_dispatch:
+    inputs:
+      promotion_sha:
+        description: 'Optional: validate this full candidate branch SHA with Audio and Android smoke tests (no release artifact)'
+        required: false
+        type: string
+      browser_pr:
+        description: 'Optional: run Android acceptance and build an ARM64 candidate for an allowed PR'
+        type: string
+        required: false
+      candidate_sha:
+        description: 'Full head SHA of the open acceptance PR targeting beta'
+        type: string
+        required: false
+      emulator_only:
+        description: 'Stop after Android instrumentation without building or uploading a candidate'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hiraukan-beta-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Analyze and test Beta
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout tested ref
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify promotion checkout
+        if: github.base_ref == 'main' || inputs.promotion_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.promotion_sha }}
+          BROWSER_PR: ${{ inputs.browser_pr }}
+          BETA_SHA: ${{ inputs.candidate_sha }}
+          EMULATOR_ONLY: ${{ inputs.emulator_only }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/check_promotion_checkout.sh
+
+      - &java
+        name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - &flutter
+        name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+          cache: true
+
+      - name: Get dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Generate localizations
+        run: flutter gen-l10n
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test candidate validation boundaries
+        run: PYTHONPATH=test python3 -m unittest -v promotion_validation_test
+
+      - name: Test release metadata, draft boundaries and signing policy
+        run: |
+          set -euo pipefail
+          PYTHONPATH=test python3 -m unittest -v android_release_test android_backup_test
+          classes="$(mktemp -d)"
+          javac --release 17 -d "$classes" android/buildSrc/src/main/java/hiraukan/ProductionSigning.java \
+            test/android/ProductionSigningTest.java
+          java -cp "$classes" hiraukan.ProductionSigningTest
+
+      - name: Test Android document save contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          classes="$(mktemp -d)"
+          javac --release 11 -d "$classes" \
+            android/app/src/main/java/com/meteor/kikoeruflutter/DocumentSaveSession.java \
+            test/android/DocumentSaveSessionTest.java
+          java -cp "$classes" com.meteor.kikoeruflutter.DocumentSaveSessionTest
+
+      - name: Run Beta regression tests
+        run: |
+          flutter test \
+            test/hiraukan_update_test.dart \
+            test/kikoeru_api_logging_test.dart \
+            test/log_export_test.dart \
+            test/source_capabilities_test.dart \
+            test/additional_audio_extensions_test.dart \
+            test/chapter_audio_engine_test.dart \
+            test/hls_download_test.dart \
+            test/history_resume_test.dart \
+            test/playback_history_service_test.dart \
+            test/audio_stream_strategy_test.dart \
+            test/audio_file_url_resolver_test.dart \
+            test/playback_credentials_test.dart \
+            test/sleep_timer_playback_test.dart \
+            test/unified_source_selection_test.dart \
+            test/unified_search_screen_test.dart \
+            test/subtitle_foundation_test.dart \
+            test/unified_source_playback_capability_test.dart \
+            test/locale_default_indonesian_test.dart \
+            test/online_translation_contract_test.dart \
+            test/online_translation_hardening_test.dart \
+            test/ai_subtitle_stage2_test.dart \
+            test/auto_asr_translate_fallback_test.dart \
+            test/fast_asr_whisper_stage4_test.dart \
+            test/hq_asr_whisper_stage4_test.dart \
+            test/asr_benchmark_test.dart \
+            test/asr_benchmark_lab_test.dart \
+            test/ai_translation_stage3_test.dart \
+            test/unified_source_service_test.dart
+
+      - name: Run targeted feature tests when present
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidates=(
+            test/about_identity_test.dart
+            test/vpn_test.dart
+            test/local_collection_service_test.dart
+            test/local_library_test.dart
+            test/local_work_mark_service_test.dart
+            test/listening_moment_service_test.dart
+            test/portable_backup_service_test.dart
+            test/portable_backup_sanitizer_test.dart
+            test/data_migration_test.dart
+            test/offline_package_service_test.dart
+            test/player_buttons_default_hierarchy_test.dart
+            test/player_buttons_persisted_order_test.dart
+            test/work_download_actions_button_test.dart
+            test/subtitle_language_hub_test.dart
+            test/preferences_proxy_settings_test.dart
+            test/settings_subpage_test.dart
+          )
+          present=()
+          for test_file in "${candidates[@]}"; do
+            if [ -f "$test_file" ]; then
+              present+=("$test_file")
+            fi
+          done
+          if [ "${#present[@]}" -eq 0 ]; then
+            echo "No targeted feature tests are present on this ref."
+            exit 0
+          fi
+          printf 'Running targeted feature tests:\n'
+          printf ' - %s\n' "${present[@]}"
+          flutter test "${present[@]}"
+
+      - name: Compile Android document picker integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --flavor beta --config-only --no-pub
+          android/gradlew -p android --no-daemon :app:compileBetaDebugKotlin :app:compileBetaDebugJavaWithJavac :app:tasks --all \
+            | tee "$RUNNER_TEMP/android-tasks.log"
+          grep -E '^assembleBetaRelease( |$)' "$RUNNER_TEMP/android-tasks.log"
+          if grep -E '^assembleProdRelease( |$)' "$RUNNER_TEMP/android-tasks.log"; then
+            echo "::error::Production release must be disabled without private signing inputs"
+            exit 1
+          fi
+
+  browser-acceptance:
+    if: github.event_name == 'workflow_dispatch' && inputs.promotion_sha == '' && inputs.browser_pr != '' && inputs.candidate_sha == github.sha
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Require an open same-repository beta PR and green validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.browser_pr }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence || "$GITHUB_REF_NAME" == feat/beta-data-migration || "$GITHUB_REF_NAME" == feat/android-production-distribution || "$GITHUB_REF_NAME" == fix/android-backup-privacy ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and .head.ref == env.GITHUB_REF_NAME and .head.sha == env.GITHUB_SHA' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA" |
+            jq -e '[.workflow_runs[] | select(.conclusion=="success" and .head_sha==env.GITHUB_SHA)] |
+              any(.event=="workflow_dispatch" and .name=="Audio Extension Validation") and
+              any(.event=="pull_request" and .name=="Audio Extension Validation") and
+              any(.event=="pull_request" and .name=="Hiraukan Beta Validation")' >/dev/null
+      - *java
+      - *flutter
+      - name: Prepare the public Beta test key
+        if: ${{ !inputs.emulator_only }}
+        run: |
+          set -euo pipefail
+          base64 -d .github/test-signing/hiraukan-test-key.jks.b64 > android/hiraukan-beta-key.jks
+          chmod 600 android/hiraukan-beta-key.jks
+      - &android_smoke
+        name: Exercise WebView, VPN routes and extraction on a disposable Android 16 device
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+          flutter build apk --debug --flavor beta --config-only --no-pub
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          image='system-images;android-36;google_apis;x86_64'
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          sdkmanager emulator "$image" > "$RUNNER_TEMP/sdk.log" || { tail -c 900 "$RUNNER_TEMP/sdk.log"; exit 1; }
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/browser-avd"
+          mkdir "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n browser -k "$image" --device pixel_6
+          emulator -list-avds | grep -Fx browser
+          df -h "$RUNNER_TEMP"
+          adb start-server
+          emulator -avd browser -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader -accel on -cores 2 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emu=$!
+          trap 'adb emu kill || true' EXIT
+          trap 'grep -E "ERROR|FATAL|WARNING" "$RUNNER_TEMP/emulator.log" | tail -20; df -h "$RUNNER_TEMP"' ERR
+          timeout 240 bash -ec 'until [[ $(adb -e get-state 2>/dev/null) == device ]]; do kill -0 "$1"; sleep 2; done' _ "$emu"
+          timeout 180 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done'
+          adb shell wm dismiss-keyguard
+          adb shell dumpsys webviewupdate | grep 'Current WebView'
+          # Debug fixtures on the disposable AVD only. No production keys or artifacts.
+          android/gradlew -p android --no-daemon --max-workers=2 -Ptarget-platform=android-x64 \
+            -Ptarget=test/android/route_probe.dart -Pandroid.enableApiModelingAndGlobalSynthetics=true \
+            :app:assembleProdDebug :app:assembleBetaDebug
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          for flavor in prod beta; do
+            apk="build/app/outputs/apk/$flavor/debug/app-$flavor-debug.apk"
+            package=com.noirero.hiraukan
+            label=Hiraukan
+            if [[ "$flavor" == beta ]]; then package+=.beta; label+=' Beta'; fi
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/$flavor.badging"
+            grep -F "package: name='$package'" "$RUNNER_TEMP/$flavor.badging"
+            grep -Fx "application-label:'$label'" "$RUNNER_TEMP/$flavor.badging"
+            adb install -t "$apk"
+          done
+          adb shell pm list packages -U | tr -d '\r' > "$RUNNER_TEMP/packages"
+          grep -E '^package:com\.noirero\.hiraukan(\.beta)? uid:' "$RUNNER_TEMP/packages"
+          test "$(awk '/^package:com\.noirero\.hiraukan(\.beta)? uid:/{print $2}' "$RUNNER_TEMP/packages" | sort -u | wc -l)" = 2
+          trap - ERR
+          # Only the AVD's special host gateway can reach this loopback sink.
+          # Each client must reach the runner with its own synthetic TLS SNI.
+          python3 test/android/route_sink.py > "$RUNNER_TEMP/routes.log" 2>&1 &
+          sink=$!
+          trap 'kill "$sink" || true; adb emu kill || true' EXIT
+          # WireGuard uses records. AGP 8.9 defaults global synthetics off
+          # for debuggable Java 11 apps, unlike the release variant.
+          android/gradlew -p android --no-daemon --max-workers=2 -Ptarget-platform=android-x64 \
+            -Ptarget=test/android/route_probe.dart -Pandroid.testInstrumentationRunnerArguments.disposable=routes \
+            -Pandroid.enableApiModelingAndGlobalSynthetics=true :app:connectedBetaDebugAndroidTest \
+            > "$RUNNER_TEMP/browser-test.log" 2>&1 || {
+              cat "$RUNNER_TEMP/routes.log"
+              grep -rh -A10 '<failure' build/app/outputs/androidTest-results --include='*.xml' | head -40 || true
+              grep -E 'FAILED|error:|FAILURE|Exception|Could not|Caused by|AssertionError' "$RUNNER_TEMP/browser-test.log" | tail -30 || true
+              tail -40 "$RUNNER_TEMP/browser-test.log"
+              exit 1
+            }
+          tail -15 "$RUNNER_TEMP/browser-test.log"
+          cat "$RUNNER_TEMP/routes.log"
+          grep -Fx 'TLS received: browser.test' "$RUNNER_TEMP/routes.log"
+          grep -Fx 'TLS received: download.test' "$RUNNER_TEMP/routes.log"
+          kill "$sink"
+          grep -r --include='*.xml' 'name="catalogUsesAppTunWhileBrowserAndFileFollowTheOutsideNetworkThenOtherVpn"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="remuxAndDecodeLocalAudioAndRefuseWrongDuration"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="notificationTurnsOffWithoutAnActivityOrFlutterEngine"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="documentStartEndAndIdleRespectLocalPageAndExclusions"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="storedRarAndNestedZipYieldRealWav"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="migrationOnlyUsesSelectedLocalTreeAndFinishedDocuments"' build/app/outputs/androidTest-results
+          grep -r --include='*.xml' 'name="clearingTheTabRemovesOnlyItsProfileCookies"' build/app/outputs/androidTest-results
+          adb emu kill
+          wait "$emu" || true
+          trap - EXIT ERR
+          rm -rf -- "$RUNNER_TEMP/browser-avd"
+      - name: Build and verify the test-signed ARM64 candidate
+        if: ${{ !inputs.emulator_only }}
+        env:
+          PR: ${{ inputs.browser_pr }}
+          HIRAUAKAN_ONLINE_ASR_ENDPOINT: ${{ vars.HIRAUAKAN_ONLINE_ASR_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          code="$(date -u +%s)"
+          (( code >= 1700000000 && code <= 2099997999 ))
+          flutter build apk --release --flavor beta --target-platform android-arm64 --split-per-abi \
+            --dart-define=HIRAUAKAN_ONLINE_ASR_ENDPOINT="$HIRAUAKAN_ONLINE_ASR_ENDPOINT" --build-number="$code"
+          apk="Hiraukan-PR${PR}-${GITHUB_SHA:0:12}-arm64.apk"
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-beta-release.apk "$apk"
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.noirero.hiraukan.beta' versionCode='$((code + 2000))'" "$RUNNER_TEMP/badging"
+          version="$(awk '/^version: / {split($2,v,"+"); print v[1]}' pubspec.yaml)"
+          grep -F "versionName='$version-beta'" "$RUNNER_TEMP/badging"
+          grep -Fx "application-label:'Hiraukan Beta'" "$RUNNER_TEMP/badging"
+          grep -Ex "native-code: 'arm64-v8a' *" "$RUNNER_TEMP/badging"
+          # Build tools use both "Signer #1" and "V2 Signer:" prefixes.
+          certs="$("$tools/apksigner" verify --print-certs "$apk" |
+            sed -n 's/^.*certificate SHA-256 digest: //p' | sort -u)"
+          echo "Signing certificate SHA-256: $certs"
+          test "$certs" = c078bbb5af0d981625e1f05b52e0618c1111002c4ff2b2f11dc08a7bab702505
+          stat -c '%s bytes' "$apk"
+          (( $(stat -c %s "$apk") <= 95 * 1024 * 1024 ))
+          sha256sum "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Remove decoded test key
+        if: always()
+        run: rm -f android/hiraukan-beta-key.jks
+      - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.emulator_only }}
+        with:
+          name: browser-acceptance-${{ github.sha }}
+          path: Hiraukan-PR*-arm64.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  promotion-audio:
+    if: github.base_ref == 'main' || inputs.promotion_sha != ''
+    needs: validate
+    uses: ./.github/workflows/audio_extension_validation.yml
+
+  promotion-android:
+    needs: promotion-audio
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *java
+      - *flutter
+      - *android_smoke

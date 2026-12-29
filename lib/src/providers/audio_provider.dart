@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/material.dart' show Localizations, SnackBar, Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -11,15 +12,35 @@ import '../models/work.dart';
 import '../services/audio_player_service.dart';
 import '../services/log_service.dart';
 import '../services/playback_history_service.dart';
+import '../utils/global_keys.dart';
 import 'settings_provider.dart';
 import 'history_provider.dart';
 import 'auth_provider.dart' show kikoeruApiServiceProvider;
 
 final _log = LogService.instance;
 
+String opusFailureMessage(OpusFailure failure, bool id) {
+  final reason = switch (failure) {
+    OpusFailure.vpn => id ? 'Rute VPN tertutup. Periksa VPN.' : 'VPN route blocked. Check the VPN.',
+    OpusFailure.http => id ? 'Server menolak permintaan audio.' : 'The server rejected the audio request.',
+    OpusFailure.timeout => id ? 'Audio terlalu lama dimuat.' : 'Audio loading timed out.',
+    OpusFailure.renderer => id ? 'Pemutar Android gagal memproses audio.' : 'Android could not render the audio.',
+    OpusFailure.playback => id ? 'Audio gagal diputar.' : 'Audio playback failed.',
+  };
+  return '$reason ${id ? 'Pilih ulang trek untuk mencoba lagi.' : 'Select the track again to retry.'}';
+}
+
 // Audio Player Service Provider
 final audioPlayerServiceProvider = Provider<AudioPlayerService>((ref) {
   final service = AudioPlayerService.instance;
+  // A post-prepare error can arrive after the detail screen has closed.
+  service.onOpusFailure = (failure) {
+    final messenger = rootScaffoldMessengerKey.currentState;
+    if (messenger == null) return;
+    final id = Localizations.localeOf(messenger.context).languageCode == 'id';
+    messenger.showSnackBar(SnackBar(content: Text(opusFailureMessage(failure, id))));
+  };
+  ref.onDispose(() => service.onOpusFailure = null);
   return service;
 });
 
@@ -37,12 +58,15 @@ final playerStateProvider = StreamProvider<PlayerState>((ref) {
 
 // Position Provider
 final positionProvider = StreamProvider<Duration>((ref) {
+  ref.watch(currentTrackProvider);
   final service = ref.watch(audioPlayerServiceProvider);
   return _withInitialValue(service.position, service.positionStream);
 });
 
 // Duration Provider
 final durationProvider = StreamProvider<Duration?>((ref) {
+  // A chapter change doesn't change the native stream's duration.
+  ref.watch(currentTrackProvider);
   final service = ref.watch(audioPlayerServiceProvider);
   return _withInitialValue(service.duration, service.durationStream);
 });
@@ -259,7 +283,7 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
             track: track, positionMs: _service.position.inMilliseconds);
       } catch (e) {
         _log.captureOutput(
-            'Failed to record history for playTrack (id=${track.workId}): $e');
+            'Failed to record playback history: ${e.runtimeType}');
       }
     }
   }
@@ -284,9 +308,6 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     _log.captureOutput(
         '[AudioController] playTracks调用: ${queueTracks.length}个轨道, '
         'startIndex=$queueStartIndex, mode=${effectiveMode.name}');
-    _log.captureOutput(
-        '[AudioController] 第一个轨道: title="${queueTracks.first.title}", '
-        'url="${queueTracks.first.url}"');
 
     final shouldAppend = effectiveMode != AudioTapPlaylistMode.replaceQueue &&
         queue.isNotEmpty;
@@ -335,7 +356,7 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     final clearing = _service.clearQueue();
     final dismissal = Future.wait([historyFlush, clearing]).then<void>((_) {});
     _pendingDismissal = dismissal.catchError((Object error) {
-      _log.captureOutput('[AudioController] Mini Player dismissal failed: $error');
+      _log.captureOutput('[AudioController] Mini Player dismissal failed: ${error.runtimeType}');
     });
     return dismissal;
   }
@@ -358,17 +379,19 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     await _service.seekBackward(duration);
   }
 
-  Future<void> skipToNext() async {
-    await _service.skipToNext();
+  Future<void> _skip(Future<void> change) async {
+    try {
+      await change;
+    } on PlayerInterruptedException {
+      return;
+    } on OpusFailure catch (failure) {
+      _service.onOpusFailure?.call(failure);
+    }
   }
 
-  Future<void> skipToPrevious() async {
-    await _service.skipToPrevious();
-  }
-
-  Future<void> skipToIndex(int index) async {
-    await _service.skipToIndex(index);
-  }
+  Future<void> skipToNext() => _skip(_service.skipToNext());
+  Future<void> skipToPrevious() => _skip(_service.skipToPrevious());
+  Future<void> skipToIndex(int index) => _skip(_service.skipToIndex(index));
 
   Future<void> removeTrackAt(int index) async {
     await _service.removeTrackAt(index);
@@ -575,7 +598,7 @@ class SleepTimerController extends StateNotifier<SleepTimerState> {
     try {
       await pausing;
     } catch (error) {
-      _log.captureOutput('[SleepTimer] Failed to pause playback: $error');
+      _log.captureOutput('[SleepTimer] Failed to pause playback: ${error.runtimeType}');
     }
   }
 

@@ -75,6 +75,8 @@ class _ControlledPlaybackHistoryStore implements PlaybackHistoryStore {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('PlaybackHistoryService - Session Logic', () {
     late PlaybackHistoryService service;
     late _FakePlaybackHistoryStore store;

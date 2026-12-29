@@ -1,46 +1,36 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../providers/update_provider.dart';
+import '../services/hiraukan_update.dart';
 import '../utils/ui_tokens.dart';
 import '../widgets/scrollable_appbar.dart';
 import '../widgets/settings_section.dart';
 import '../../l10n/app_localizations.dart';
 
-class AboutScreen extends ConsumerStatefulWidget {
-  const AboutScreen({super.key});
+class AboutScreen extends StatefulWidget {
+  const AboutScreen({super.key, this.check = HiraukanUpdate.check});
+  final Future<UpdateResult> Function() check;
 
   @override
-  ConsumerState<AboutScreen> createState() => _AboutScreenState();
+  State<AboutScreen> createState() => _AboutScreenState();
 }
 
-class _AboutScreenState extends ConsumerState<AboutScreen> {
-  static final Uri _repoUri =
-      Uri.parse('https://github.com/Meteor-Sage/Kikoeru-Flutter');
-  late final Future<_AboutData> _aboutFuture;
-
-  @override
-  void initState() {
-    super.initState();
-    _aboutFuture = _loadAboutData();
-
-    // Mark update as notified when entering this screen (hide red dot only)
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final updateService = ref.read(updateServiceProvider);
-      updateService.markAsNotified();
-      // Only hide red dot, keep the "New Version" badge visible
-      ref.read(showUpdateRedDotProvider.notifier).state = false;
-    });
-  }
+class _AboutScreenState extends State<AboutScreen> {
+  static const _projectUrl = HiraukanUpdate.project;
+  bool _checking = false;
+  UpdateResult? _result;
+  static const _upstreamUrl = 'https://github.com/Meteor-Sage/Kikoeru-Flutter';
+  late Future<_AboutData> _aboutFuture = _loadAboutData();
 
   Future<_AboutData> _loadAboutData() async {
+    var isBeta = appFlavor == 'beta';
     var version = 'Unknown';
     var buildNumber = '';
     try {
       final info = await PackageInfo.fromPlatform();
+      isBeta = info.packageName == 'com.noirero.hiraukan.beta';
       version = info.version;
       buildNumber = info.buildNumber;
     } catch (error, stackTrace) {
@@ -58,6 +48,7 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
     }
 
     return _AboutData(
+      product: (isBeta ? Distribution.beta : Distribution.stable).product,
       version: version,
       buildNumber: buildNumber,
       license: licenseText,
@@ -108,72 +99,61 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
               : data.version;
 
           final primaryColor = Theme.of(context).colorScheme.primary;
-          final updateInfo = ref.watch(updateInfoProvider);
-          final isCheckingUpdate = ref.watch(isCheckingUpdateProvider);
+          final id = Localizations.localeOf(context).languageCode == 'id';
+          final updateMessage = _checking
+              ? (id ? 'Memeriksa…' : 'Checking…')
+              : switch (_result?.status) {
+                  null =>
+                    id
+                        ? 'Periksa rilis ${data.product} di GitHub tanpa mengunduh APK.'
+                        : 'Check ${data.product} releases on GitHub without downloading an APK.',
+                  UpdateStatus.noRelease =>
+                    id
+                        ? 'Belum ada rilis ${data.product}.'
+                        : 'No ${data.product} releases yet.',
+                  UpdateStatus.current =>
+                    id
+                        ? 'Tidak ada versi yang lebih baru.'
+                        : 'No newer version is available.',
+                  UpdateStatus.available =>
+                    id
+                        ? '${data.product} ${_result!.version} tersedia di GitHub.'
+                        : '${data.product} ${_result!.version} is available on GitHub.',
+                  UpdateStatus.failed =>
+                    id
+                        ? 'Gagal memeriksa rilis yang cocok. Ketuk untuk mencoba lagi.'
+                        : 'Could not check for a compatible release. Tap to retry.',
+                };
 
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              // Update check card - shown at top if update available
-              if (updateInfo != null && updateInfo.hasNewVersion)
-                SettingsSectionCard(
-                  color: Theme.of(context).colorScheme.secondaryContainer,
-                  child: ListTile(
-                    leading: Icon(
-                      Icons.system_update,
-                      color: Theme.of(context).colorScheme.onSecondaryContainer,
-                    ),
-                    title: Text(
-                      S.of(context).newVersionFound,
-                      style: TextStyle(
-                        color:
-                            Theme.of(context).colorScheme.onSecondaryContainer,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    subtitle: Text(
-                      S.of(context).newVersionAvailable(
-                          updateInfo.latestVersion, updateInfo.currentVersion),
-                      style: TextStyle(
-                        color:
-                            Theme.of(context).colorScheme.onSecondaryContainer,
-                      ),
-                    ),
-                    trailing: Icon(
-                      Icons.open_in_new,
-                      color: Theme.of(context).colorScheme.onSecondaryContainer,
-                    ),
-                    onTap: () => _openUrl(updateInfo.releaseUrl),
-                  ),
-                ),
-              if (updateInfo != null && updateInfo.hasNewVersion)
-                const SizedBox(height: 16),
-
               SettingsSectionCard(
                 child: SettingsListTile(
                   icon: Icons.verified,
                   iconColor: primaryColor,
-                  title: S.of(context).versionInfo,
-                  subtitle: S.of(context).currentVersion(versionLabel),
-                  trailing: isCheckingUpdate
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : TextButton(
-                          onPressed: _manualCheckUpdate,
-                          child: Text(S.of(context).checkUpdate),
-                        ),
+                  title: data.product,
+                  subtitle: '${S.of(context).versionInfo}: $versionLabel',
                 ),
               ),
               const SizedBox(height: 16),
               SettingsSectionCard(
                 child: SettingsListTile(
-                  icon: Icons.person_outline,
+                  icon: Icons.system_update,
                   iconColor: primaryColor,
-                  title: S.of(context).author,
-                  subtitle: 'Meteor-Sage',
+                  title: S.of(context).checkUpdate,
+                  subtitle: updateMessage,
+                  onTap: _checking
+                      ? null
+                      : () async {
+                          setState(() => _checking = true);
+                          final result = await widget.check();
+                          if (!mounted) return;
+                          setState(() {
+                            _result = result;
+                            _checking = false;
+                          });
+                        },
                 ),
               ),
               const SizedBox(height: 16),
@@ -182,9 +162,20 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
                   icon: Icons.link,
                   iconColor: primaryColor,
                   title: S.of(context).projectRepo,
-                  subtitle: _repoUri.toString(),
+                  subtitle: _projectUrl,
                   trailing: const Icon(Icons.open_in_new),
-                  onTap: () => _openRepository(),
+                  onTap: () => _openUrl(_projectUrl),
+                ),
+              ),
+              const SizedBox(height: 16),
+              SettingsSectionCard(
+                child: SettingsListTile(
+                  icon: Icons.person_outline,
+                  iconColor: primaryColor,
+                  title: id ? 'Kredit proyek asal' : 'Upstream project credit',
+                  subtitle: 'KikoFlu / Kikoeru-Flutter · Meteor-Sage',
+                  trailing: const Icon(Icons.open_in_new),
+                  onTap: () => _openUrl(_upstreamUrl),
                 ),
               ),
               const SizedBox(height: 16),
@@ -205,10 +196,6 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
     );
   }
 
-  Future<void> _openRepository() async {
-    await _openUrl(_repoUri.toString());
-  }
-
   Future<void> _openUrl(String urlString) async {
     try {
       final uri = Uri.parse(urlString);
@@ -217,55 +204,15 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
         mode: LaunchMode.externalApplication,
       );
       if (!launched && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(S.of(context).cannotOpenLink)),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(S.of(context).cannotOpenLink)));
       }
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(S.of(context).openLinkFailed(error.toString()))),
       );
-    }
-  }
-
-  Future<void> _manualCheckUpdate() async {
-    if (ref.read(isCheckingUpdateProvider)) return;
-
-    ref.read(isCheckingUpdateProvider.notifier).state = true;
-
-    try {
-      final updateService = ref.read(updateServiceProvider);
-      final updateInfo = await updateService.checkForUpdates(force: true);
-
-      if (!mounted) return;
-
-      if (updateInfo != null && updateInfo.hasNewVersion) {
-        ref.read(updateInfoProvider.notifier).state = updateInfo;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content:
-                Text(S.of(context).foundNewVersion(updateInfo.latestVersion)),
-            action: SnackBarAction(
-              label: S.of(context).view,
-              onPressed: () => _openUrl(updateInfo.releaseUrl),
-            ),
-          ),
-        );
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(S.of(context).alreadyLatestVersion)),
-        );
-      }
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(S.of(context).checkUpdateFailed)),
-      );
-    } finally {
-      if (mounted) {
-        ref.read(isCheckingUpdateProvider.notifier).state = false;
-      }
     }
   }
 
@@ -277,9 +224,7 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
           title: Text(S.of(context).openSourceLicense),
           content: SizedBox(
             width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: SelectableText(license),
-            ),
+            child: SingleChildScrollView(child: SelectableText(license)),
           ),
           actions: [
             TextButton(
@@ -294,11 +239,13 @@ class _AboutScreenState extends ConsumerState<AboutScreen> {
 }
 
 class _AboutData {
+  final String product;
   final String version;
   final String buildNumber;
   final String license;
 
   const _AboutData({
+    required this.product,
     required this.version,
     required this.buildNumber,
     required this.license,

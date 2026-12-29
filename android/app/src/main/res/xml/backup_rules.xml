@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Include only the subtitle index and installed extension IDs. Android
+         cannot separate safe records from credentials in mixed stores. -->
+    <include domain="database" path="subtitle_library.db" />
+    <include domain="root" path="app_flutter/settings.hive" />
+</full-backup-content>

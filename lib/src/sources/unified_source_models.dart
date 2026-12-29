@@ -1,79 +1,100 @@
 import 'package:equatable/equatable.dart';
 
+import '../models/audio_track.dart';
 import '../models/work.dart';
+
+// Total wait for an extension section, including sequential probes and mirrors.
+const extensionLoadTimeout = Duration(seconds: 30);
 
 enum UnifiedSourceKind {
   asmrOne,
   hentaiAsmr,
+  japaneseAsmr,
+  asmr18,
   eroVoice,
+  asmrHentaiNet,
 }
 
-class SourceCapabilities extends Equatable {
-  final bool catalog;
-  final bool detail;
-  final bool playback;
-  final bool download;
-  final bool subtitle;
-
-  const SourceCapabilities({
-    required this.catalog,
-    required this.detail,
-    required this.playback,
-    required this.download,
-    required this.subtitle,
-  });
-
-  @override
-  List<Object?> get props => [catalog, detail, playback, download, subtitle];
+enum UnifiedSourceCapability {
+  metadata,
+  playback,
+  download,
+  subtitles,
 }
 
 extension UnifiedSourceKindX on UnifiedSourceKind {
   String get id => switch (this) {
         UnifiedSourceKind.asmrOne => 'asmr_one',
         UnifiedSourceKind.hentaiAsmr => 'hentai_asmr',
+        UnifiedSourceKind.japaneseAsmr => 'japanese_asmr',
+        UnifiedSourceKind.asmr18 => 'asmr18',
         UnifiedSourceKind.eroVoice => 'ero_voice',
+        UnifiedSourceKind.asmrHentaiNet => 'asmr_hentai_net',
       };
+
+  String get extensionId => 'miyorare.audio.' + id;
 
   String get label => switch (this) {
         UnifiedSourceKind.asmrOne => 'ASMR.one',
         UnifiedSourceKind.hentaiAsmr => 'HentaiASMR',
+        UnifiedSourceKind.japaneseAsmr => 'JapaneseASMR',
+        UnifiedSourceKind.asmr18 => 'ASMR+18',
         UnifiedSourceKind.eroVoice => 'EroVoice',
+        UnifiedSourceKind.asmrHentaiNet => 'ASMR Hentai',
       };
 
   int get priority => switch (this) {
         UnifiedSourceKind.asmrOne => 0,
         UnifiedSourceKind.hentaiAsmr => 1,
-        UnifiedSourceKind.eroVoice => 2,
+        UnifiedSourceKind.japaneseAsmr => 2,
+        UnifiedSourceKind.asmr18 => 3,
+        UnifiedSourceKind.eroVoice => 4,
+        UnifiedSourceKind.asmrHentaiNet => 5,
       };
 
-  /// Declares what a source is allowed to provide to the rest of Hiraukan.
-  ///
-  /// Keep this separate from runtime health. A healthy source can still be
-  /// intentionally non-playable, and that must not be reported as a playback
-  /// failure.
-  SourceCapabilities get capabilities => switch (this) {
-        UnifiedSourceKind.asmrOne => const SourceCapabilities(
-            catalog: true,
-            detail: true,
-            playback: true,
-            download: true,
-            subtitle: true,
-          ),
-        UnifiedSourceKind.hentaiAsmr => const SourceCapabilities(
-            catalog: true,
-            detail: true,
-            playback: true,
-            download: true,
-            subtitle: false,
-          ),
-        UnifiedSourceKind.eroVoice => const SourceCapabilities(
-            catalog: true,
-            detail: true,
-            playback: false,
-            download: true,
-            subtitle: false,
-          ),
+  Set<UnifiedSourceCapability> get capabilities => switch (this) {
+        UnifiedSourceKind.asmrOne => const {
+            UnifiedSourceCapability.metadata,
+            UnifiedSourceCapability.playback,
+            UnifiedSourceCapability.download,
+          },
+        UnifiedSourceKind.hentaiAsmr => const {
+            UnifiedSourceCapability.metadata,
+            UnifiedSourceCapability.playback,
+            UnifiedSourceCapability.download,
+          },
+        UnifiedSourceKind.japaneseAsmr => const {
+            UnifiedSourceCapability.metadata,
+            UnifiedSourceCapability.playback,
+            UnifiedSourceCapability.download,
+          },
+        UnifiedSourceKind.asmr18 => const {
+            UnifiedSourceCapability.metadata,
+            UnifiedSourceCapability.playback,
+          },
+        UnifiedSourceKind.eroVoice => const {
+            UnifiedSourceCapability.metadata,
+            UnifiedSourceCapability.download,
+          },
+        UnifiedSourceKind.asmrHentaiNet => const {
+            UnifiedSourceCapability.metadata,
+            UnifiedSourceCapability.playback,
+            UnifiedSourceCapability.subtitles,
+          },
       };
+
+  bool get canLoadMetadata =>
+      capabilities.contains(UnifiedSourceCapability.metadata);
+
+  bool get canPlay => capabilities.contains(UnifiedSourceCapability.playback);
+
+  bool get canDownload =>
+      capabilities.contains(UnifiedSourceCapability.download);
+
+  bool get canProvideSubtitles =>
+      capabilities.contains(UnifiedSourceCapability.subtitles);
+
+  bool get isDownloadOnly => canDownload && !canPlay;
 }
 
 enum UnifiedSourceHealth {
@@ -83,21 +104,20 @@ enum UnifiedSourceHealth {
   unknown,
 }
 
-/// A non-fatal domain condition indicating that the current work cannot be
-/// played from the available source set.
-///
-/// [unsupportedOnly] distinguishes a capability decision from a real runtime
-/// playback/source failure. UI code should present the former as an
-/// informational state, not as a player error.
+/// Playback capability is separate from source health. This exception lets the
+/// UI distinguish an intentionally non-playable source set from a real source
+/// or playback failure.
 class SourcePlaybackUnavailableException implements Exception {
   final List<UnifiedSourceKind> sources;
   final bool unsupportedOnly;
   final Object? lastError;
+  final ResolvedSourceTracks? resources;
 
   const SourcePlaybackUnavailableException({
     required this.sources,
     required this.unsupportedOnly,
     this.lastError,
+    this.resources,
   });
 
   @override
@@ -176,11 +196,15 @@ class SourceSearchPage {
   final List<SourceWorkCandidate> items;
   final int totalCount;
   final bool hasMore;
+  final bool isSnapshot;
+  final bool isPartial;
 
   const SourceSearchPage({
     required this.items,
     required this.totalCount,
     required this.hasMore,
+    this.isSnapshot = false,
+    this.isPartial = false,
   });
 }
 
@@ -203,37 +227,95 @@ class UnifiedWorkBundle {
     return null;
   }
 
+  /// Kept for existing callers that care about any mirrored source.
   bool get hasFallback => sources.length > 1;
 
-  bool get hasPlayableSource =>
-      sources.any((ref) => ref.source.capabilities.playback);
+  List<UnifiedSourceRef> get playableSources => sources
+      .where((ref) => ref.source.canPlay)
+      .toList(growable: false);
+
+  List<UnifiedSourceRef> get downloadSources => sources
+      .where((ref) => ref.source.canDownload)
+      .toList(growable: false);
+
+  List<UnifiedSourceRef> get downloadOnlySources => sources
+      .where((ref) => ref.source.isDownloadOnly)
+      .toList(growable: false);
+
+  List<UnifiedSourceRef> get metadataOnlySources => sources
+      .where((ref) => !ref.source.canPlay && !ref.source.canDownload)
+      .toList(growable: false);
+
+  bool get canPlay => playableSources.isNotEmpty;
+
+  bool get canDownload => downloadSources.isNotEmpty;
+
+  bool get hasPlaybackFallback => playableSources.length > 1;
 
   bool hasSource(UnifiedSourceKind source) =>
       sources.any((ref) => ref.source == source);
 }
 
+enum UnifiedSearchStatus { complete, partialFailure, failed, noSources }
+
 class UnifiedSearchPage {
+  final bool catalogDenied;
   final List<Work> works;
   final int totalCount;
   final bool hasMore;
   final Map<UnifiedSourceKind, UnifiedSourceHealth> health;
 
   const UnifiedSearchPage({
+    this.catalogDenied = false,
     required this.works,
     required this.totalCount,
     required this.hasMore,
     required this.health,
   });
+
+  UnifiedSearchStatus get status {
+    final statuses = health.values;
+    final failed = statuses.contains(UnifiedSourceHealth.broken) ||
+        statuses.contains(UnifiedSourceHealth.degraded);
+    final succeeded = statuses.contains(UnifiedSourceHealth.healthy) ||
+        statuses.contains(UnifiedSourceHealth.degraded);
+    if (failed) {
+      return succeeded
+          ? UnifiedSearchStatus.partialFailure
+          : UnifiedSearchStatus.failed;
+    }
+    return succeeded
+        ? UnifiedSearchStatus.complete
+        : UnifiedSearchStatus.noSources;
+  }
 }
 
 class ResolvedSourceTracks {
   final UnifiedSourceRef source;
+  final Work? detail;
   final List<dynamic> files;
   final bool usedFallback;
+  final List<AudioTrack> tracks;
+  // Map the original tree nodes to the validated queue, not to flattened
+  // positions: a rejected URL or two chapters with one hash break that order.
+  final Map<Map, int> trackIndices;
 
   const ResolvedSourceTracks({
     required this.source,
+    this.detail,
     required this.files,
     required this.usedFallback,
+    this.tracks = const [],
+    this.trackIndices = const {},
+  });
+}
+
+class ResolvedSourceDownloads {
+  final UnifiedSourceRef source;
+  final List<dynamic> files;
+
+  const ResolvedSourceDownloads({
+    required this.source,
+    required this.files,
   });
 }

@@ -1,0 +1,149 @@
+package com.meteor.kikoeruflutter;
+
+import static org.junit.Assert.*;
+
+import android.app.Instrumentation;
+import android.webkit.CookieManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.ProxyController;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import org.junit.Test;
+import io.flutter.plugin.common.BinaryMessenger;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+
+public class DownloadPageTest {
+    static final BinaryMessenger MESSENGER = new BinaryMessenger() {
+        public void send(String name, ByteBuffer data) {}
+        public void send(String name, ByteBuffer data, BinaryReply reply) {}
+        public void setMessageHandler(String name, BinaryMessageHandler handler) {}
+    };
+
+    @Test public void isolatedWebViewConnectsToConfiguredLocalProxy() throws Exception {
+        Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        CompletableFuture<Void> cleared = new CompletableFuture<>();
+        DownloadPage[] pages = new DownloadPage[1];
+        try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(15000);
+            int port = server.getLocalPort();
+            runner.runOnMainSync(() -> {
+                DownloadPage page = new DownloadPage(runner.getTargetContext(), new MethodChannel(MESSENGER, "route"));
+                pages[0] = page;
+                WebView tab = page.createTab();
+                ProxyController.getInstance().setProxyOverride(DownloadPage.proxy(port), tab.getContext().getMainExecutor(),
+                        () -> tab.loadUrl("https://download.test/fixture"));
+            });
+            try (Socket socket = server.accept()) {
+                socket.setSoTimeout(5000);
+                String line = new BufferedReader(new InputStreamReader(socket.getInputStream())).readLine();
+                assertEquals("download.test", DownloadNetwork.target(line));
+            }
+        } finally {
+            runner.runOnMainSync(() -> {
+                if (pages[0] != null) pages[0].dispose();
+                ProxyController.getInstance().clearProxyOverride(runner.getTargetContext().getMainExecutor(),
+                        () -> cleared.complete(null));
+            });
+            cleared.get(15, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test public void publicDownloadsDoNotSelectTheInternalTunnel() throws Exception {
+        assertTrue(DownloadNetwork.physical(false, true, true, true));
+        assertFalse(DownloadNetwork.physical(true, true, true, true));
+        assertFalse(DownloadNetwork.physical(false, false, true, true));
+        assertFalse(DownloadNetwork.physical(false, true, true, false));
+        assertEquals(0, DownloadNetwork.port(InstrumentationRegistry.getInstrumentation().getTargetContext()));
+        assertEquals("pixeldrain.com", DownloadNetwork.target("CONNECT pixeldrain.com:443 HTTP/1.1"));
+        for (String target : new String[]{"127.0.0.1:443", "asmr.one:443", "host.test:22", "a@host.test:443"})
+            assertNull(DownloadNetwork.target("CONNECT " + target + " HTTP/1.1"));
+    }
+
+    @Test public void filenameSurvivesGenericMimeAndEncodedDisposition() {
+        String api = "https://pixeldrain.com/api/file/example?download";
+        String page = "https://pixeldrain.com/u/example";
+        String title = "RJ01746673.rar ~ pixeldrain";
+        assertEquals("RJ01746673.rar", DownloadName.suggest(page, title, api, "attachment",
+                "application/octet-stream", "example.bin"));
+        assertEquals("example.bin", DownloadName.suggest("https://other.test/", title, api, null,
+                "application/octet-stream", "example.bin"));
+        assertEquals("bad.apk", DownloadName.suggest(page, title, api, "attachment; filename=bad.apk",
+                "application/octet-stream", "example.bin"));
+        assertEquals("RJ01746673 _ Extra.rar", DownloadName.resolve(
+                "attachment; filename=\"fallback.bin\"; filename*=UTF-8''RJ01746673%20%26%20Extra.rar",
+                "application/octet-stream", "download.bin"));
+        assertEquals("Album.rar", DownloadName.resolve("attachment; filename=\"Album.rar\"",
+                "application/octet-stream", "Album.bin"));
+        assertEquals("track.rar", DownloadName.resolve(null, "application/vnd.rar", "track.bin"));
+        assertEquals("", DownloadName.resolve("attachment; filename=\"../x.rar\"", null, "x.rar"));
+    }
+
+    @Test public void rejectsAmbiguousAndLocalNavigations() {
+        assertTrue(DownloadOrigin.start("https://ouo.io/fixture"));
+        assertTrue(DownloadOrigin.start("https://ouo.press/a?b=1"));
+        assertFalse(DownloadOrigin.start("https://ouo.io.example.org/x"));
+        assertEquals("host.test", DownloadOrigin.host("https://host.test/file"));
+        for (String bad : new String[] {"file:///x", "javascript:alert(1)", "content://provider/x",
+                "http://host.test/", "intent://host.test/", "https://host.test@evil.test/x",
+                "https://host.test\\@evil.test/", "https://127.0.0.1/x", "https://[::1]/",
+                "https://api.asmr.one/", "https://api.asmr-200.com/", "https://localhost/", "https://host.test:1234/"}) {
+            assertNull(bad, DownloadOrigin.host(bad));
+        }
+    }
+
+    @Test public void clearingTheTabRemovesOnlyItsProfileCookies() throws Exception {
+        Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        String origin = "https://host.test/";
+        CompletableFuture<Object> cleared = new CompletableFuture<>();
+        runner.runOnMainSync(() -> {
+            // No site is loaded. Exercise the same tab, callbacks and clear
+            // command that Flutter uses, with a disconnected messenger.
+            DownloadPage page = new DownloadPage(runner.getTargetContext(), new MethodChannel(MESSENGER, "test"));
+            WebView tab = page.createTab();
+            WebSettings settings = tab.getSettings();
+            assertTrue(settings.getJavaScriptEnabled());
+            assertFalse(settings.getAllowFileAccess());
+            assertFalse(settings.getAllowContentAccess());
+            assertTrue(settings.supportMultipleWindows());
+            assertFalse(tab.getWebChromeClient().onCreateWindow(tab, false, true, null));
+            CookieManager other = CookieManager.getInstance();
+            CookieManager cookies = WebViewCompat.getProfile(tab).getCookieManager();
+            other.setCookie(origin, "other=retained; Secure; HttpOnly");
+            cookies.setCookie(origin, "tab=remove; Secure; HttpOnly");
+            assertEquals("other=retained", other.getCookie(origin));
+            assertEquals("tab=remove", cookies.getCookie(origin));
+            String file = "https://files.host.test/download/one";
+            cookies.setCookie(file, "download_session=parent; Secure; Domain=host.test; Path=/");
+            cookies.setCookie(file, "pd_auth_key=private; Secure; HttpOnly; Path=/");
+            cookies.setCookie(file, "__Host-download_session=persistent; Secure; Max-Age=600; Path=/");
+            assertNull(DownloadPage.downloadSession(tab, file, file));
+            cookies.setCookie(file, "download_session=fixture; Secure; HttpOnly; Path=/download");
+            assertEquals("download_session=fixture", DownloadPage.downloadSession(tab, file, file));
+            assertNull(DownloadPage.downloadSession(tab, origin, file));
+            assertNull(DownloadPage.downloadSession(tab, file, "https://files.host.test/elsewhere"));
+            assertNull(DownloadPage.downloadSession(tab, file, "https://asmr.one/download/one"));
+            assertNull(DownloadPage.downloadSession(tab, file, "https://ouo.press/download/one"));
+            page.onMethodCall(new MethodCall("clear", null), new MethodChannel.Result() {
+                public void success(Object result) {
+                    assertEquals("other=retained", other.getCookie(origin));
+                    assertNull(cookies.getCookie(origin));
+                    page.dispose();
+                    cleared.complete(result);
+                }
+                public void error(String code, String message, Object details) { cleared.complete(false); }
+                public void notImplemented() { cleared.complete(false); }
+            });
+        });
+        assertEquals(true, cleared.get(30, TimeUnit.SECONDS));
+    }
+}

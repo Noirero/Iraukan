@@ -1,4 +1,4 @@
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,10 +10,11 @@ import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/providers/theme_provider.dart';
 import 'package:kikoeru_flutter/src/models/audio_tap_playlist_mode.dart';
 import 'package:kikoeru_flutter/src/screens/audio_format_settings_screen.dart';
-import 'package:kikoeru_flutter/src/screens/preferences_screen.dart';
+import 'package:hive/hive.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/screens/settings_hub_screen.dart';
 import 'package:kikoeru_flutter/src/screens/player_buttons_settings_screen.dart';
 import 'package:kikoeru_flutter/src/screens/player_lyric_style_screen.dart';
-import 'package:kikoeru_flutter/src/screens/ui_settings_screen.dart';
 import 'package:kikoeru_flutter/src/screens/theme_settings_screen.dart';
 import 'package:kikoeru_flutter/src/widgets/settings_section.dart';
 import 'package:real_liquid_glass/real_liquid_glass.dart';
@@ -39,6 +40,17 @@ Future<void> _pumpPreferences() async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory root;
+  setUpAll(() async {
+    root = await Directory.systemTemp.createTemp('settings-subpages-');
+    Hive.init(root.path);
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
+  });
+  tearDownAll(() async {
+    await Hive.close();
+    await root.delete(recursive: true);
+  });
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -174,11 +186,12 @@ void main() {
     addTearDown(container.dispose);
 
     await tester.pumpWidget(
-      _testApp(const PreferencesScreen(), container: container),
+      _testApp(const SettingsHubScreen(), container: container),
     );
     await tester.runAsync(_pumpPreferences);
     await tester.pump();
 
+    await tester.scrollUntilVisible(find.text('Playlist Add Mode'), 250, scrollable: find.byType(Scrollable).first);
     expect(find.text('Playlist Add Mode'), findsOneWidget);
     expect(find.text('Current: Replace Mode'), findsOneWidget);
 
@@ -284,7 +297,7 @@ void main() {
     );
     expect(
       container.read(themeSettingsProvider).colorSchemeType,
-      ColorSchemeType.oceanBlue,
+      ColorSchemeType.lavenderPurple,
     );
     expect(container.read(liquidGlassNavigationProvider), isFalse);
     expect(
@@ -293,9 +306,9 @@ void main() {
     );
   });
 
-  testWidgets('page settings group player and content options separately',
+  testWidgets('appearance groups player buttons with cards and keeps subtitle style separate',
       (tester) async {
-    tester.view.physicalSize = const Size(390, 1200);
+    tester.view.physicalSize = const Size(390, 8000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -304,11 +317,11 @@ void main() {
     addTearDown(container.dispose);
 
     await tester.pumpWidget(
-      _testApp(const UiSettingsScreen(), container: container),
+      _testApp(const SettingsHubScreen(), container: container),
     );
     await tester.pump();
 
-    expect(find.byType(SettingsSectionCard), findsNWidgets(2));
+    expect(find.byType(SettingsSectionCard), findsNWidgets(13));
     expect(find.text('Liquid Glass Navigation'), findsNothing);
 
     final playerCard = find.ancestor(
@@ -321,7 +334,9 @@ void main() {
     );
     expect(playerCard, findsOneWidget);
     expect(contentCard, findsOneWidget);
-    expect(playerCard.evaluate().single, isNot(contentCard.evaluate().single));
+    expect(playerCard.evaluate().single, contentCard.evaluate().single);
+    expect(find.descendant(of: playerCard, matching: find.text('Player Subtitle Style')), findsNothing);
+    expect(find.text('Player Subtitle Style'), findsOneWidget);
   });
 
   test('immediate reorder wins over asynchronous stored preference loading',
@@ -379,7 +394,7 @@ void main() {
     final theme = container.read(themeSettingsProvider);
     final haptics = container.read(audioHapticsSettingsProvider);
     expect(theme.themeMode, AppThemeMode.system);
-    expect(theme.colorSchemeType, ColorSchemeType.oceanBlue);
+    expect(theme.colorSchemeType, ColorSchemeType.lavenderPurple);
     expect(haptics.enabled, isFalse);
     expect(haptics.intensity, AudioHapticsSettings.defaultIntensity);
 
@@ -387,7 +402,7 @@ void main() {
     expect(prefs.getInt('theme_mode'), AppThemeMode.system.index);
     expect(
       prefs.getInt('color_scheme_type'),
-      ColorSchemeType.oceanBlue.index,
+      ColorSchemeType.lavenderPurple.index,
     );
     expect(prefs.getBool('audio_haptics_enabled'), isFalse);
     expect(

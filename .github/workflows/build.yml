@@ -1,358 +1,124 @@
-name: Android Main Release
+name: Hiraukan Beta Android Release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, for example 3.8.1 or v3.8.1'
+        description: 'Beta version, for example 3.8.3 or v3.8.3'
         required: true
         type: string
       release_notes:
-        description: 'Release notes in Markdown'
+        description: 'Publish a Beta prerelease with these Markdown notes'
         required: true
+        type: string
+      asr_endpoint:
+        description: 'Optional online ASR fallback endpoint'
+        required: false
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: hiraukan-main-android-release
+  group: hiraukan-beta-android-release
   cancel-in-progress: false
 
+env:
+  VERSION: ${{ inputs.version }}
+  CANDIDATE_SHA: ${{ github.sha }}
+
 jobs:
-  prepare:
-    name: Prepare Main Release Metadata
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      suffix: ${{ steps.version.outputs.suffix }}
-      build_number: ${{ steps.version.outputs.build_number }}
-    steps:
-      - name: Normalize and validate version
-        id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          version="${INPUT_VERSION#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must use MAJOR.MINOR.PATCH, for example 3.8.1."
-            exit 1
-          fi
-
-          tag="v${version}"
-          suffix="${version//./}"
-
-          IFS='.' read -r major minor patch <<< "$version"
-          if [ "$minor" -ge 1000 ] || [ "$patch" -ge 1000 ]; then
-            echo "::error::MINOR and PATCH must stay below 1000 for deterministic Android versionCode encoding."
-            exit 1
-          fi
-          build_number=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))
-          if [ "$build_number" -le 2001 ] || [ "$build_number" -gt 2099997999 ]; then
-            echo "::error::Computed Android build number $build_number is outside the safe update range."
-            exit 1
-          fi
-
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "::error::Release $tag already exists. Choose a new version."
-            exit 1
-          fi
-
-          if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
-            echo "::error::Git tag $tag already exists. Choose a new version."
-            exit 1
-          fi
-
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
-          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
-          echo "Building Android Main release $tag with Android base versionCode $build_number"
-
   android:
-    name: Android Main Build
-    needs: prepare
-    runs-on: ubuntu-latest
+    name: Build signed Hiraukan Beta ARM64 APK
+    if: github.ref == 'refs/heads/beta' && github.repository == 'Noirero/Iraukan'
+    runs-on: ubuntu-24.04
+    outputs:
+      number: ${{ steps.plan.outputs.number }}
+      manifest: ${{ steps.verify.outputs.manifest }}
     steps:
       - uses: actions/checkout@v6
-
-      - name: Set Application Version
-        run: |
-          sed -i.bak -E 's/^version: .*/version: ${{ needs.prepare.outputs.version }}+${{ needs.prepare.outputs.build_number }}/' pubspec.yaml
-          rm pubspec.yaml.bak
-
-      - name: Prepare Android Signing
-        id: android_signing
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          EXPECTED_CERT_SHA256: b49fcc1a879b7dab15f223f7431dfbee447dbe268d1578fc549340c430ddc87f
-        run: |
-          set -euo pipefail
-          missing=()
-          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || missing+=(ANDROID_KEYSTORE_BASE64)
-          [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || missing+=(ANDROID_KEYSTORE_PASSWORD)
-          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing+=(ANDROID_KEY_ALIAS)
-          [ -n "${ANDROID_KEY_PASSWORD:-}" ] || missing+=(ANDROID_KEY_PASSWORD)
-          if [ "${#missing[@]}" -ne 0 ]; then
-            echo "::error::Production signing is incomplete: ${missing[*]}. Refusing to create a release that cannot update installed Hiraukan."
-            exit 1
-          fi
-          printf "%s" "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-key.jks
-          cat <<EOF > android/key.properties
-          storeFile=app/release-key.jks
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
-          keyPassword=$ANDROID_KEY_PASSWORD
-          EOF
-          chmod 600 android/app/release-key.jks android/key.properties
-          cert_output="$(keytool -list -v -keystore android/app/release-key.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" 2>&1)"
-          actual_cert="$(printf '%s\n' "$cert_output" |
-            sed -nE '/SHA256:/I { s/.*SHA256:[[:space:]]*//I; p; q; }' |
-            tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
-          if [ -z "$actual_cert" ]; then
-            echo "::error::Unable to read production keystore certificate."
-            exit 1
-          fi
-          if [ "$actual_cert" != "$EXPECTED_CERT_SHA256" ]; then
-            echo "::error::Wrong Android signing certificate: $actual_cert. Expected historical production certificate $EXPECTED_CERT_SHA256."
-            exit 1
-          fi
-          echo "Production signing certificate verified before build."
-          echo "configured=true" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/android_release.py plan beta
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
           java-version: '17'
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.44.7'
-          channel: 'stable'
+          channel: stable
           cache: true
-
-      - name: Get Dependencies
-        run: flutter pub get
-
-      - name: Build Android Main APKs
+      - run: flutter pub get
+      - run: flutter gen-l10n
+      - run: flutter analyze --no-fatal-infos
+      - name: Run Beta regression tests
         run: |
-          set -euo pipefail
-          mkdir -p dist
-
-          flutter build apk --release
-          mv build/app/outputs/flutter-apk/app-release.apk \
-            "dist/Hiraukan-main-android-universal_${{ needs.prepare.outputs.suffix }}.apk"
-
-          flutter build apk --release --split-per-abi
-          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
-            "dist/Hiraukan-main-android-arm64-v8a_${{ needs.prepare.outputs.suffix }}.apk"
-
-      - name: Verify Android Main Package Compatibility
+          flutter test \
+            test/hiraukan_update_test.dart \
+            test/source_capabilities_test.dart \
+            test/additional_audio_extensions_test.dart \
+            test/chapter_audio_engine_test.dart \
+            test/subtitle_foundation_test.dart \
+            test/unified_source_playback_capability_test.dart \
+            test/locale_default_indonesian_test.dart \
+            test/online_translation_contract_test.dart \
+            test/online_translation_hardening_test.dart \
+            test/ai_subtitle_stage2_test.dart \
+            test/auto_asr_translate_fallback_test.dart \
+            test/fast_asr_whisper_stage4_test.dart \
+            test/hq_asr_whisper_stage4_test.dart \
+            test/asr_benchmark_test.dart \
+            test/asr_benchmark_lab_test.dart \
+            test/ai_translation_stage3_test.dart \
+            test/unified_source_service_test.dart
+      - name: Build and verify the Beta APK and metadata
+        id: verify
         env:
-          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
-          SIGNING_CONFIGURED: ${{ steps.android_signing.outputs.configured }}
-          EXPECTED_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
-          EXPECTED_CERT_SHA256: b49fcc1a879b7dab15f223f7431dfbee447dbe268d1578fc549340c430ddc87f
+          HIRAUAKAN_ONLINE_ASR_ENDPOINT: ${{ inputs.asr_endpoint || vars.HIRAUAKAN_ONLINE_ASR_ENDPOINT }}
+          BUILD_NUMBER: ${{ steps.plan.outputs.number }}
         run: |
           set -euo pipefail
-
-          build_tools_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          aapt="$build_tools_dir/aapt"
-          apksigner="$build_tools_dir/apksigner"
-          universal_apk="dist/Hiraukan-main-android-universal_${{ needs.prepare.outputs.suffix }}.apk"
-          arm64_apk="dist/Hiraukan-main-android-arm64-v8a_${{ needs.prepare.outputs.suffix }}.apk"
-
-          for tool in "$aapt" "$apksigner"; do
-            if [ ! -x "$tool" ]; then
-              echo "::error::Required Android build tool not found: $tool"
-              exit 1
-            fi
-          done
-
-          universal_badging="$("$aapt" dump badging "$universal_apk" | sed -n '1p')"
-          arm64_badging="$("$aapt" dump badging "$arm64_apk" | sed -n '1p')"
-          universal_code="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$universal_badging")"
-          arm64_code="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$arm64_badging")"
-
-          for badging in "$universal_badging" "$arm64_badging"; do
-            package_name="$(sed -n "s/.*package: name='\([^']*\)'.*/\1/p" <<< "$badging")"
-            version_name="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$badging")"
-            if [ "$package_name" != "com.meteor.kikoeruflutter" ] || [ "$version_name" != "$EXPECTED_VERSION" ]; then
-              echo "::error::Unexpected Android package metadata: $badging"
-              exit 1
-            fi
-          done
-
-          if [ "$universal_code" -ne "$EXPECTED_BUILD_NUMBER" ]; then
-            echo "::error::Universal versionCode $universal_code does not match expected base code $EXPECTED_BUILD_NUMBER."
-            exit 1
-          fi
-          if [ "$arm64_code" -ne $((EXPECTED_BUILD_NUMBER + 2000)) ]; then
-            echo "::error::ARM64 versionCode $arm64_code does not match expected split code $((EXPECTED_BUILD_NUMBER + 2000))."
-            exit 1
-          fi
-          if [ "$SIGNING_CONFIGURED" != "true" ]; then
-            echo "::error::Production signing must be configured for a release build."
-            exit 1
-          fi
-
-          if [ "$SIGNING_CONFIGURED" = "true" ]; then
-            for apk in "$universal_apk" "$arm64_apk"; do
-              cert_output="$("$apksigner" verify --print-certs "$apk" 2>&1)"
-              actual_cert="$(
-                printf '%s\n' "$cert_output" |
-                  sed -nE '/certificate SHA-256 digest:/I {
-                    s/.*certificate SHA-256 digest:[[:space:]]*//I
-                    p
-                    q
-                  }' |
-                  tr -d '[:space:]:' |
-                  tr '[:upper:]' '[:lower:]'
-              )"
-              if [ -z "$actual_cert" ]; then
-                echo "::error::Unable to read the Android signing certificate for $apk."
-                printf '%s\n' "$cert_output" >&2
-                exit 1
-              fi
-              if [ "$actual_cert" != "$EXPECTED_CERT_SHA256" ]; then
-                echo "::error::Unexpected Android signing certificate for $apk: $actual_cert"
-                exit 1
-              fi
-            done
-          fi
-
-      - name: Upload Android Main Artifacts
-        uses: actions/upload-artifact@v6
+          umask 077
+          base64 -d .github/test-signing/hiraukan-test-key.jks.b64 > android/hiraukan-beta-key.jks
+          flutter build apk --release --flavor beta --target-platform android-arm64 --split-per-abi \
+            --dart-define=HIRAUAKAN_ONLINE_ASR_ENDPOINT="$HIRAUAKAN_ONLINE_ASR_ENDPOINT" \
+            --build-name="${{ steps.plan.outputs.version }}" --build-number="$BUILD_NUMBER"
+          mkdir dist
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-beta-release.apk "dist/${{ steps.plan.outputs.file }}"
+          export BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          python3 scripts/android_release.py verify beta | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
         with:
-          name: release-assets-main-android
-          path: dist/*
+          name: release-assets-hiraukan-beta
+          path: |
+            dist/*.apk
+            dist/*.json
           if-no-files-found: error
           retention-days: 7
 
   release:
-    name: Create Main GitHub Release
-    needs:
-      - prepare
-      - android
-    runs-on: ubuntu-latest
+    name: Verify the downloaded artifact and publish a Beta prerelease
+    needs: android
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download Android Main release artifacts
-        uses: actions/download-artifact@v6
+      - uses: actions/checkout@v6
         with:
-          name: release-assets-main-android
-          path: release-assets
-
-      - name: Verify and publish Android Main release atomically
-        env:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: release-assets-hiraukan-beta
+          path: dist
+      - env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          BUILD_NUMBER: ${{ needs.android.outputs.number }}
+          EXPECTED_MANIFEST: ${{ needs.android.outputs.manifest }}
         run: |
-          set -euo pipefail
-
-          expected=(
-            "Hiraukan-main-android-arm64-v8a_${{ needs.prepare.outputs.suffix }}.apk"
-            "Hiraukan-main-android-universal_${{ needs.prepare.outputs.suffix }}.apk"
-          )
-
-          assets=()
-          for asset in "${expected[@]}"; do
-            path="release-assets/$asset"
-            if [ ! -s "$path" ]; then
-              echo "::error::Missing or empty release asset: $asset"
-              exit 1
-            fi
-            assets+=("$path")
-          done
-
-          release_id=""
-          release_tag=""
-          draft_created=false
-          cleanup_draft() {
-            status="$1"
-            trap - ERR INT TERM
-            if [ "$draft_created" = "true" ] && [ -n "$release_id" ]; then
-              echo "Cleaning up incomplete draft release $TAG (id $release_id)"
-              gh api --method DELETE "repos/${GH_REPO}/releases/${release_id}" || true
-              if [ "$release_tag" = "$TAG" ] && gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
-                gh api --method DELETE "repos/${GH_REPO}/git/refs/tags/${TAG}" || true
-              fi
-            fi
-            exit "$status"
-          }
-          trap 'cleanup_draft $?' ERR
-          trap 'cleanup_draft 130' INT
-          trap 'cleanup_draft 143' TERM
-
-          release_json="$(gh api --method POST "repos/${GH_REPO}/releases" \
-            -f "tag_name=${TAG}" \
-            -f "target_commitish=${GITHUB_SHA}" \
-            -f "name=${TAG}" \
-            -f "body=${RELEASE_NOTES}" \
-            -F 'draft=true' \
-            -F 'prerelease=false')"
-          release_id="$(jq -r '.id // empty' <<< "$release_json")"
-          release_tag="$(jq -r '.tag_name // empty' <<< "$release_json")"
-          upload_url="$(jq -r '.upload_url // empty' <<< "$release_json" | sed 's/{?name,label}$//')"
-          if [ -z "$release_id" ] || [ -z "$upload_url" ]; then
-            echo "::error::GitHub did not return a usable draft release id or upload URL."
-            printf '%s\n' "$release_json"
-            exit 1
-          fi
-          draft_created=true
-
-          for asset in "${assets[@]}"; do
-            asset_name="$(basename "$asset")"
-            encoded_name="$(jq -nr --arg name "$asset_name" '$name | @uri')"
-            echo "Uploading $asset_name"
-            curl --fail-with-body --silent --show-error \
-              --request POST "${upload_url}?name=${encoded_name}" \
-              --header "Authorization: Bearer ${GH_TOKEN}" \
-              --header 'Accept: application/vnd.github+json' \
-              --header 'Content-Type: application/octet-stream' \
-              --data-binary "@${asset}"
-          done
-
-          remote_assets="$(gh api "repos/${GH_REPO}/releases/${release_id}" \
-            --jq '.assets[] | [.name, .size, .state] | @tsv')"
-          mapfile -t uploaded < <(
-            printf '%s\n' "$remote_assets" |
-              awk -F '\t' '$2 > 0 && $3 == "uploaded" { print $1 }' |
-              sort
-          )
-          mapfile -t expected_sorted < <(printf '%s\n' "${expected[@]}" | sort)
-
-          if [ "${#uploaded[@]}" -ne "${#expected_sorted[@]}" ]; then
-            echo "::error::Draft release contains an unexpected number of complete assets."
-            printf 'Expected: %s\n' "${expected_sorted[*]}"
-            printf 'Uploaded: %s\n' "${uploaded[*]}"
-            false
-          fi
-          for index in "${!expected_sorted[@]}"; do
-            if [ "${uploaded[$index]}" != "${expected_sorted[$index]}" ]; then
-              echo "::error::Draft release assets do not match the expected set."
-              printf 'Expected: %s\n' "${expected_sorted[*]}"
-              printf 'Uploaded: %s\n' "${uploaded[*]}"
-              false
-            fi
-          done
-
-          gh api --method PATCH "repos/${GH_REPO}/releases/${release_id}" \
-            -F 'draft=false' \
-            -f 'make_latest=true' >/dev/null
-          draft_created=false
-          trap - ERR INT TERM
+          export BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          python3 scripts/android_release.py stage beta

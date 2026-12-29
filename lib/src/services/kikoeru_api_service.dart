@@ -10,7 +10,7 @@ import 'log_service.dart';
 
 final _log = LogService.instance;
 
-void _logOutput(Object? object) => _log.captureOutput(object.toString());
+void _logOutput(String message) => _log.captureOutput(message);
 
 class KikoeruApiService {
   static const String remoteHost = ServerUtils.defaultRemoteHost;
@@ -24,14 +24,66 @@ class KikoeruApiService {
   String _sort = 'desc'; // 默认降序排列
 
   KikoeruApiService() {
-    _dio = Dio();
+    // Native redirects can copy Authorization and Cookie to a subdomain.
+    _dio = Dio(BaseOptions(followRedirects: false, maxRedirects: 5));
     _setupInterceptors();
+  }
+
+  static RequestOptions? _redirect(DioException error) {
+    final request = error.requestOptions;
+    final status = error.response?.statusCode;
+    if (!const {301, 302, 303, 307, 308}.contains(status)) return null;
+    // Match Dart's redirect methods without replaying a login or signup body.
+    final seeOther = request.method == 'POST' && status == 303;
+    if (!seeOther && request.method != 'GET' && request.method != 'HEAD') return null;
+
+    final locations = error.response?.headers['location'];
+    if (locations == null || locations.length != 1 || locations.single.trim().isEmpty) return null;
+    final current = request.uri.removeFragment();
+    final visited = request.extra['redirects'] as List<Uri>? ?? const <Uri>[];
+    if (visited.length >= request.maxRedirects) return null;
+    final Uri target;
+    try {
+      target = current.resolve(locations.single.trim()).removeFragment();
+      // A port may be parsed lazily even after URI resolution succeeds.
+      if (target.port <= 0 || target.port > 65535) return null;
+    } on FormatException {
+      return null;
+    }
+    if (!const {'http', 'https'}.contains(target.scheme) ||
+        (current.scheme == 'https' && target.scheme == 'http') ||
+        target.host.isEmpty ||
+        target.host.contains('%') ||
+        target.userInfo.isNotEmpty ||
+        (!seeOther && (target == current || visited.contains(target)))) {
+      return null;
+    }
+
+    // Only inherit headers from the preceding hop. After an origin change
+    // the rest of the chain stays anonymous, even on a timeout or return.
+    final next = request.copyWith(
+      method: seeOther ? 'GET' : request.method,
+      path: target.toString(),
+      queryParameters: {},
+      headers: target.origin == current.origin ? Map.of(request.headers) : {},
+      extra: {...request.extra, 'redirects': [...visited, current]},
+    )..data = null;
+    next.headers.remove(Headers.contentLengthHeader);
+    next.headers.remove(Headers.contentTypeHeader);
+    return next;
   }
 
   void _setupInterceptors() {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
+          // fetch() runs interceptors again. Keep the hop's exact header set.
+          if (options.extra.containsKey('redirects') || options.extra['retried'] == true) {
+            return handler.next(options);
+          }
+          if (options.baseUrl != _host) {
+            return handler.reject(DioException(requestOptions: options));
+          }
           // 仅在访问官方服务器时设置浏览器 UA，自建服务器使用应用标识
           if (ServerUtils.isOfficialServer(_host)) {
             options.headers['User-Agent'] =
@@ -65,14 +117,30 @@ class KikoeruApiService {
           options.receiveTimeout = const Duration(seconds: 15);
           handler.next(options);
         },
+        // Log only protocol metadata. Even a URI or exception message can
+        // contain credentials, and LogService entries are exportable.
+        onResponse: (response, handler) {
+          _log.debug('${response.requestOptions.method} ${response.statusCode}',
+              tag: 'API');
+          handler.next(response);
+        },
         onError: (error, handler) async {
-          // Handle errors globally
-          _logOutput('API Error: ${error.message}');
+          final next = _redirect(error);
+          if (next != null) {
+            _log.debug('${error.requestOptions.method} ${error.response?.statusCode}', tag: 'API');
+            try {
+              return handler.resolve(await _dio.fetch(next));
+            } on DioException catch (failure) {
+              return handler.next(failure);
+            }
+          }
+          final reason = error.response?.statusCode ?? error.type.name;
+          _log.error('${error.requestOptions.method} $reason', tag: 'API');
 
           // 自动重试连接超时错误（仅重试一次）
           if (error.type == DioExceptionType.connectionTimeout &&
               error.requestOptions.extra['retried'] != true) {
-            _logOutput('Connection timeout detected, retrying once...');
+            _logOutput('[API] Connection timeout, retrying once');
 
             // 标记已重试，避免无限循环
             error.requestOptions.extra['retried'] = true;
@@ -88,17 +156,6 @@ class KikoeruApiService {
           }
 
           handler.next(error);
-        },
-      ),
-    );
-
-    _dio.interceptors.add(
-      LogInterceptor(
-        requestBody: true,
-        responseBody: true,
-        logPrint: (object) {
-          // Custom logging if needed
-          _logOutput(object);
         },
       ),
     );
@@ -121,8 +178,7 @@ class KikoeruApiService {
     }
     _dio.options.baseUrl = _host!;
 
-    _logOutput(
-        '[API] Initialized - host: $_host, token: ${token.isEmpty ? "empty" : "exists (${token.length} chars)"}');
+    _logOutput('[API] Initialized');
   }
 
   // Setters for configuration
@@ -162,7 +218,7 @@ class KikoeruApiService {
       );
       return true;
     } catch (e) {
-      _logOutput('Host connection test failed for $host: $e');
+      _logOutput('[API] Host connection test failed: ${e.runtimeType}');
       return false;
     }
   }
@@ -366,7 +422,7 @@ class KikoeruApiService {
         }
       } catch (e) {
         // If getting recommender fails, use default UUID
-        _logOutput('Failed to get recommender, using default: $e');
+        _logOutput('[API] Failed to get recommender, using default: ${e.runtimeType}');
       }
 
       // Step 2: Register with recommender UUID
@@ -1095,7 +1151,7 @@ class KikoeruApiService {
                 );
                 condition['d'] = tag.id;
               } catch (e) {
-                _logOutput('[API] Failed to resolve tag ID for "$name": $e');
+                _logOutput('[API] Failed to resolve tag ID: ${e.runtimeType}');
                 // Fallback to text search if tag not found
                 condition['t'] = 1;
                 condition['d'] = name;
@@ -1411,8 +1467,6 @@ class KikoeruApiService {
     int? rating,
     String? reviewText,
   }) async {
-    _logOutput(
-        '[API] 更新评论状态: workId=$workId, progress=$progress, rating=$rating, reviewText=${reviewText != null ? "exists" : "null"}');
     try {
       final data = <String, dynamic>{
         'work_id': workId,

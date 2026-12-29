@@ -4,9 +4,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/app_localizations.dart';
 import '../models/sort_options.dart';
 import '../providers/search_result_provider.dart';
-import '../providers/auth_provider.dart';
-import '../providers/settings_provider.dart';
 import '../services/log_service.dart';
+import '../sources/catalog_filter.dart';
+import '../sources/unified_source_models.dart';
+import '../sources/unified_source_provider.dart';
+import '../widgets/catalog_controls.dart';
 import '../widgets/works_grid_view.dart';
 import '../widgets/virtualized_sliver_collection.dart';
 import '../widgets/sort_dialog.dart';
@@ -18,7 +20,6 @@ import '../utils/ui_tokens.dart';
 import '../widgets/floating_feed_toolbar.dart';
 import '../utils/system_ui_style.dart';
 import '../widgets/search_condition_chip.dart';
-import '../widgets/async_state_view.dart';
 import '../widgets/unified_source_filter_bar.dart';
 
 class SearchResultScreen extends StatelessWidget {
@@ -37,20 +38,7 @@ class SearchResultScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return ProviderScope(
       overrides: [
-        searchResultProvider.overrideWith((ref) {
-          final apiService = ref.watch(kikoeruApiServiceProvider);
-          final pageSize = ref.read(pageSizeProvider);
-          final notifier =
-              SearchResultNotifier(apiService, ref, initialPageSize: pageSize);
-
-          ref.listen(pageSizeProvider, (previous, next) {
-            if (previous != next) {
-              notifier.updatePageSize(next);
-            }
-          });
-
-          return notifier;
-        }),
+        searchResultProvider.overrideWith(createSearchResults),
       ],
       child: _SearchResultContent(
         keyword: keyword,
@@ -96,6 +84,7 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
     logOutput(
         '[SearchResult] Screen initialized with keyword: ${widget.keyword}, type: ${widget.searchTypeLabel}');
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       logOutput(
           '[SearchResult] Starting search with params: ${widget.searchParams}');
       ref.read(searchResultProvider.notifier).initializeSearch(
@@ -162,6 +151,11 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
   @override
   Widget build(BuildContext context) {
     final searchState = ref.watch(searchResultProvider);
+    if (_isFederatedSearch) {
+      ref.listen(unifiedSourceServiceProvider, (_, next) {
+        ref.read(searchResultProvider.notifier).changeContentFilter();
+      });
+    }
     final horizontalPadding = FloatingToolbarLayout.horizontalPadding(context);
     final topPadding = MediaQuery.paddingOf(context).top;
     final systemOverlayStyle =
@@ -287,17 +281,6 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
               label: salesRange,
               backgroundColor: Theme.of(context).colorScheme.tertiaryContainer,
             ),
-          if (searchState.totalCount > 0)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: Text(
-                S.of(context).totalNWorks(searchState.totalCount),
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  fontSize: 13,
-                ),
-              ),
-            ),
         ],
       );
     }
@@ -338,82 +321,16 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
             ],
           ),
         ),
-        if (searchState.totalCount > 0)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.primaryContainer,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.numbers,
-                  size: 18,
-                  color: Theme.of(context).colorScheme.onPrimaryContainer,
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  S.of(context).totalNWorks(searchState.totalCount),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onPrimaryContainer,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-            ),
-          ),
       ],
     );
   }
 
   Widget _buildBody(SearchResultState searchState) {
-    if (searchState.error != null) {
-      return AsyncStateView(
-        icon: Icon(
-          Icons.error_outline,
-          size: 64,
-          color: Theme.of(context).colorScheme.error,
-        ),
-        title: Text(
-          S.of(context).loadFailed,
-          style: Theme.of(context).textTheme.titleLarge,
-        ),
-        message: Text(
-          searchState.error!,
-          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-          textAlign: TextAlign.center,
-        ),
-        action: ElevatedButton.icon(
-          onPressed: () => ref.read(searchResultProvider.notifier).refresh(),
-          icon: const Icon(Icons.refresh),
-          label: Text(S.of(context).retry),
-        ),
-      );
-    }
-
-    if (searchState.works.isEmpty && searchState.isLoading) {
-      return const AsyncStateView(
-        icon: CircularProgressIndicator(),
-        message: Text('...'),
-        iconToTitleSpacing: UiSpacing.large,
-      );
-    }
-
-    if (searchState.works.isEmpty) {
-      return AsyncStateView(
-        icon: Icon(Icons.search_off, size: 64, color: Colors.grey[400]),
-        title: Text(
-          S.of(context).noResults,
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-      );
-    }
-
+    final filter = ref.watch(catalogFilterProvider);
+    final failed = searchState.error != null;
+    final partial = searchState.sourceHealth.values.any((h) =>
+        h == UnifiedSourceHealth.broken || h == UnifiedSourceHealth.degraded);
+    final retry = ref.read(searchResultProvider.notifier).refresh;
     return WorksGridView(
       works: searchState.works,
       layoutType: searchState.layoutType.toWorksLayoutType(),
@@ -422,9 +339,11 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
       isRefreshing: false,
       isLoadingMore: searchState.isLoadingMore,
       hasMore: searchState.hasMore,
-      error: searchState.error,
+      emptyBuilder: (context) => failed || partial ? const SizedBox.shrink()
+          : Center(child: Text(S.of(context).noResults)),
       loadMoreError: searchState.loadMoreError,
-      onRetry: () => ref.read(searchResultProvider.notifier).refresh(),
+      onRetry: retry,
+      onRefresh: retry,
       showInlineLoadingIndicator: searchState.isLoading,
       unifiedSourcesEnabled: _isFederatedSearch,
       pagination: VirtualizedPagination(
@@ -439,14 +358,14 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
         onNextPage: () => ref
             .read(searchResultProvider.notifier)
             .goToPage(searchState.currentPage + 1),
-        onGoToPage: ref.read(searchResultProvider.notifier).goToPage,
+        showWhenEmpty: !failed && (searchState.hasMore || searchState.currentPage > 1),
         nextPageOnOverscroll: true,
         scrollDuration: const Duration(milliseconds: 300),
         scrollCurve: Curves.easeOut,
         endMessage: S.of(context).reachedEnd,
         extraBuilder: searchState.rawWorks.length > searchState.works.length
             ? (context) => Text(
-                  '${searchState.rawWorks.length - searchState.works.length} filtered',
+                  S.of(context).pageExcludedNWorks(searchState.rawWorks.length - searchState.works.length),
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                     fontSize: 12,
@@ -473,10 +392,21 @@ class _SearchResultContentState extends ConsumerState<_SearchResultContent> {
             ),
           ),
         ),
+        SliverToBoxAdapter(child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: CatalogControls(
+            count: searchState.loadedCount,
+            hidden: _isFederatedSearch &&
+                searchState.enabledSources.length < UnifiedSourceKind.values.length &&
+                searchState.enabledSources.any((s) => !filter.allows(s)),
+          ),
+        )),
         if (_isFederatedSearch)
           const SliverToBoxAdapter(
             child: UnifiedSourceFilterBar(),
           ),
+        if ((failed || partial) && !searchState.isLoading)
+          SliverToBoxAdapter(child: CatalogRetry(partial: !failed, onRetry: retry)),
       ],
     );
   }

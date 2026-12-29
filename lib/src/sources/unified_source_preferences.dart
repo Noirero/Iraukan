@@ -3,14 +3,17 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/work.dart';
+import '../services/storage_service.dart';
 import 'source_html_parser.dart';
 import 'unified_source_models.dart';
+import 'unified_source_registry.dart';
 
 class UnifiedSourcePreferences {
   static const _enabledKey = 'unified_sources_enabled_v1';
   static const _preferredKey = 'unified_source_preferred_v1';
   static const _bundleCacheKey = 'unified_source_bundle_cache_v1';
   static const _maxCachedBundles = 80;
+  static Future<void> _bundleWriteQueue = Future<void>.value();
 
   static Future<Set<UnifiedSourceKind>> loadEnabledSources() async {
     final prefs = await SharedPreferences.getInstance();
@@ -53,23 +56,50 @@ class UnifiedSourcePreferences {
   /// Persists only bundles the user actually opens/plays. This keeps fallback
   /// mirrors available after restart without turning every search result into a
   /// large permanent cache.
-  static Future<void> saveBundle(UnifiedWorkBundle bundle) async {
-    final prefs = await SharedPreferences.getInstance();
-    final records = _decodeBundleRecords(prefs.getString(_bundleCacheKey));
-    records.removeWhere((item) {
-      return item['canonicalKey'] == bundle.canonicalKey ||
-          item['workId'] == bundle.work.id;
+  static Future<void> saveBundle(UnifiedWorkBundle bundle) {
+    final operation = _bundleWriteQueue.then((_) async {
+      final prefs = await SharedPreferences.getInstance();
+      final records = _decodeBundleRecords(prefs.getString(_bundleCacheKey));
+      records.removeWhere((item) {
+        return item['canonicalKey'] == bundle.canonicalKey ||
+            item['workId'] == bundle.work.id;
+      });
+      records.insert(0, _bundleToJson(bundle));
+      if (records.length > _maxCachedBundles) {
+        records.removeRange(_maxCachedBundles, records.length);
+      }
+      await prefs.setString(_bundleCacheKey, jsonEncode(records));
     });
-    records.insert(0, _bundleToJson(bundle));
-    if (records.length > _maxCachedBundles) {
-      records.removeRange(_maxCachedBundles, records.length);
-    }
-    await prefs.setString(_bundleCacheKey, jsonEncode(records));
+
+    // Keep later writes runnable after one failure, while returning the
+    // original failure to the caller that enqueued this operation.
+    _bundleWriteQueue = operation.then<void>(
+      (_) {},
+      onError: (_) {},
+    );
+    return operation;
   }
 
   static Future<UnifiedWorkBundle?> loadBundle(Work work) async {
     final prefs = await SharedPreferences.getInstance();
     final records = _decodeBundleRecords(prefs.getString(_bundleCacheKey));
+    return _findBundle(work, records);
+  }
+
+  // Read the bounded mirror cache once for a local library refresh.
+  static Map<int, UnifiedWorkBundle> libraryBundles() {
+    final records = _decodeBundleRecords(StorageService.getString(_bundleCacheKey));
+    final result = <int, UnifiedWorkBundle>{};
+    for (final row in records) {
+      final id = row['workId'];
+      if (id is! int) continue;
+      final bundle = _findBundle(Work(id: id, title: ''), [row]);
+      if (bundle != null) result[id] = bundle;
+    }
+    return result;
+  }
+
+  static UnifiedWorkBundle? _findBundle(Work work, List<Map<String, dynamic>> records) {
     final canonical = SourceHtmlParser.canonicalMatchKey(
       work.sourceId ?? work.title,
     );
@@ -110,13 +140,14 @@ class UnifiedSourcePreferences {
         );
       }
       if (sources.isEmpty) return null;
-      return UnifiedWorkBundle(
+      final bundle = UnifiedWorkBundle(
         work: work,
         canonicalKey: item['canonicalKey']?.toString() ??
             canonicalKey ??
             'work:${work.id}',
         sources: sources,
       );
+      if (UnifiedSourceRegistry.matchesWork(work, bundle)) return bundle;
     }
     return null;
   }

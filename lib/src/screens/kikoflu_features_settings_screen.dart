@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:whisper_ggml_plus/whisper_ggml_plus.dart';
 
 import '../services/ai_transcription_service.dart';
 import '../services/audio_conversion_service.dart';
@@ -13,70 +12,58 @@ import '../services/kikoflu_feature_coordinator.dart';
 import '../services/kikoflu_feature_settings.dart';
 import '../services/kikoflu_notification_service.dart';
 
-class KikoFluFeaturesSettingsScreen extends StatefulWidget {
-  const KikoFluFeaturesSettingsScreen({super.key});
+import 'ai_features_screen.dart';
+
+enum FeatureGroup { floating, notifications, labs }
+
+class FeatureScreen extends StatelessWidget {
+  const FeatureScreen(this.group, this.title, {super.key});
+  final FeatureGroup group;
+  final String title;
 
   @override
-  State<KikoFluFeaturesSettingsScreen> createState() =>
-      _KikoFluFeaturesSettingsScreenState();
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(title)),
+    body: ListView(padding: const EdgeInsets.all(16), children: [FeatureControls(group)]),
+  );
 }
 
-class _KikoFluFeaturesSettingsScreenState
-    extends State<KikoFluFeaturesSettingsScreen> {
+class FeatureControls extends StatefulWidget {
+  const FeatureControls(this.group, {super.key});
+  final FeatureGroup group;
+
+  @override
+  State<FeatureControls> createState() => _FeatureControlsState();
+}
+
+class _FeatureControlsState extends State<FeatureControls> {
   static const _transcriptionNotificationId = 0x48495241;
 
   final _settings = KikoFluFeatureSettings.instance;
   final _floatingLyric = FloatingLyricEnhancementService.instance;
   bool _busy = false;
-  double? _modelProgress;
   String? _status;
 
-  void _refresh() => setState(() {});
-
-  WhisperModel get _selectedModel => AiTranscriptionService.instance
-      .modelFromName(_settings.whisperModel);
-
-  String _transparencyModeLabel(int mode) {
-    return switch (mode) {
-      1 => 'Transparent',
-      2 => 'Padded glass',
-      _ => 'Normal',
-    };
+  void _refresh() {
+    if (mounted) setState(() {});
   }
 
-  Future<void> _downloadModel() async {
-    setState(() {
-      _busy = true;
-      _modelProgress = 0;
-      _status = 'Downloading ${_selectedModel.name} model…';
-    });
-    try {
-      await AiTranscriptionService.instance.downloadModel(
-        _selectedModel,
-        onProgress: (received, total) {
-          if (!mounted) return;
-          setState(() {
-            _modelProgress = total > 0 ? received / total : null;
-            _status = total > 0
-                ? 'Model ${(received / 1048576).toStringAsFixed(0)} / ${(total / 1048576).toStringAsFixed(0)} MB'
-                : 'Model ${(received / 1048576).toStringAsFixed(0)} MB';
-          });
-        },
-      );
-      if (mounted) setState(() => _status = 'Whisper model ready.');
-    } catch (error) {
-      if (mounted) setState(() => _status = 'Model download failed: $error');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+  String _transparencyModeLabel(int mode) {
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    return switch (mode) {
+      1 => id ? 'Transparan' : 'Transparent',
+      2 => id ? 'Panel kaca' : 'Padded glass',
+      _ => 'Normal',
+    };
   }
 
   Future<void> _runBatchTranscription() async {
     final path = await FilePicker.platform.getDirectoryPath();
     if (!mounted || path == null) return;
 
-    final installed = await AiTranscriptionService.instance
-        .isModelInstalled(_selectedModel);
+    final config = modelConfigFor(_settings.whisperModel);
+    final installed = await AiTranscriptionService.instance.isModelConfigInstalled(config);
+    if (!mounted) return;
     if (!installed) {
       setState(() => _status = 'Download the selected Whisper model first.');
       return;
@@ -90,27 +77,28 @@ class _KikoFluFeaturesSettingsScreenState
     try {
       final result = await AiTranscriptionService.instance.transcribeDirectory(
         Directory(path),
-        model: _selectedModel,
+        config: config,
         threads: _settings.whisperThreads,
         skipExisting: true,
         onProgress: (done, total, file) {
           final fileName = File(file).uri.pathSegments.last;
           if (total > 0) {
-            unawaited(KikoFluNotificationService.instance.showProgress(
-              id: _transcriptionNotificationId,
-              title: 'AI transcription',
-              body: '$done/$total — $fileName',
-              progress: done,
-              maxProgress: total,
-            ));
+            unawaited(
+              KikoFluNotificationService.instance.showProgress(
+                id: _transcriptionNotificationId,
+                title: 'AI transcription',
+                body: '$done/$total — $fileName',
+                progress: done,
+                maxProgress: total,
+              ),
+            );
           }
           if (!mounted) return;
           setState(() => _status = 'Transcribing $done/$total — $fileName');
         },
       );
 
-      final summary =
-          '${result.completed} created, ${result.skipped} skipped, ${result.failed} failed.';
+      final summary = '${result.completed} created, ${result.skipped} skipped, ${result.failed} failed.';
       await KikoFluNotificationService.instance.showMessage(
         id: _transcriptionNotificationId,
         title: 'AI transcription complete',
@@ -162,36 +150,28 @@ class _KikoFluFeaturesSettingsScreenState
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Scaffold(
-      appBar: AppBar(title: const Text('Advanced Audio & AI')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text(
-                'KikoFlu-derived features are opt-in. Existing Hiraukan sources, downloads and playback remain the default path.',
-                style: theme.textTheme.bodyMedium,
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    String t(String idText, String en) => id ? idText : en;
+    return Column(
+      children: [
+        if (widget.group == FeatureGroup.floating)
           Card(
             child: Column(
               children: [
-                const ListTile(
-                  leading: Icon(Icons.lyrics_outlined),
-                  title: Text('Floating lyric enhancements'),
+                ListTile(
+                  leading: const Icon(Icons.lyrics_outlined),
+                  title: Text(t('Gaya tambahan', 'Floating lyric enhancements')),
                   subtitle: Text(
-                    'Adds KikoFlu-style controls without replacing Hiraukan floating lyrics.',
+                    t(
+                      'Atur tombol, bayangan, dan latar subtitle.',
+                      'Adjust subtitle controls, shadows and background.',
+                    ),
                   ),
                 ),
                 const Divider(height: 1),
                 SwitchListTile(
                   secondary: const Icon(Icons.close_rounded),
-                  title: const Text('Show close button'),
+                  title: Text(t('Tampilkan tombol tutup', 'Show close button')),
                   value: _floatingLyric.showCloseButton,
                   onChanged: (value) async {
                     await _floatingLyric.setShowCloseButton(value);
@@ -200,7 +180,7 @@ class _KikoFluFeaturesSettingsScreenState
                 ),
                 SwitchListTile(
                   secondary: const Icon(Icons.blur_on_rounded),
-                  title: const Text('Text shadow'),
+                  title: Text(t('Bayangan teks', 'Text shadow')),
                   value: _floatingLyric.shadowEnabled,
                   onChanged: (value) async {
                     await _floatingLyric.setShadowEnabled(value);
@@ -209,7 +189,7 @@ class _KikoFluFeaturesSettingsScreenState
                 ),
                 if (_floatingLyric.shadowEnabled)
                   ListTile(
-                    title: const Text('Shadow blur'),
+                    title: Text(t('Keburaman bayangan', 'Shadow blur')),
                     subtitle: Slider(
                       value: _floatingLyric.shadowBlur.clamp(0.0, 24.0),
                       min: 0,
@@ -223,15 +203,13 @@ class _KikoFluFeaturesSettingsScreenState
                     ),
                   ),
                 ListTile(
-                  title: const Text('Background style'),
-                  trailing: DropdownButton<int>(
+                  title: Text(t('Gaya latar', 'Background style')),
+                  subtitle: DropdownButton<int>(
+                    isExpanded: true,
                     value: _floatingLyric.transparencyMode.clamp(0, 2),
                     items: List.generate(
                       3,
-                      (mode) => DropdownMenuItem(
-                        value: mode,
-                        child: Text(_transparencyModeLabel(mode)),
-                      ),
+                      (mode) => DropdownMenuItem(value: mode, child: Text(_transparencyModeLabel(mode))),
                     ),
                     onChanged: (value) async {
                       if (value == null) return;
@@ -241,7 +219,7 @@ class _KikoFluFeaturesSettingsScreenState
                   ),
                 ),
                 ListTile(
-                  title: const Text('Font weight'),
+                  title: Text(t('Ketebalan huruf', 'Font weight')),
                   subtitle: Slider(
                     value: _floatingLyric.fontWeight.clamp(0, 8).toDouble(),
                     min: 0,
@@ -257,21 +235,23 @@ class _KikoFluFeaturesSettingsScreenState
               ],
             ),
           ),
-          const SizedBox(height: 12),
+        if (widget.group == FeatureGroup.labs) ...[
           Card(
             child: Column(
               children: [
                 SwitchListTile(
                   secondary: const Icon(Icons.transform_rounded),
-                  title: const Text('Auto-convert WAV after download'),
-                  subtitle: const Text(
-                    'Preserves download folder structure and metadata.',
+                  title: Text(t('Konversi WAV otomatis setelah unduhan', 'Auto-convert WAV after download')),
+                  subtitle: Text(
+                    t(
+                      'Susunan folder dan metadata tetap dipertahankan.',
+                      'Preserves download folder structure and metadata.',
+                    ),
                   ),
                   value: _settings.autoConvertWav,
                   onChanged: (value) async {
                     await _settings.setAutoConvertWav(value);
-                    await KikoFluFeatureCoordinator.instance
-                        .refreshDownloadWatcher();
+                    await KikoFluFeatureCoordinator.instance.refreshDownloadWatcher();
                     _refresh();
                   },
                 ),
@@ -280,17 +260,17 @@ class _KikoFluFeaturesSettingsScreenState
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                     child: DropdownButtonFormField<String>(
                       initialValue: _settings.conversionFormat,
-                      decoration:
-                          const InputDecoration(labelText: 'Target format'),
+                      decoration: InputDecoration(labelText: t('Format tujuan', 'Target format')),
                       items: WavConversionFormat.values
-                          .where((format) =>
-                              format != WavConversionFormat.none &&
-                              AudioConversionService.instance
-                                  .isSupported(format))
-                          .map((format) => DropdownMenuItem(
-                                value: format.value,
-                                child: Text(format.displayName),
-                              ))
+                          .where(
+                            (format) =>
+                                format != WavConversionFormat.none &&
+                                AudioConversionService.instance.isSupported(format),
+                          )
+                          .map(
+                            (format) =>
+                                DropdownMenuItem(value: format.value, child: Text(format.displayName)),
+                          )
                           .toList(),
                       onChanged: (value) async {
                         if (value == null) return;
@@ -302,79 +282,79 @@ class _KikoFluFeaturesSettingsScreenState
               ],
             ),
           ),
-          const SizedBox(height: 12),
           Card(
             child: Column(
               children: [
-                SwitchListTile(
-                  secondary: const Icon(Icons.graphic_eq_rounded),
-                  title: const Text('On-device AI transcription'),
-                  subtitle: const Text(
-                    'Whisper models are downloaded separately, not bundled in the APK.',
-                  ),
-                  value: _settings.aiTranscriptionEnabled,
-                  onChanged: (value) async {
-                    await _settings.setAiTranscriptionEnabled(value);
+                ListTile(
+                  leading: const Icon(Icons.graphic_eq_rounded),
+                  title: Text(t('Model untuk transkripsi folder', 'Folder transcription model')),
+                  subtitle: Text(modelConfigFor(_settings.whisperModel).displayName),
+                  enabled: !_busy,
+                  onTap: () async {
+                    await Navigator.of(
+                      context,
+                    ).push(MaterialPageRoute<void>(builder: (_) => const AiFeaturesScreen()));
                     _refresh();
                   },
                 ),
-                if (_settings.aiTranscriptionEnabled) ...[
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: DropdownButtonFormField<String>(
-                      initialValue: _settings.whisperModel,
-                      decoration:
-                          const InputDecoration(labelText: 'Whisper model'),
-                      items: const [
-                        'tiny',
-                        'base',
-                        'small',
-                        'medium',
-                        'large',
-                        'largeV3Turbo',
-                      ]
-                          .map((name) => DropdownMenuItem(
-                                value: name,
-                                child: Text(name),
-                              ))
-                          .toList(),
-                      onChanged: (value) async {
-                        if (value == null) return;
-                        await _settings.setWhisperModel(value);
-                        _refresh();
-                      },
-                    ),
+                ListTile(
+                  leading: const Icon(Icons.library_music_rounded),
+                  title: Text(t('Transkripsi satu folder', 'Batch transcribe folder')),
+                  subtitle: Text(
+                    _settings.aiTranscriptionEnabled
+                        ? t(
+                            'Berkas dengan subtitle .lrc dilewati.',
+                            'Skip files that already have .lrc subtitles.',
+                          )
+                        : t(
+                            'Aktifkan Whisper lokal di pengaturan model.',
+                            'Enable local Whisper in model settings.',
+                          ),
                   ),
-                  ListTile(
-                    leading: const Icon(Icons.download_rounded),
-                    title: const Text('Download selected model'),
-                    subtitle: _modelProgress == null
-                        ? null
-                        : LinearProgressIndicator(value: _modelProgress),
-                    enabled: !_busy,
-                    onTap: _downloadModel,
-                  ),
-                  ListTile(
-                    leading: const Icon(Icons.library_music_rounded),
-                    title: const Text('Batch transcribe folder'),
-                    subtitle: const Text(
-                      'Existing .lrc files are skipped; subtitle files are never scanned as audio.',
-                    ),
-                    enabled: !_busy,
-                    onTap: _runBatchTranscription,
-                  ),
-                ],
+                  enabled: !_busy && _settings.aiTranscriptionEnabled,
+                  onTap: _runBatchTranscription,
+                ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
           Card(
             child: Column(
               children: [
                 SwitchListTile(
-                  secondary:
-                      const Icon(Icons.notifications_active_outlined),
-                  title: const Text('Task notifications'),
+                  secondary: const Icon(Icons.high_quality_rounded),
+                  title: Text(t('Keluaran Hi-Res', 'Hi-Res output')),
+                  subtitle: Text(
+                    t(
+                      'Belum didukung di Android. Pemutaran biasa tetap digunakan.',
+                      'Unavailable on Android. Normal playback remains active.',
+                    ),
+                  ),
+                  value: false,
+                  onChanged: null,
+                ),
+                ListTile(
+                  leading: const Icon(Icons.usb_rounded),
+                  title: Text(t('Periksa dukungan Hi-Res / DAC', 'Check Hi-Res / DAC capabilities')),
+                  enabled: !_busy,
+                  onTap: _probeHiRes,
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (widget.group == FeatureGroup.notifications)
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.notifications_active_outlined),
+                  title: Text(t('Notifikasi tugas', 'Task notifications')),
+                  subtitle: Text(
+                    t(
+                      'Progres tugas seperti konversi dan transkripsi. Tidak mematikan notifikasi wajib unduhan HLS.',
+                      'Progress for tasks such as conversion and transcription. Does not disable required HLS notifications.',
+                    ),
+                  ),
                   value: _settings.notificationsEnabled,
                   onChanged: (value) async {
                     await _settings.setNotificationsEnabled(value);
@@ -383,55 +363,26 @@ class _KikoFluFeaturesSettingsScreenState
                 ),
                 SwitchListTile(
                   secondary: const Icon(Icons.cloud_outlined),
-                  title: const Text('FCM push notifications'),
-                  subtitle: const Text(
-                    'Requires Hiraukan-owned Firebase configuration; KikoFlu credentials are not copied.',
+                  title: Text(t('Notifikasi push (FCM)', 'FCM push notifications')),
+                  subtitle: Text(
+                    t(
+                      'Pesan dari server memerlukan Firebase. Saat aplikasi terbuka, aktifkan juga notifikasi tugas agar pesan muncul.',
+                      'Server messages require Firebase. To see them while the app is open, also enable task notifications.',
+                    ),
                   ),
                   value: _settings.fcmEnabled,
                   onChanged: (value) async {
                     await _settings.setFcmEnabled(value);
-                    await KikoFluNotificationService.instance
-                        .setFcmEnabled(value);
-                    if (value) await _testFcm();
+                    await KikoFluNotificationService.instance.setFcmEnabled(value);
+                    if (mounted && value) await _testFcm();
                     _refresh();
                   },
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
-          Card(
-            child: Column(
-              children: [
-                const SwitchListTile(
-                  secondary: Icon(Icons.high_quality_rounded),
-                  title: Text('Hi-Res output'),
-                  subtitle: Text(
-                    'Belum didukung di Android. Playback normal tetap digunakan.',
-                  ),
-                  value: false,
-                  onChanged: null,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.usb_rounded),
-                  title: const Text('Check Hi-Res / DAC capabilities'),
-                  enabled: !_busy,
-                  onTap: _probeHiRes,
-                ),
-              ],
-            ),
-          ),
-          if (_status != null) ...[
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(_status!),
-              ),
-            ),
-          ],
-        ],
-      ),
+        if (_status != null) Padding(padding: const EdgeInsets.all(16), child: Text(_status!)),
+      ],
     );
   }
 }

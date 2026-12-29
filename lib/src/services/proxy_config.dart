@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'vpn_route.dart';
+
 enum ProxyMode { direct, system, manual }
 
 /// 全局代理配置
@@ -305,8 +307,11 @@ class ProxyConfig {
 class KikoFluHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
-    final client = super.createHttpClient(context);
-    client.findProxy = ProxyConfig.findProxyFor;
-    return client;
+    HttpClient create() => super.createHttpClient(context)
+      ..findProxy = (uri) {
+        VpnRoute.requireOpen();
+        return ProxyConfig.findProxyFor(uri);
+      };
+    return Platform.isAndroid ? VpnHttpClient(create) : create();
   }
 }
