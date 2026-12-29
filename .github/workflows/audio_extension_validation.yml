@@ -1,6 +1,7 @@
 name: Audio Extension Validation
 
 on:
+  workflow_call:
   push:
     branches:
       - beta
@@ -35,6 +36,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify tested commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -42,7 +47,7 @@ jobs:
           channel: stable
           cache: true
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
       - name: Generate localizations
         run: flutter gen-l10n
       - name: Run audio extension tests

@@ -6,11 +6,16 @@ on:
   pull_request:
     branches:
       - beta
+      - main
   push:
     branches:
       - beta
   workflow_dispatch:
     inputs:
+      promotion_sha:
+        description: 'Optional: validate this full candidate branch SHA with Audio and Android smoke tests (no release artifact)'
+        required: false
+        type: string
       browser_pr:
         description: 'Optional: run Android acceptance and build an ARM64 candidate for an allowed PR'
         type: string
@@ -39,14 +44,29 @@ jobs:
     steps:
       - name: Checkout tested ref
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-      - name: Setup Java
+      - name: Verify promotion checkout
+        if: github.base_ref == 'main' || inputs.promotion_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.promotion_sha }}
+          BROWSER_PR: ${{ inputs.browser_pr }}
+          BETA_SHA: ${{ inputs.candidate_sha }}
+          EMULATOR_ONLY: ${{ inputs.emulator_only }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/check_promotion_checkout.sh
+
+      - &java
+        name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
           java-version: '17'
 
-      - name: Setup Flutter
+      - &flutter
+        name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.44.7'
@@ -54,13 +74,16 @@ jobs:
           cache: true
 
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Generate localizations
         run: flutter gen-l10n
 
       - name: Analyze
         run: flutter analyze --no-fatal-infos
+
+      - name: Test candidate validation boundaries
+        run: PYTHONPATH=test python3 -m unittest -v promotion_validation_test
 
       - name: Test release metadata, draft boundaries and signing policy
         run: |
@@ -163,7 +186,7 @@ jobs:
           fi
 
   browser-acceptance:
-    if: github.event_name == 'workflow_dispatch' && inputs.browser_pr != '' && inputs.candidate_sha == github.sha
+    if: github.event_name == 'workflow_dispatch' && inputs.promotion_sha == '' && inputs.browser_pr != '' && inputs.candidate_sha == github.sha
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -192,23 +215,22 @@ jobs:
               any(.event=="workflow_dispatch" and .name=="Audio Extension Validation") and
               any(.event=="pull_request" and .name=="Audio Extension Validation") and
               any(.event=="pull_request" and .name=="Hiraukan Beta Validation")' >/dev/null
-      - uses: actions/setup-java@v5
-        with:
-          distribution: zulu
-          java-version: '17'
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.44.7'
-          channel: stable
-          cache: true
-      - name: Exercise WebView, VPN routes and extraction on a disposable Android 16 device
+      - *java
+      - *flutter
+      - name: Prepare the public Beta test key
+        if: ${{ !inputs.emulator_only }}
         run: |
           set -euo pipefail
-          flutter pub get
-          flutter gen-l10n
-          flutter build apk --debug --flavor beta --config-only --no-pub
           base64 -d .github/test-signing/hiraukan-test-key.jks.b64 > android/hiraukan-beta-key.jks
           chmod 600 android/hiraukan-beta-key.jks
+      - &android_smoke
+        name: Exercise WebView, VPN routes and extraction on a disposable Android 16 device
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+          flutter build apk --debug --flavor beta --config-only --no-pub
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           image='system-images;android-36;google_apis;x86_64'
           test -c /dev/kvm
@@ -318,3 +340,20 @@ jobs:
           path: Hiraukan-PR*-arm64.apk
           if-no-files-found: error
           retention-days: 7
+
+  promotion-audio:
+    if: github.base_ref == 'main' || inputs.promotion_sha != ''
+    needs: validate
+    uses: ./.github/workflows/audio_extension_validation.yml
+
+  promotion-android:
+    needs: promotion-audio
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *java
+      - *flutter
+      - *android_smoke

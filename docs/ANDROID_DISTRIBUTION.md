@@ -9,21 +9,49 @@ Android gives each package its own data directory. Both package names differ
 from the upstream package. The Kotlin namespace and historical database and
 Hive paths stay unchanged. Keep the original installation and all its files.
 
-## Transfer portable data
+## Transfer data between installations
 
-In the source app, open **Settings → Library & Data → Backup & Restore**.
-Export the JSON and keep a private copy. In the destination, back up existing
-data first, then select the exported file, review the import preview and
-confirm only the changes you want. Check the reported counts and reopen the
-app to check the results. Cancel if an existing entry would be replaced
-unexpectedly.
+Both Android installations need **Settings → Library & Data → Hiraukan data
+migration**. If the source lacks this option, update it in place only with a
+compatible build or use the JSON fallback below. Keep the source installed.
+Changing the download folder can move files out of the source. Do not use it
+for this transfer, share a writable download folder or copy live databases.
 
-Schema v1 covers history, collections, listening moments and, where present,
-local favorites, marks and ratings. It does not move downloads, app settings,
-accounts, PINs, cookies or VPN profiles. Treat listening history as private.
-Only use this procedure with an installation that supports Hiraukan JSON.
-Do not copy live databases or point both apps at a shared writable download
-directory. A verified cross-package media transfer is still pending.
+1. Finish active downloads and extraction. Back up any existing destination
+   data first. In the source, compare the estimated sizes and choose an option:
+   - **Include downloaded files** (default) copies eligible completed files,
+     including audio, chapters, covers, subtitles and supported extras.
+   - **Metadata only** leaves downloaded files and the destination queue
+     untouched. Download missing audio again for offline playback.
+2. Tap **Export to folder**. Choose a new folder on primary internal storage
+   outside the work folders. Keep the screen open and allow space for both
+   the package and the imported files. Review any omissions, including
+   missing, temporary or unsupported files.
+3. In the destination, tap **Import migration package** and select your
+   completed `.hiraukan` file from internal storage. The package is
+   **unencrypted**. Keep it private and import only your own exports.
+   SHA-256 checks detect damaged content but cannot establish who created it.
+4. Review conflicts before continuing. Matching works are recognized on
+   repeat imports. **Skip** preserves the destination. **Keep both** appears
+   only for compatible files of the same work. **Replace destination data**
+   replaces the entire work folder, including files found only there.
+   A separate decision covers differing records and settings; replacing them
+   can rewind progress or change marks and collection contents.
+5. Check the copied, skipped and failed counts. Reopen the destination and
+   verify your library, listening position and any offline files before
+   relying on the transfer. After an interruption, ignore `.partial` files,
+   reopen the app and retry with a complete package. The source stays intact.
+
+Both options include history, listening moments, collections, local favorites,
+marks, ratings, playback progress and selected preferences such as language,
+theme and download limits. Accounts, PINs and VPN profiles stay behind.
+
+### Older JSON backups
+
+Use **Settings → Library & Data → Backup & Restore** to export or import
+Hiraukan schema v1 JSON. Review the preview before confirming. JSON carries
+library and listening records, including local marks, favorites and ratings
+when present. It excludes downloads and app settings. Keep the JSON private.
 
 ## Who can sign an APK?
 
@@ -131,6 +159,32 @@ with the recorded values, and inspect `aapt dump badging`. Require physical
 acceptance, including coexistence with Beta and KikoFlu and an in-place update
 without clearing data. Any change invalidates the previous checks. Only the
 owner may authorize publication.
+
+## Validate a promotion candidate without production credentials
+
+After a separate reconciliation decision, use **Hiraukan Beta Validation**
+(`beta_validation.yml`) on the reviewed candidate branch. Enter its full
+40-character commit as `promotion_sha`, leave both Beta PR fields blank and
+keep `emulator_only` off. Dispatch by branch, never by tag, `main` or `beta`.
+An ordinary run with no inputs does not exercise this path.
+
+```sh
+gh workflow run beta_validation.yml -R Noirero/Iraukan --ref "$candidate_branch" \
+  -f promotion_sha="$reviewed_sha"
+```
+
+Check the run summary against the reviewed commit and tree. Require all
+three jobs: Beta validation, the reusable Audio suite and the Android 16
+emulator smoke test. The emulator installs both debug flavors and runs Beta
+instrumentation. The separate Beta APK job must be skipped. No production
+environment, release build, APK upload, tag or publication is involved.
+
+For a PR targeting `main`, the same checks run on the GitHub merge ref.
+Compare the recorded parents with the live base and head before relying on
+the result. A changed ref requires fresh validation. The merge ref and the
+candidate head are distinct evidence. Neither run establishes that the
+candidate reconciles both histories correctly, tests live provider playback,
+verifies production signing or authorizes promotion.
 
 ## Versions and update checks
 
