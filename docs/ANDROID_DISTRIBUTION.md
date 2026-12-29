@@ -160,6 +160,32 @@ acceptance, including coexistence with Beta and KikoFlu and an in-place update
 without clearing data. Any change invalidates the previous checks. Only the
 owner may authorize publication.
 
+## Validate a promotion candidate without production credentials
+
+After a separate reconciliation decision, use **Hiraukan Beta Validation**
+(`beta_validation.yml`) on the reviewed candidate branch. Enter its full
+40-character commit as `promotion_sha`, leave both Beta PR fields blank and
+keep `emulator_only` off. Dispatch by branch, never by tag, `main` or `beta`.
+An ordinary run with no inputs does not exercise this path.
+
+```sh
+gh workflow run beta_validation.yml -R Noirero/Iraukan --ref "$candidate_branch" \
+  -f promotion_sha="$reviewed_sha"
+```
+
+Check the run summary against the reviewed commit and tree. Require all
+three jobs: Beta validation, the reusable Audio suite and the Android 16
+emulator smoke test. The emulator installs both debug flavors and runs Beta
+instrumentation. The separate Beta APK job must be skipped. No production
+environment, release build, APK upload, tag or publication is involved.
+
+For a PR targeting `main`, the same checks run on the GitHub merge ref.
+Compare the recorded parents with the live base and head before relying on
+the result. A changed ref requires fresh validation. The merge ref and the
+candidate head are distinct evidence. Neither run establishes that the
+candidate reconciles both histories correctly, tests live provider playback,
+verifies production signing or authorizes promotion.
+
 ## Versions and update checks
 
 Use `X.Y.Z` (X 1–999; Y and Z 0–999; no leading zeroes). Each release must
