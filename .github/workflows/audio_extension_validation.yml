@@ -17,6 +17,8 @@ on:
       - 'lib/src/screens/settings_screen.dart'
       - 'lib/src/services/data_migration.dart'
       - 'android/app/build.gradle.kts'
+      - 'android/app/src/main/res/xml/backup_rules.xml'
+      - 'android/app/src/main/res/xml/data_extraction_rules.xml'
       - 'lib/src/services/migration_metadata.dart'
       - 'lib/src/services/download_service.dart'
       - 'lib/src/providers/auth_provider.dart'

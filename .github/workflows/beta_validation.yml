@@ -88,7 +88,7 @@ jobs:
       - name: Test release metadata, draft boundaries and signing policy
         run: |
           set -euo pipefail
-          PYTHONPATH=test python3 -m unittest -v android_release_test
+          PYTHONPATH=test python3 -m unittest -v android_release_test android_backup_test
           classes="$(mktemp -d)"
           javac --release 17 -d "$classes" android/buildSrc/src/main/java/hiraukan/ProductionSigning.java \
             test/android/ProductionSigningTest.java
@@ -205,7 +205,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$GITHUB_REF_TYPE" == branch ]]
-          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence || "$GITHUB_REF_NAME" == feat/beta-data-migration || "$GITHUB_REF_NAME" == feat/android-production-distribution ]]
+          [[ "$GITHUB_REF_NAME" == feat/erovoice-browser || "$GITHUB_REF_NAME" == feat/vpn-notification || "$GITHUB_REF_NAME" == fix/hiraukan-update-identity || "$GITHUB_REF_NAME" == feat/beta-local-library || "$GITHUB_REF_NAME" == feat/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-virtual-chapters || "$GITHUB_REF_NAME" == perf/beta-extension-detail || "$GITHUB_REF_NAME" == feat/beta-hls-downloads || "$GITHUB_REF_NAME" == feat/beta-settings-navigation || "$GITHUB_REF_NAME" == feat/hiraukan-independence || "$GITHUB_REF_NAME" == feat/beta-data-migration || "$GITHUB_REF_NAME" == feat/android-production-distribution || "$GITHUB_REF_NAME" == fix/android-backup-privacy ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
             jq -e '.state == "open" and .base.ref == "beta" and .head.repo.full_name == env.GITHUB_REPOSITORY
