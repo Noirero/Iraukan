@@ -126,6 +126,30 @@ variables before the build and registers an exit trap to remove both temporary
 files on success or failure. Forced runner termination can interrupt cleanup.
 A missing or invalid input blocks the build.
 
+### Diagnose a failed stable build
+
+The protected job checks the PKCS12 file with the same Java validator Gradle
+uses, then runs Flutter only if that check succeeds. Read the error code in
+the failed step. Never share the file, Base64, passwords or raw tool output.
+
+| Code | What to check privately |
+| --- | --- |
+| `MISSING_KEYSTORE_B64`, `MISSING_STORE_PASSWORD`, `MISSING_KEY_PASSWORD` | The named environment secret was empty or unavailable. Check the exact names above and the environment scope. |
+| `INVALID_ALIAS`, `INVALID_CERT_PIN`, `INVALID_STORE_PASSWORD`, `INVALID_KEY_PASSWORD` | Check the input format above. The planning step can also reject an invalid pin before signing. |
+| `INVALID_BASE64` | The decoder failed or returned no bytes. Use standard Base64 of the complete binary file. |
+| `STORE_FORMAT` | The decoded file could not be loaded as PKCS12. A truncated export can still be valid Base64. |
+| `STORE_AUTH` | Store authentication or integrity failed. Check for a wrong store password, swapped entries or damaged bytes. The workflow never retries with the other password. |
+| `ALIAS_NOT_FOUND`, `NOT_PRIVATE_KEY` | Check that `hiraukan` names a private key in the intended store. |
+| `KEY_AUTH` | The store opened but the private entry could not be unlocked. Check the key password separately. |
+| `CERT_REJECTED`, `CERT_MISMATCH` | Stop. Check certificate validity, identity and the independently recorded SHA-256. Never change the pin just to pass. |
+| `SIGNING_CONFIG`, `PREFLIGHT_FAILED` | Check the private file permissions, properties and Java 17 validator setup. |
+| `BUILD_DISK`, `BUILD_DEPENDENCIES`, `BUILD_COMPILE` | Preflight passed. Inspect runner capacity, dependency resolution or compilation using a credential-free build. |
+| `BUILD_SIGNING`, `BUILD_PACKAGING`, `BUILD_UNKNOWN` | Preflight passed, but Gradle reported a signing task, packaging task or unclassified failure. Packaging can include signing. |
+
+Build codes summarize recognized error patterns. They cannot establish the
+cause of an earlier run whose output was discarded. Keep the original key
+and wait for owner authorization before another production attempt.
+
 ## Build and release boundaries
 
 - `beta_validation.yml` runs checks. Manual PR acceptance can build one
