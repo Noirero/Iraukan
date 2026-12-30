@@ -155,15 +155,38 @@ exit "$RESULT"
                 self.assertEqual(run.returncode, result)
                 self.assertTrue(not run.stdout and not run.stderr)
                 self.assertFalse(list(root.iterdir()))
+            def check(code, command=":", **overrides):
+                values = dict(env, STORE_PASSWORD=store, KEY_PASSWORD=key)
+                values.update(overrides)
+                run = subprocess.run(["bash", "-c", "source scripts/prepare_android_signing.sh\n" + command],
+                                     env=values, capture_output=True)
+                self.assertEqual(run.returncode, 1 if code else 0)
+                expected = f"::error::{code}\n".encode() if code else b""
+                self.assertTrue(not run.stdout and run.stderr == expected, "Unexpected diagnostic: " + code)
+                self.assertFalse(list(root.iterdir()))
+
             for field in ("STORE_PASSWORD", "KEY_PASSWORD"):
-                for invalid in ("", store[:-1], key + "!", key + "\n", key + "é"):
-                    values = dict(env, STORE_PASSWORD=store, KEY_PASSWORD=key)
-                    values[field] = invalid
-                    run = subprocess.run(["bash", "-c", "source scripts/prepare_android_signing.sh"],
-                                         env=values, capture_output=True)
-                    self.assertEqual(run.returncode, 1)
-                    self.assertTrue(not run.stdout and run.stderr == b"::error::Missing or invalid signing inputs.\n")
-                    self.assertFalse(list(root.iterdir()))
+                check("MISSING_" + field, **{field: ""})
+                for invalid in (store[:-1], key + "!", key + "\n", key + "é"):
+                    check("INVALID_" + field, **{field: invalid})
+            check("MISSING_KEYSTORE_B64", STORE_B64="")
+            check("INVALID_BASE64", STORE_B64=env["STORE_B64"][:-1])
+            check("INVALID_BASE64", STORE_B64="invalid!")
+            check("INVALID_ALIAS", KEY_ALIAS="bad\nalias")
+            check("INVALID_CERT_PIN", CERT_SHA256="bad")
+            check("STORE_FORMAT", "preflight_signing")
+            check("PREFLIGHT_FAILED", "java() { echo '::warning::dummy'; return 1; }; preflight_signing")
+            for code, message in [
+                ("BUILD_COMPILE", "Execution failed for task ':app:compileFlutterBuildProdRelease'."),
+                ("BUILD_SIGNING", "Execution failed for task ':app:validateSigningProdRelease'."),
+                ("BUILD_PACKAGING", "Execution failed for task ':app:packageProdRelease'."),
+                ("BUILD_DEPENDENCIES", "Could not resolve all files for configuration"),
+                ("BUILD_DISK", "No space left on device"),
+                ("BUILD_UNKNOWN", "::error::untrusted text"),
+                ("", "successful build"),
+            ]:
+                check(code, """private_build bash -c 'echo "$MESSAGE"; echo "::warning::dummy" >&2; exit "$STATUS"'""",
+                      MESSAGE=message, STATUS="17" if code else "0")
 
     def test_workflows_stay_separate(self):
         root = Path(".github/workflows")
@@ -172,7 +195,11 @@ exit "$RESULT"
         for field in ("STORE_PASSWORD", "KEY_PASSWORD"):
             self.assertIn(field + ": ${{ secrets.HIRAUKAN_PROD_" + field + " }}", stable)
         self.assertNotIn("secrets.HIRAUKAN_PROD_PASSWORD", stable)
-        self.assertIn("source scripts/prepare_android_signing.sh", stable)
+        self.assertIn("source scripts/prepare_android_signing.sh\n          preflight_signing\n"
+                      "          private_build flutter build apk", stable)
+        self.assertIn("STORE_B64: ${{ secrets.HIRAUKAN_PROD_KEYSTORE_B64 }}", stable)
+        self.assertIn("KEY_ALIAS: ${{ vars.HIRAUKAN_PROD_ALIAS }}", stable)
+        self.assertIn("CERT_SHA256: ${{ vars.HIRAUKAN_PROD_CERT_SHA256 }}", stable)
         for required in ("refs/heads/main", "inputs.candidate_sha == github.sha", "environment: hiraukan-production",
                          "--flavor prod --target-platform android-arm64 --split-per-abi",
                          "plan stable", "verify stable", "stage stable"):
