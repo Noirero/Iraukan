@@ -1,100 +1,43 @@
 <div align="center">
   <img src="assets/icons/app_icon_opaque.png" alt="Hiraukan" width="120" height="120">
 
-  # Hiraukan
+# Hiraukan
 
-  English | [日本語](README_JA.md) | [简体中文](README.md)
-  
-  A cross-platform doujin voice client. Supports self-hosted Kikoeru servers and online services.
+[Bahasa Indonesia](README.md) | **English** | [日本語](README_JA.md)
 
-  [![Flutter](https://img.shields.io/badge/Flutter-3.44.7-02569B?logo=flutter)](https://flutter.dev)
-  [![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#)
-  [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+Hiraukan is a standalone Android app for browsing, listening to and downloading ASMR works from multiple sources.
 
+[![Download the latest stable release](https://img.shields.io/badge/Download-Latest%20stable-16744A?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Noirero/Iraukan/releases/latest)
+
+[![Flutter](https://img.shields.io/badge/Flutter-3.44.7-02569B?logo=flutter)](https://flutter.dev)
+![Platform](https://img.shields.io/badge/Platform-Android%20arm64-lightgrey)
+[![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 </div>
 
-## Features
+**Requirements:** an Android arm64 (`arm64-v8a`) device. Download the `.apk` file under **Assets** on the release page to install Hiraukan.
 
-### 🎵 Media Playback
-- Background playback with automatic caching
-- Persistent Mini Player item and playback position
-- Playback speed control
-- Loop (single / list) and shuffle modes
-- Global audio gain with attenuation and amplification
-- Audio haptics (Beta): mobile devices vibrate based on audio characteristics
-- Multi-format support: audio, video, text, images, PDF, etc.
-- Full or selective download with concurrent download management
-- Offline download search and sorting
-- Local imported work metadata recognition
+## Key features
 
-### 📝 Subtitle System
-- Automatic subtitle loading
-- Subtitle import, editing, and timing adjustment
-- Supports `.vtt`, `.srt`, `.lrc`, `.txt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.sbv`, `.dfxp`, and `.ttml`
-- Real-time subtitle / lyric translation during playback
-- Translate subtitles for the current playback directly in the player, with immediate display and saving when complete
-- Fullscreen lyrics / subtitle display
-- Subtitle library (SQLite indexed, fast search)
-- Custom save directory with cross-drive copy support
+- **Six source extensions:** ASMR.one, HentaiASMR, JapaneseASMR, ASMR+18, EroVoice and ASMR Hentai.
+- **Browse:** choose a source and filter works by **All**, **SFW** or **NSFW**.
+- **Work details:** open **Resource Files** to see the files and use **Favorites**, **Mark** or **Collections** to organize works.
+- **Local Library:** download works and listen offline.
+- **VPN Iraukan:** use your own WireGuard configuration.
 
-### 🎨 Interface
-- Full platform support (Android / iOS / Windows / macOS / Linux)
-- Material Design 3
-- Liquid Glass navigation and Mini Player, enabled by default on Apple 26+ platforms with a compatible fallback elsewhere
-- Landscape mode support
-- Light and dark theme
-- Title, file directory, and text file translation
-- Automatic tag translation (Chinese / English / Japanese)
-- Privacy mode
-- Rating system
-- Recommendations
+## Moving from Beta to Stable
 
-### 🔍 Search
-- Advanced search with multi-tag / exclude-tag support
-- Multi-dimensional filtering (tags, rating, release date, etc.)
-- Detailed work information display
+**Hiraukan** is the stable app. **Hiraukan Beta** offers prereleases for testing. You can install both side by side. Each app stores its data separately.
 
-### 🌐 Internationalization
-- 简体中文 / 繁體中文 / English / 日本語 / Русский
-- Multi-format, multilingual translation support
+1. Install Stable and keep Beta installed. Check that both apps have **Settings → Library & Data → Hiraukan data migration**.
+2. In Beta, choose **Include downloaded files** or **Metadata only**, then tap **Export to folder** and select a folder on primary internal storage.
+3. In Stable, back up any existing data first. Tap **Import migration package**, open the completed `.hiraukan` file and review conflicts before replacing any data.
+4. Check your collections, listening position and transferred downloads before removing Beta. Keep the migration package private because it is unencrypted.
 
-### ⚙️ Settings
-- Multi-account support
-- Custom server address with connection latency testing
-- Cache size limit and cleanup strategy
-- Theme and color scheme customization
-- Separate translation target language setting, with custom target languages in LLM mode
-- Playback settings for subtitle-library priority, preferred audio format, preloading, and audio gain
-- Extensive UI customization options
-- In-app log system (with export)
-- Update checker
+**Android backup limits:** automatic backup and device transfer rules allow only the subtitle index (`subtitle_library.db`) and installed extension IDs (`settings.hive`). They exclude accounts, PIN hashes, cookies, tokens, history, downloads and VPN configurations. See the [Android migration guide](docs/ANDROID_DISTRIBUTION.md) for details.
 
-### 📝 Floating Lyrics
-- Available on Android, iOS, Windows, macOS, and Linux
-- Android supports lock / unlock and touch passthrough; desktop platforms support click-through mode
-- iOS uses system Picture in Picture for floating lyrics
+## Credits and license
 
----
+Hiraukan is based on [KikoFlu / Kikoeru-Flutter](https://github.com/Meteor-Sage/Kikoeru-Flutter) by Meteor-Sage. Thanks to the contributors to KikoFlu and Kikoeru.
 
-## Download
-
-Check [Releases](https://github.com/Noirero/Iraukan/releases) for published Android builds. Hiraukan and Hiraukan Beta use separate app storage. Keep the original installation and downloads. See [Android distribution and backup](docs/ANDROID_DISTRIBUTION.md) for signing, update checks and transfer limits.
-
-## Build from Source
-
-Flutter 3.44.7 · JDK 17
-
-```bash
-git clone --branch beta https://github.com/Noirero/Iraukan.git
-cd Iraukan
-flutter pub get
-flutter gen-l10n
-flutter run --flavor beta
-```
-
-## License
-
-[GPL-3.0](LICENSE) · Based on [KikoFlu / Kikoeru-Flutter](https://github.com/Meteor-Sage/Kikoeru-Flutter) by Meteor-Sage.
-
-[Issues](https://github.com/Noirero/Iraukan/issues)
+Hiraukan is distributed under the [GNU GPLv3](LICENSE).
