@@ -1,21 +1,17 @@
 <div align="center">
-  <img src="assets/icons/app_icon_opaque.png" alt="KikoFlu" width="120" height="120">
+  <img src="assets/icons/app_icon_opaque.png" alt="Hiraukan" width="120" height="120">
 
-  # KikoFlu
+  # Hiraukan
 
   English | [日本語](README_JA.md) | [简体中文](README.md)
   
   A cross-platform doujin voice client. Supports self-hosted Kikoeru servers and online services.
 
-  [![Flutter](https://img.shields.io/badge/Flutter-3.0+-02569B?logo=flutter)](https://flutter.dev)
+  [![Flutter](https://img.shields.io/badge/Flutter-3.44.7-02569B?logo=flutter)](https://flutter.dev)
   [![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#)
   [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 
-</div>
-
-<div align="center">
-  <img src="screenshots/8.png" width="900" alt="KikoFlu Screenshot">
 </div>
 
 ## Features
@@ -65,7 +61,7 @@
 
 ### ⚙️ Settings
 - Multi-account support
-- Custom server address ([Guide](https://github.com/pa-jesusf/KikoFlu/wiki/%E4%BD%BF%E7%94%A8%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF%E6%9C%8D%E5%8A%A1%E5%99%A8)) with connection latency testing
+- Custom server address with connection latency testing
 - Cache size limit and cleanup strategy
 - Theme and color scheme customization
 - Separate translation target language setting, with custom target languages in LLM mode
@@ -83,52 +79,22 @@
 
 ## Download
 
-Go to [Releases](https://github.com/pa-jesusf/KikoFlu/releases/latest) for the latest version.
-
-Platforms: Android (universal / arm64-v8a), iOS (unsigned IPA), Windows (installer / portable), macOS (DMG), Linux (x64 / arm64)
-
-### AltStore / SideStore
-
-iOS users can add the KikoFlu source to AltStore or SideStore for easy installation and updates:
-
-**Source URL:** `https://raw.githubusercontent.com/pa-jesusf/KikoFlu/main/altstore-source.json`
-
----
+Check [Releases](https://github.com/Noirero/Iraukan/releases) for published Android builds. Hiraukan and Hiraukan Beta use separate app storage. Keep the original installation and downloads. See [Android distribution and backup](docs/ANDROID_DISTRIBUTION.md) for signing, update checks and transfer limits.
 
 ## Build from Source
 
-### Requirements
-- Flutter SDK 3.0+
-- Dart SDK 3.0+
+Flutter 3.44.7 · JDK 17
 
 ```bash
-git clone https://github.com/pa-jesusf/KikoFlu.git
-cd KikoFlu
+git clone --branch beta https://github.com/Noirero/Iraukan.git
+cd Iraukan
 flutter pub get
+flutter gen-l10n
+flutter run --flavor beta
 ```
-
-### Build Commands
-
-| Platform | Command |
-|----------|---------|
-| Android | `flutter build apk --release --split-per-abi` |
-| Windows | `flutter build windows --release` |
-| macOS | `flutter build macos --release` |
-| Linux | `flutter build linux --release` |
-| iOS | `./build_ios_xcode.sh` |
-
----
-
-## Related Projects
-
-- [Kikoeru](https://github.com/Number178/kikoeru-express) — Self-hosted backend server
-- [asmr.one](https://www.asmr.one) — Online service
 
 ## License
 
-[GPL-3.0 License](LICENSE)
+[GPL-3.0](LICENSE) · Based on [KikoFlu / Kikoeru-Flutter](https://github.com/Meteor-Sage/Kikoeru-Flutter) by Meteor-Sage.
 
-## Contact
-
-- **Bug Reports**: [Issues](https://github.com/pa-jesusf/KikoFlu/issues)
-- **Community**: [Telegram](https://t.me/+PrkiN-pZrXs4ZTU1)
+[Issues](https://github.com/Noirero/Iraukan/issues)

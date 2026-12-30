@@ -246,19 +246,33 @@ enum AudioFormat {
 
 /// 翻译源
 enum TranslationSource {
+  freeOnline('Gratis Online', 'free_online'),
   google('Google 翻译', 'google'),
   youdao('Youdao 翻译', 'youdao'),
   microsoft('Microsoft 翻译', 'microsoft'),
   llm('LLM 翻译', 'llm');
 
+  static const String legacyFreeOnlineValue = 'local_ai';
+
   final String displayName;
   final String value;
   const TranslationSource(this.displayName, this.value);
+
+  static TranslationSource fromStoredValue(String? value) {
+    if (value == legacyFreeOnlineValue) {
+      return TranslationSource.freeOnline;
+    }
+    return TranslationSource.values.firstWhere(
+      (source) => source.value == value,
+      orElse: () => TranslationSource.freeOnline,
+    );
+  }
 }
 
 /// 翻译目标语言
 enum TranslationTargetLanguage {
   followApp('follow_app'),
+  indonesian('id'),
   zhHans('zh_hans'),
   zhHant('zh_hant'),
   english('en'),
@@ -279,6 +293,7 @@ enum TranslationTargetLanguage {
   Locale resolveLocale(Locale appLocale) {
     return switch (this) {
       TranslationTargetLanguage.followApp => appLocale,
+      TranslationTargetLanguage.indonesian => const Locale('id'),
       TranslationTargetLanguage.zhHans =>
         const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
       TranslationTargetLanguage.zhHant =>
@@ -439,7 +454,7 @@ final llmSettingsProvider =
 class TranslationSourceNotifier extends StateNotifier<TranslationSource> {
   static const String _preferenceKey = 'translation_source';
 
-  TranslationSourceNotifier() : super(TranslationSource.google) {
+  TranslationSourceNotifier() : super(TranslationSource.freeOnline) {
     _loadPreference();
   }
 
@@ -449,14 +464,14 @@ class TranslationSourceNotifier extends StateNotifier<TranslationSource> {
       final savedValue = prefs.getString(_preferenceKey);
 
       if (savedValue != null) {
-        final source = TranslationSource.values.firstWhere(
-          (s) => s.value == savedValue,
-          orElse: () => TranslationSource.google,
-        );
+        final source = TranslationSource.fromStoredValue(savedValue);
         state = source;
+        if (savedValue != source.value) {
+          await prefs.setString(_preferenceKey, source.value);
+        }
       }
     } catch (e) {
-      state = TranslationSource.google;
+      state = TranslationSource.freeOnline;
     }
   }
 
@@ -1139,13 +1154,12 @@ final keepScreenAwakeProvider =
 
 /// 默认排序设置状态
 class DefaultSortState {
+  // ASMR.one's Newest is the date added to its catalog, not the release date.
+  static const defaultOrder = SortOrder.createDate;
   final SortOrder order;
   final SortDirection direction;
 
-  const DefaultSortState({
-    this.order = SortOrder.release,
-    this.direction = SortDirection.desc,
-  });
+  const DefaultSortState({this.order = defaultOrder, this.direction = SortDirection.desc});
 }
 
 /// 音频直通模式设置
@@ -1196,14 +1210,12 @@ class DefaultSortNotifier extends StateNotifier<DefaultSortState> {
       final prefs = await SharedPreferences.getInstance();
       final orderValue = prefs.getString(_orderKey);
       final directionValue = prefs.getString(_directionKey);
+      if (orderValue == null && directionValue == null) return;
 
-      SortOrder order = SortOrder.release;
-      if (orderValue != null) {
-        order = SortOrder.values.firstWhere(
-          (e) => e.value == orderValue,
-          orElse: () => SortOrder.release,
-        );
-      }
+      final order = SortOrder.values.firstWhere(
+        (e) => e.value == orderValue,
+        orElse: () => DefaultSortState.defaultOrder,
+      );
 
       SortDirection direction = SortDirection.desc;
       if (directionValue != null) {

@@ -1,0 +1,15 @@
+WireGuard Android tunnel 1.0.20260102
+Copyright © 2017-2025 WireGuard LLC. All Rights Reserved.
+Copyright © 2017-2022 Jason A. Donenfeld. All Rights Reserved.
+Apache-2.0 (see COPYING)
+https://github.com/WireGuard/wireguard-android/tree/1.0.20260102/tunnel
+
+wireguard-go f333402bd9cb
+Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
+MIT (see wireguard-go-LICENSE)
+https://github.com/WireGuard/wireguard-go/tree/f333402bd9cb
+
+Go and golang.org/x components
+Copyright The Go Authors. All rights reserved.
+BSD-3-Clause (see Go-LICENSE)
+https://go.dev/

@@ -2,11 +2,15 @@ import 'dart:ui';
 import 'package:translator/translator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/material.dart';
+import 'package:crypto/crypto.dart';
 import 'dart:convert';
 import 'youdao_translator.dart';
 import 'microsoft_translator.dart';
 import 'llm_translator.dart';
+import 'translation_engine.dart';
+import 'free_online_translation_engine.dart';
 import 'log_service.dart';
+import 'subtitle_language_settings.dart';
 import '../providers/settings_provider.dart';
 import '../utils/global_keys.dart';
 
@@ -21,7 +25,9 @@ class TranslationService {
   final YoudaoTranslator _youdaoTranslator = YoudaoTranslator();
   final MicrosoftTranslator _microsoftTranslator = MicrosoftTranslator();
   final LLMTranslator _llmTranslator = LLMTranslator();
-  static const String _cachePrefix = 'translation_cache_';
+  final TranslationEngine _freeOnlineTranslator =
+      FreeOnlineTranslationEngine.instance;
+  static const String _cachePrefix = 'translation_cache_v2_';
 
   Locale _getEffectiveLocaleFromPreferences(SharedPreferences prefs) {
     final language = prefs.getString('locale_language');
@@ -136,7 +142,7 @@ class TranslationService {
   /// 获取当前 locale 对应的默认 LLM prompt
   Future<String> getDefaultLLMPromptForCurrentLocale() async {
     final prefs = await SharedPreferences.getInstance();
-    final selectedSource = prefs.getString('translation_source') ?? 'google';
+    final selectedSource = TranslationSource.fromStoredValue(prefs.getString('translation_source')).value;
     final languageConfig = _getLanguageConfig(prefs, selectedSource);
     return getDefaultLLMPrompt(
       languageConfig.targetLocale,
@@ -145,26 +151,86 @@ class TranslationService {
     );
   }
 
+  Future<bool> isFreeOnlineSelected() async {
+    final prefs = await SharedPreferences.getInstance();
+    return TranslationSource.fromStoredValue(
+          prefs.getString('translation_source'),
+        ) ==
+        TranslationSource.freeOnline;
+  }
+
+  Future<(String engineId, String engineVersion)> freeOnlineEngineIdentity() async {
+    return (_freeOnlineTranslator.id, _freeOnlineTranslator.version);
+  }
+
+  (String sourceLanguage, String targetLanguage) freeOnlineLanguagePair({
+    String? sourceLanguage,
+  }) {
+    final settings = SubtitleLanguageSettings.instance;
+    final source = sourceLanguage == null || sourceLanguage.trim().isEmpty
+        ? settings.sourceLanguage
+        : sourceLanguage.trim().toLowerCase().replaceAll('_', '-');
+    return (source, settings.targetLanguage);
+  }
+
   /// 翻译文本到应用当前语言
   Future<String> translate(String text, {String? sourceLang}) async {
     if (text.isEmpty) return text;
 
     final prefs = await SharedPreferences.getInstance();
-    final selectedSource = prefs.getString('translation_source') ?? 'google';
+    final selectedSource = TranslationSource.fromStoredValue(prefs.getString('translation_source')).value;
     final languageConfig = _getLanguageConfig(prefs, selectedSource);
-    final cacheSourceLang = languageConfig.cacheSourceLang(sourceLang);
-    final cacheTargetLang = languageConfig.cacheTargetLang();
+    final isFreeOnline =
+        selectedSource == TranslationSource.freeOnline.value;
+    final freeOnlinePair =
+        isFreeOnline ? freeOnlineLanguagePair(sourceLanguage: sourceLang) : null;
+    final cacheSourceLang = isFreeOnline
+        ? freeOnlinePair!.$1
+        : languageConfig.cacheSourceLang(sourceLang);
+    final cacheTargetLang = isFreeOnline
+        ? freeOnlinePair!.$2
+        : languageConfig.cacheTargetLang();
     final targetLocale = languageConfig.targetLocale;
+    final engineCacheKey = isFreeOnline
+        ? '${_freeOnlineTranslator.id}:${_freeOnlineTranslator.version}'
+        : selectedSource;
 
     // 检查缓存
-    final cachedTranslation =
-        await _getCachedTranslation(text, cacheSourceLang, cacheTargetLang);
+    final cachedTranslation = await _getCachedTranslation(
+      text,
+      cacheSourceLang,
+      cacheTargetLang,
+      engineCacheKey,
+    );
     if (cachedTranslation != null) {
       return cachedTranslation;
     }
 
     // 构建尝试列表
     final sourcesToTry = <String>[selectedSource];
+
+    // Free Online never falls back to paid/API providers without an explicit
+    // user choice. Network failures are surfaced without affecting playback.
+    if (isFreeOnline) {
+      try {
+        final result = await _freeOnlineTranslator.translate(
+          text,
+          sourceLanguage: freeOnlinePair!.$1,
+          targetLanguage: freeOnlinePair.$2,
+        );
+        await _cacheTranslation(
+          text,
+          result,
+          cacheSourceLang,
+          cacheTargetLang,
+          engineCacheKey,
+        );
+        return result;
+      } catch (error) {
+        _log.captureOutput('Free online translation error: $error');
+        rethrow;
+      }
+    }
 
     // 默认回退顺序
     final fallbackOrder = ['youdao', 'microsoft', 'google', 'llm'];
@@ -215,7 +281,13 @@ class TranslationService {
         }
 
         // 缓存结果
-        await _cacheTranslation(text, result, cacheSourceLang, cacheTargetLang);
+        await _cacheTranslation(
+          text,
+          result,
+          cacheSourceLang,
+          cacheTargetLang,
+          source,
+        );
 
         return result;
       } catch (e) {
@@ -249,13 +321,22 @@ class TranslationService {
   }
 
   /// 批量翻译
-  Future<List<String>> translateBatch(List<String> texts,
-      {String? sourceLang}) async {
+  Future<List<String>> translateBatch(
+    List<String> texts, {
+    String? sourceLang,
+    void Function(int current, int total)? onProgress,
+    void Function(
+      int index,
+      String translated,
+      int completed,
+      int total,
+    )? onItemTranslated,
+  }) async {
     if (texts.isEmpty) return [];
 
     // 获取并发设置
     final prefs = await SharedPreferences.getInstance();
-    final source = prefs.getString('translation_source') ?? 'google';
+    final source = TranslationSource.fromStoredValue(prefs.getString('translation_source')).value;
     int concurrency = 1;
     if (source == 'llm') {
       concurrency = LLMSettings.normalizeConcurrency(
@@ -265,6 +346,7 @@ class TranslationService {
 
     final results = List<String>.filled(texts.length, '');
     int currentIndex = 0;
+    int completedCount = 0;
 
     Future<void> worker() async {
       while (true) {
@@ -272,14 +354,26 @@ class TranslationService {
         if (currentIndex >= texts.length) return;
         index = currentIndex++;
 
+        String translated;
         try {
-          final translated =
-              await translate(texts[index], sourceLang: sourceLang);
-          results[index] = translated;
+          translated = await translate(
+            texts[index],
+            sourceLang: sourceLang,
+          );
         } catch (e) {
           _log.captureOutput('Translation batch item $index failed: $e');
-          results[index] = texts[index];
+          translated = texts[index];
         }
+
+        results[index] = translated;
+        completedCount++;
+        onItemTranslated?.call(
+          index,
+          translated,
+          completedCount,
+          texts.length,
+        );
+        onProgress?.call(completedCount, texts.length);
       }
     }
 
@@ -382,17 +476,23 @@ class TranslationService {
 
   /// 获取缓存的翻译
   Future<String?> _getCachedTranslation(
-      String text, String sourceLang, String targetLang) async {
+    String text,
+    String sourceLang,
+    String targetLang,
+    String engineKey,
+  ) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final key = _getCacheKey(text, sourceLang, targetLang);
+      final key = _getCacheKey(text, sourceLang, targetLang, engineKey);
       final cached = prefs.getString(key);
       if (cached != null) {
         final data = json.decode(cached);
-        // 缓存7天有效
         final timestamp = data['timestamp'] as int;
-        if (DateTime.now().millisecondsSinceEpoch - timestamp <
-            7 * 24 * 60 * 60 * 1000) {
+        final isVersionedLocalEngine =
+            engineKey.startsWith('${_freeOnlineTranslator.id}:');
+        if (isVersionedLocalEngine ||
+            DateTime.now().millisecondsSinceEpoch - timestamp <
+                7 * 24 * 60 * 60 * 1000) {
           return data['translation'] as String;
         }
       }
@@ -403,11 +503,16 @@ class TranslationService {
   }
 
   /// 缓存翻译结果
-  Future<void> _cacheTranslation(String text, String translation,
-      String sourceLang, String targetLang) async {
+  Future<void> _cacheTranslation(
+    String text,
+    String translation,
+    String sourceLang,
+    String targetLang,
+    String engineKey,
+  ) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final key = _getCacheKey(text, sourceLang, targetLang);
+      final key = _getCacheKey(text, sourceLang, targetLang, engineKey);
       final data = json.encode({
         'translation': translation,
         'timestamp': DateTime.now().millisecondsSinceEpoch,
@@ -419,8 +524,16 @@ class TranslationService {
   }
 
   /// 生成缓存键（包含目标语言）
-  String _getCacheKey(String text, String sourceLang, String targetLang) {
-    return '$_cachePrefix${sourceLang}_${targetLang}_${text.hashCode}';
+  String _getCacheKey(
+    String text,
+    String sourceLang,
+    String targetLang,
+    String engineKey,
+  ) {
+    final contentHash = sha256.convert(utf8.encode(text)).toString();
+    final engineHash = sha256.convert(utf8.encode(engineKey)).toString();
+    return '$_cachePrefix${sourceLang}_${targetLang}_'
+        '${engineHash.substring(0, 12)}_$contentHash';
   }
 
   /// 清除所有翻译缓存

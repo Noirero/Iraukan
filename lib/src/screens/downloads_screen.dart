@@ -3,11 +3,46 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../models/download_task.dart';
+import '../models/work.dart';
+import 'ero_voice_browser.dart';
 import '../services/download_service.dart';
+import '../services/browser_transfer.dart' show downloadTools;
+import '../widgets/hls_action.dart';
 import '../utils/string_utils.dart';
 import '../utils/ui_tokens.dart';
 import '../widgets/virtualized_sliver_collection.dart';
 import '../widgets/confirmation_dialog.dart';
+import '../widgets/archive_action.dart';
+
+Future<void> showHlsSettings(BuildContext context) async {
+  final hls = DownloadService.instance.hls;
+  final id = Localizations.localeOf(context).languageCode == 'id';
+  var wifi = hls.wifiOnly, night = hls.night;
+  var limit = hls.speed;
+  var mode = hls.mode;
+  final save = await showModalBottomSheet<bool>(context: context, showDragHandle: true,
+      isScrollControlled: true, useSafeArea: true,
+      builder: (sheet) => StatefulBuilder(builder: (ctx, update) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          ListTile(title: Text(id ? 'Unduhan HLS' : 'HLS downloads'),
+              subtitle: Text(id ? 'Satu karya diunduh dalam satu waktu.' : 'One active download at a time.')),
+          HlsSpeedOptions(value: mode, onChanged: (v) => update(() => mode = v)),
+          SwitchListTile(title: Text(id ? 'Hanya Wi-Fi' : 'Wi-Fi only'), value: wifi,
+              onChanged: (v) => update(() => wifi = v)),
+          SwitchListTile(title: Text(id ? 'Hanya malam · 00.00–06.00' : 'Overnight only · 00:00–06:00'),
+              subtitle: Text(id ? 'Aplikasi harus tetap berjalan.' : 'Keep the app running.'),
+              value: night, onChanged: (v) => update(() => night = v)),
+          ListTile(title: Text(id ? 'Batas kecepatan' : 'Speed limit'),
+            subtitle: Wrap(spacing: 8, children: [
+              for (final kb in [0, 128, 512, 1024]) ChoiceChip(
+                  label: Text(kb == 0 ? (id ? 'Tanpa batas' : 'Unlimited') : '$kb KiB/s'),
+                  selected: limit == kb * 1024, onSelected: (_) => update(() => limit = kb * 1024)),
+            ])),
+          TextButton(onPressed: () => Navigator.pop(sheet, true), child: Text(id ? 'Simpan' : 'Save')),
+        ]),
+      )));
+  if (save == true) await hls.settings(wifi, night, limit, mode);
+}
 
 class DownloadsScreen extends ConsumerStatefulWidget {
   const DownloadsScreen({super.key});
@@ -96,6 +131,21 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     await DownloadService.instance.resumeTasks(taskIds);
   }
 
+  Future<void> _export(DownloadTask task, bool id) async {
+    final messenger = ScaffoldMessenger.of(context);
+    bool? saved;
+    try {
+      final path = await DownloadService.instance.getDownloadedFilePath(task.workId, task.hash);
+      saved = path == null ? false : await downloadTools.invokeMethod<bool>('exportAudio', path);
+    } catch (_) {
+      saved = false;
+    }
+    if (mounted && saved != null) {
+      messenger.showSnackBar(SnackBar(content: Text(saved
+          ? (id ? 'Audio diekspor.' : 'Audio exported.') : (id ? 'Ekspor gagal.' : 'Export failed.'))));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -110,6 +160,7 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
         leading: _isSelectionMode
             ? IconButton(
                 icon: const Icon(Icons.close),
+                tooltip: S.of(context).close,
                 onPressed: _toggleSelectionMode,
               )
             : null,
@@ -169,7 +220,23 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                 ),
               ],
       ),
-      body: StreamBuilder<List<DownloadTask>>(
+      body: Column(children: [
+        if (!_isSelectionMode)
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton.icon(
+              onPressed: () => showHlsSettings(context),
+              icon: const Icon(Icons.tune),
+              label: Text(Localizations.localeOf(context).languageCode == 'id'
+                  ? 'Unduhan HLS' : 'HLS downloads'),
+            ),
+          ),
+        Expanded(child: _tasks()),
+      ]),
+    );
+  }
+
+  Widget _tasks() => StreamBuilder<List<DownloadTask>>(
         stream: DownloadService.instance.tasksStream,
         initialData: DownloadService.instance.tasks,
         builder: (context, snapshot) {
@@ -181,30 +248,28 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                     t.status == DownloadStatus.downloading ||
                     t.status == DownloadStatus.paused ||
                     t.status == DownloadStatus.pending ||
-                    t.status == DownloadStatus.failed,
+                    t.status == DownloadStatus.failed || t.canExtract || t.fromBrowser || t.isHls,
               )
               .toList();
 
           return _buildDownloadingList(downloadingTasks);
         },
-      ),
-    );
-  }
+      );
 
   Widget _buildDownloadingList(List<DownloadTask> tasks) {
     if (tasks.isEmpty) {
       return Center(
-        child: Column(
+        child: SingleChildScrollView(child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Icon(Icons.download_outlined, size: 64, color: Colors.grey),
+            Icon(Icons.download_outlined, size: 64, color: Theme.of(context).colorScheme.onSurfaceVariant),
             const SizedBox(height: 16),
             Text(
               S.of(context).noDownloadTasks,
-              style: const TextStyle(color: Colors.grey),
+              style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
             ),
           ],
-        ),
+        )),
       );
     }
 
@@ -240,7 +305,9 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
                   )
                 : const Icon(Icons.folder),
             title: Text(
-              firstTask.workTitle,
+              firstTask.fromBrowser && firstTask.workId > 0
+                  ? 'RJ${firstTask.workId.toString().padLeft(8, '0')} · ${firstTask.workTitle}'
+                  : firstTask.workTitle,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -258,6 +325,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
 
   Widget _buildTaskTile(DownloadTask task) {
     final isSelected = _selectedTaskIds.contains(task.id);
+    final id = Localizations.localeOf(context).languageCode == 'id';
+    final page = DownloadService.instance.browserPage(task);
+    final rate = task.bytesPerSecond ?? 0;
+    final remaining = (task.totalBytes ?? 0) - task.downloadedBytes;
 
     return ListTile(
       key: ValueKey(task.id),
@@ -266,8 +337,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
               value: isSelected,
               onChanged: (_) => _toggleTaskSelection(task.id),
             )
-          : _buildStatusIcon(task.status),
-      title: Text(task.fileName, maxLines: 1, overflow: TextOverflow.ellipsis),
+          : task.isHls ? const Icon(Icons.audio_file_outlined) : _buildStatusIcon(task.status),
+      title: Text(task.resourcePath ??
+          (task.fromBrowser ? task.fileName.replaceFirst(RegExp(r'^EroVoice/[a-f0-9]{16}-'), '') : task.fileName),
+          maxLines: task.fromBrowser || task.resourcePath != null ? 3 : 1, overflow: TextOverflow.ellipsis),
       onTap: _isSelectionMode ? () => _toggleTaskSelection(task.id) : null,
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -276,33 +349,62 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
             const SizedBox(height: 4),
             LinearProgressIndicator(
               value: task.progress,
-              backgroundColor: Colors.grey[300],
+              backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
             const SizedBox(height: 4),
             Text(
-              '${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes!)} (${(task.progress * 100).toStringAsFixed(1)}%)',
+              '${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes!)}'
+              '${task.isHls ? "" : " (${(task.progress * 100).toStringAsFixed(1)}%)"}',
               style: const TextStyle(fontSize: 11),
             ),
           ],
-          if (task.error != null) ...[
+          if (task.totalBytes == null && task.fromBrowser) Text(formatBytes(task.downloadedBytes)),
+          if (task.fromBrowser && rate > 0)
+            Text('${formatBytes(rate)}/s${remaining > 0 ? ' · ~${(remaining / rate).ceil()} s' : ''}'),
+          if (task.fromBrowser && task.status == DownloadStatus.completed)
+            Text(id ? 'Selesai' : 'Completed'),
+          if (task.canExtract) ArchiveAction(DownloadService.instance, task),
+          if (task.isHls) ...[
+            if (task.status == DownloadStatus.failed) Text(hlsMessage(context, task.error)),
+            if (task.status == DownloadStatus.pending) Text(id ? 'Dalam antrean' : 'Queued'),
+            if (task.status == DownloadStatus.completed)
+              TextButton(onPressed: () => _export(task, id), child: Text(id ? 'Ekspor audio' : 'Export audio'))
+            else
+              Text(hlsProgressText(task, id)),
+            Wrap(children: [_buildTaskActions(task)]),
+          ],
+          if (task.error != null && !task.fromBrowser && !task.isHls) ...[
             const SizedBox(height: 4),
             Text(
               S.of(context).errorWithMessage(task.error!),
-              style: const TextStyle(fontSize: 11, color: Colors.red),
+              style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.error),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
           ],
+          if (task.fromBrowser && task.status == DownloadStatus.failed)
+            Text(browserFailure(context, task)),
+          if (task.status == DownloadStatus.failed && page != null)
+            TextButton(
+              onPressed: () => Navigator.push(context, MaterialPageRoute<void>(
+                builder: (_) => EroVoiceBrowser(
+                  work: Work(id: task.workId, title: task.workTitle),
+                  queue: DownloadService.instance, url: page,
+                ),
+              )),
+              child: Text(id ? 'Buka lagi host' : 'Reopen host'),
+            ),
         ],
       ),
-      trailing: _buildTaskActions(task),
+      trailing: task.canExtract || task.isHls ? null : _buildTaskActions(task),
     );
   }
 
   Widget _buildStatusIcon(DownloadStatus status) {
+    final scheme = Theme.of(context).colorScheme;
     switch (status) {
       case DownloadStatus.pending:
-        return const Icon(Icons.schedule, color: Colors.grey);
+        return Icon(Icons.schedule, color: scheme.onSurfaceVariant);
       case DownloadStatus.downloading:
         return const SizedBox(
           width: 24,
@@ -310,32 +412,51 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
           child: CircularProgressIndicator(strokeWidth: 2),
         );
       case DownloadStatus.paused:
-        return const Icon(Icons.pause_circle, color: Colors.orange);
+        return Icon(Icons.pause_circle, color: scheme.tertiary);
       case DownloadStatus.completed:
-        return const Icon(Icons.check_circle, color: Colors.green);
+        return Icon(Icons.check_circle, color: scheme.primary);
       case DownloadStatus.failed:
-        return const Icon(Icons.error, color: Colors.red);
+        return Icon(Icons.error, color: scheme.error);
     }
   }
 
   Widget _buildTaskActions(DownloadTask task) {
     switch (task.status) {
       case DownloadStatus.downloading:
-        return IconButton(
+        final pause = IconButton(
           icon: const Icon(Icons.pause),
           onPressed: () => DownloadService.instance.pauseTask(task.id),
           tooltip: S.of(context).pause,
         );
+        if (!task.fromBrowser && !task.isHls) return pause;
+        return Row(mainAxisSize: MainAxisSize.min, children: [
+          pause,
+          IconButton(icon: const Icon(Icons.cancel_outlined), onPressed: () => _confirmDelete(task),
+              tooltip: Localizations.localeOf(context).languageCode == 'id' ? 'Batalkan unduhan' : 'Cancel download'),
+        ]);
+      case DownloadStatus.pending:
       case DownloadStatus.paused:
       case DownloadStatus.failed:
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            IconButton(
-              icon: const Icon(Icons.play_arrow),
-              onPressed: () => DownloadService.instance.resumeTask(task.id),
-              tooltip: S.of(context).resume,
-            ),
+            if (!task.needsBrowser)
+              IconButton(
+                icon: const Icon(Icons.play_arrow),
+                onPressed: () async {
+                  if (task.fromBrowser && task.error == 'restart') {
+                    final id = Localizations.localeOf(context).languageCode == 'id';
+                    final restart = await showCommonConfirmationDialog(context: context,
+                      title: id ? 'Ulang dari awal?' : 'Start over?',
+                      content: Text(browserFailure(context, task)),
+                      confirmLabel: id ? 'Ulang' : 'Restart');
+                    if (restart == true) await DownloadService.instance.restartBrowserTask(task);
+                  } else {
+                    await DownloadService.instance.resumeTask(task.id);
+                  }
+                },
+                tooltip: task.status == DownloadStatus.failed ? S.of(context).retry : S.of(context).resume,
+              ),
             IconButton(
               icon: const Icon(Icons.delete),
               onPressed: () => _confirmDelete(task),
@@ -362,6 +483,10 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
     );
 
     if (confirmed == true) {
+      if ((task.fromBrowser || task.isHls) && task.status != DownloadStatus.completed &&
+          DownloadService.instance.tasks.any((t) => t.id == task.id && t.status == DownloadStatus.completed)) {
+        return;
+      }
       await DownloadService.instance.deleteTask(task.id);
       if (mounted) {
         ScaffoldMessenger.of(
@@ -401,4 +526,31 @@ class _DownloadsScreenState extends ConsumerState<DownloadsScreen> {
       }
     }
   }
+}
+
+String browserFailure(BuildContext context, DownloadTask task) {
+  String t(String id, String en) => Localizations.localeOf(context).languageCode == 'id' ? id : en;
+  if (task.needsBrowser) {
+    if (task.error == 'expired') {
+      return t('Host menolak tautan atau file tidak tersedia. Buka lagi host dan pilih file yang sama. Bagian yang tersimpan tetap ada.',
+          'Link denied or file unavailable. Reopen the host and choose the same file. Saved data is kept.');
+    }
+    return t('Buka lagi tautan dari karya ini dan pilih file yang sama untuk melanjutkan. Bagian yang tersimpan tetap ada.',
+        'Reopen this work’s link and select the same file to resume. Saved data is kept.');
+  }
+  return switch (task.error) {
+    'restart' => t('File berubah atau host tidak mendukung lanjut yang aman. Hanya jika memilih Ulang, bagian lama akan dihapus.',
+        'The file changed or the host cannot resume safely. Only Restart discards the saved part.'),
+    'space' => t('Kosongkan ruang lalu tekan Lanjut.', 'Free up storage, then tap Resume.'),
+    'storage' => t('Periksa akses folder unduhan lalu coba lagi.', 'Check download folder access and retry.'),
+    'route' => t('Periksa jaringan unduhan lalu tekan Lanjut.', 'Check the download network, then tap Resume.'),
+    'limited' => t('Host membatasi unduhan. Coba lagi nanti.', 'The host limited downloads. Try again later.'),
+    'redirect' => t('Pengalihan diblokir. Buka lagi host.', 'Redirect blocked. Reopen the host.'),
+    'invalid' => t('Respons bukan file yang sesuai. Buka lagi host.', 'Unexpected file response. Reopen the host.'),
+    _ when task.partialValidator == 'none' && task.downloadedBytes > 0 =>
+      t('Unduhan terputus. Host tidak memberi identitas file yang bisa diverifikasi. Bagian lama tetap tersimpan.',
+          'Download interrupted. The host did not provide verifiable file identity. Saved data is kept.'),
+    _ => t('Unduhan terputus. Tekan Lanjut untuk mencoba lagi tanpa membuang bagian yang tersimpan.',
+        'Download interrupted. Tap Resume to retry without discarding saved data.'),
+  };
 }

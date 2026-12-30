@@ -3,12 +3,16 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:equatable/equatable.dart';
 
+import '../extensions/audio_extension_provider.dart';
 import '../models/work.dart';
 import '../models/sort_options.dart';
 import '../services/kikoeru_api_service.dart' hide kikoeruApiServiceProvider;
 import '../services/log_service.dart';
 import '../sources/unified_source_models.dart';
+import '../sources/asmr18_source_adapter.dart';
+import '../sources/catalog_filter.dart';
 import '../sources/unified_source_provider.dart';
+import '../sources/unified_source_registry.dart';
 import '../utils/paged_collection.dart';
 import '../utils/persistent_enum_preference.dart';
 import '../utils/subtitle_filter.dart';
@@ -38,7 +42,10 @@ enum HomeSourceFilter {
   all,
   asmrOne,
   hentaiAsmr,
+  japaneseAsmr,
+  asmr18,
   eroVoice,
+  asmrHentaiNet,
 }
 
 extension HomeSourceFilterX on HomeSourceFilter {
@@ -46,25 +53,58 @@ extension HomeSourceFilterX on HomeSourceFilter {
         HomeSourceFilter.all => 'Semua Sumber',
         HomeSourceFilter.asmrOne => 'ASMR.one',
         HomeSourceFilter.hentaiAsmr => 'HentaiASMR',
+        HomeSourceFilter.japaneseAsmr => 'JapaneseASMR',
+        HomeSourceFilter.asmr18 => 'ASMR+18',
         HomeSourceFilter.eroVoice => 'EroVoice',
+        HomeSourceFilter.asmrHentaiNet => 'ASMR Hentai',
       };
 
   UnifiedSourceKind? get unifiedSource => switch (this) {
         HomeSourceFilter.all => null,
         HomeSourceFilter.asmrOne => UnifiedSourceKind.asmrOne,
         HomeSourceFilter.hentaiAsmr => UnifiedSourceKind.hentaiAsmr,
+        HomeSourceFilter.japaneseAsmr => UnifiedSourceKind.japaneseAsmr,
+        HomeSourceFilter.asmr18 => UnifiedSourceKind.asmr18,
         HomeSourceFilter.eroVoice => UnifiedSourceKind.eroVoice,
+        HomeSourceFilter.asmrHentaiNet => UnifiedSourceKind.asmrHentaiNet,
       };
+
+  String? get extensionId => switch (this) {
+        HomeSourceFilter.all => null,
+        HomeSourceFilter.asmrOne => 'miyorare.audio.asmr_one',
+        HomeSourceFilter.hentaiAsmr => 'miyorare.audio.hentai_asmr',
+        HomeSourceFilter.japaneseAsmr => 'miyorare.audio.japanese_asmr',
+        HomeSourceFilter.asmr18 => 'miyorare.audio.asmr18',
+        HomeSourceFilter.eroVoice => 'miyorare.audio.ero_voice',
+        HomeSourceFilter.asmrHentaiNet => 'miyorare.audio.asmr_hentai_net',
+      };
+
+  bool isAvailableIn(Set<String> enabledExtensionIds) =>
+      extensionId == null || enabledExtensionIds.contains(extensionId);
 
   bool get supportsCuratedModes =>
       this == HomeSourceFilter.all || this == HomeSourceFilter.asmrOne;
 }
+
+List<HomeSourceFilter> availableHomeSourceFilters(
+  Set<String> enabledExtensionIds,
+) {
+  return HomeSourceFilter.values
+      .where((source) => source.isAvailableIn(enabledExtensionIds))
+      .toList(growable: false);
+}
+
+enum HentaiCatalogAccess { direct, denied, reader }
 
 class WorksModeSnapshot extends Equatable {
   static const _noValue = Object();
 
   final List<Work> works;
   final List<Work> rawWorks;
+  final Map<int, Set<int>> loadedPages;
+  final int? failedPage;
+  final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
+  final HentaiCatalogAccess hentaiAccess;
   final bool isLoading;
   final bool isRefreshing;
   final bool isLoadingMore;
@@ -79,6 +119,10 @@ class WorksModeSnapshot extends Equatable {
   const WorksModeSnapshot({
     this.works = const [],
     this.rawWorks = const [],
+    this.loadedPages = const {},
+    this.failedPage,
+    this.sourceHealth = const {},
+    this.hentaiAccess = HentaiCatalogAccess.direct,
     this.isLoading = false,
     this.isRefreshing = false,
     this.isLoadingMore = false,
@@ -94,6 +138,10 @@ class WorksModeSnapshot extends Equatable {
   WorksModeSnapshot copyWith({
     List<Work>? works,
     List<Work>? rawWorks,
+    Map<int, Set<int>>? loadedPages,
+    Object? failedPage = _noValue,
+    Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
+    HentaiCatalogAccess? hentaiAccess,
     bool? isLoading,
     bool? isRefreshing,
     bool? isLoadingMore,
@@ -108,6 +156,10 @@ class WorksModeSnapshot extends Equatable {
     return WorksModeSnapshot(
       works: works ?? this.works,
       rawWorks: rawWorks ?? this.rawWorks,
+      loadedPages: loadedPages ?? this.loadedPages,
+      failedPage: failedPage == _noValue ? this.failedPage : failedPage as int?,
+      sourceHealth: sourceHealth ?? this.sourceHealth,
+      hentaiAccess: hentaiAccess ?? this.hentaiAccess,
       isLoading: isLoading ?? this.isLoading,
       isRefreshing: isRefreshing ?? this.isRefreshing,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
@@ -125,19 +177,23 @@ class WorksModeSnapshot extends Equatable {
 
   @override
   List<Object?> get props => [
-        works,
-        rawWorks,
-        isLoading,
-        isRefreshing,
-        isLoadingMore,
-        hasLoaded,
-        error,
-        loadMoreError,
-        currentPage,
-        totalCount,
-        hasMore,
-        isLastPage,
-      ];
+    works,
+    rawWorks,
+    loadedPages,
+    failedPage,
+    sourceHealth,
+    hentaiAccess,
+    isLoading,
+    isRefreshing,
+    isLoadingMore,
+    hasLoaded,
+    error,
+    loadMoreError,
+    currentPage,
+    totalCount,
+    hasMore,
+    isLastPage,
+  ];
 }
 
 class WorksState extends Equatable {
@@ -146,18 +202,20 @@ class WorksState extends Equatable {
   final SortDirection sortDirection;
   final DisplayMode displayMode;
   final HomeSourceFilter sourceFilter;
-  final Map<UnifiedSourceKind, UnifiedSourceHealth> sourceHealth;
+  final Asmr18CatalogCategory asmr18Category;
+  Map<UnifiedSourceKind, UnifiedSourceHealth> get sourceHealth => _currentModeState.sourceHealth;
+  HentaiCatalogAccess get hentaiAccess => _currentModeState.hentaiAccess;
   final int subtitleFilter;
   final int basePageSize;
   final Map<String, WorksModeSnapshot> modeStates;
 
   const WorksState({
     this.layoutType = LayoutType.bigGrid,
-    this.sortOption = SortOrder.release,
+    this.sortOption = DefaultSortState.defaultOrder,
     this.sortDirection = SortDirection.desc,
     this.displayMode = DisplayMode.all,
     this.sourceFilter = HomeSourceFilter.all,
-    this.sourceHealth = const {},
+    this.asmr18Category = Asmr18CatalogCategory.all,
     this.subtitleFilter = 0,
     this.basePageSize = 40,
     Map<String, WorksModeSnapshot>? modeStates,
@@ -167,13 +225,21 @@ class WorksState extends Equatable {
       ? basePageSize * 2
       : basePageSize;
 
-  String get activeFeedKey => '${displayMode.name}|${sourceFilter.name}';
+  String get activeFeedKey {
+    final key = '${displayMode.name}|${sourceFilter.name}';
+    if (canSortBrowse) return '$key|${sortOption.value}|${sortDirection.value}';
+    return sourceFilter == HomeSourceFilter.all || sourceFilter == HomeSourceFilter.asmr18
+        ? '$key|${asmr18Category.name}'
+        : key;
+  }
 
   WorksModeSnapshot get _currentModeState =>
       modeStates[activeFeedKey] ?? const WorksModeSnapshot();
 
   List<Work> get works => _currentModeState.works;
   List<Work> get rawWorks => _currentModeState.rawWorks;
+  int get loadedCount => _currentModeState.loadedPages.values.expand((ids) => ids).toSet().length;
+  int? get failedPage => _currentModeState.failedPage;
   bool get isLoading => _currentModeState.isLoading;
   bool get isRefreshing => _currentModeState.isRefreshing;
   bool get isLoadingMore => _currentModeState.isLoadingMore;
@@ -198,7 +264,7 @@ class WorksState extends Equatable {
     SortDirection? sortDirection,
     DisplayMode? displayMode,
     HomeSourceFilter? sourceFilter,
-    Map<UnifiedSourceKind, UnifiedSourceHealth>? sourceHealth,
+    Asmr18CatalogCategory? asmr18Category,
     int? subtitleFilter,
     int? basePageSize,
     Map<String, WorksModeSnapshot>? modeStates,
@@ -209,7 +275,7 @@ class WorksState extends Equatable {
       sortDirection: sortDirection ?? this.sortDirection,
       displayMode: displayMode ?? this.displayMode,
       sourceFilter: sourceFilter ?? this.sourceFilter,
-      sourceHealth: sourceHealth ?? this.sourceHealth,
+      asmr18Category: asmr18Category ?? this.asmr18Category,
       subtitleFilter: subtitleFilter ?? this.subtitleFilter,
       basePageSize: basePageSize ?? this.basePageSize,
       modeStates: modeStates ?? this.modeStates,
@@ -218,21 +284,23 @@ class WorksState extends Equatable {
 
   @override
   List<Object?> get props => [
-        layoutType,
-        sortOption,
-        sortDirection,
-        displayMode,
-        sourceFilter,
-        sourceHealth,
-        subtitleFilter,
-        basePageSize,
-        modeStates,
-      ];
+    layoutType,
+    sortOption,
+    sortDirection,
+    displayMode,
+    sourceFilter,
+    asmr18Category,
+    subtitleFilter,
+    basePageSize,
+    modeStates,
+  ];
 }
 
 class WorksNotifier extends StateNotifier<WorksState> {
   static const String layoutPreferenceKey = 'works_layout_type';
   static const String sourcePreferenceKey = 'home_unified_source_filter';
+  static const String asmr18CategoryPreferenceKey =
+      'home_asmr18_category_filter';
 
   final KikoeruApiService _apiService;
   final Ref _ref;
@@ -246,14 +314,21 @@ class WorksNotifier extends StateNotifier<WorksState> {
     values: HomeSourceFilter.values,
     fallback: HomeSourceFilter.all,
   );
+  final _asmr18CategoryPreference =
+      PersistentEnumPreference<Asmr18CatalogCategory>(
+    key: asmr18CategoryPreferenceKey,
+    values: Asmr18CatalogCategory.values,
+    fallback: Asmr18CatalogCategory.all,
+  );
   final Map<String, PagedRequestGate> _requestGates = {};
   int _catalogGeneration = 0;
+  bool _sourceChanged = false;
 
   WorksNotifier(
     this._apiService,
     this._ref, {
     int initialPageSize = 40,
-    SortOrder initialSortOption = SortOrder.release,
+    SortOrder initialSortOption = DefaultSortState.defaultOrder,
     SortDirection initialSortDirection = SortDirection.desc,
   }) : super(WorksState(
           basePageSize: initialPageSize,
@@ -267,17 +342,29 @@ class WorksNotifier extends StateNotifier<WorksState> {
     final values = await Future.wait<Object?>([
       _layoutPreference.load(),
       _sourcePreference.load(),
+      _asmr18CategoryPreference.load(),
     ]);
     if (!mounted) return;
 
     final layout = values[0] as LayoutType? ?? LayoutType.bigGrid;
-    final source = values[1] as HomeSourceFilter? ?? HomeSourceFilter.all;
+    final loadedSource = values[1] as HomeSourceFilter? ?? HomeSourceFilter.all;
+    final loadedAsmr18Category = values[2] as Asmr18CatalogCategory? ??
+        Asmr18CatalogCategory.all;
+    final enabledExtensionIds = _ref
+        .read(audioExtensionRegistryProvider)
+        .extensions
+        .map((extension) => extension.manifest.id)
+        .toSet();
+    final source = loadedSource.isAvailableIn(enabledExtensionIds)
+        ? loadedSource
+        : HomeSourceFilter.all;
 
     final oldKey = state.activeFeedKey;
     state = state.copyWith(
       layoutType: layout,
-      sourceFilter: source,
-      displayMode: source.supportsCuratedModes
+      sourceFilter: _sourceChanged ? state.sourceFilter : source,
+      asmr18Category: loadedAsmr18Category,
+      displayMode: _sourceChanged || source.supportsCuratedModes
           ? state.displayMode
           : DisplayMode.all,
     );
@@ -330,9 +417,12 @@ class WorksNotifier extends StateNotifier<WorksState> {
     int? targetPage,
     bool append = false,
     bool supersede = false,
+    bool? useHentaiReader,
   }) async {
     final mode = state.displayMode;
     final source = state.sourceFilter;
+    final filter = _ref.read(catalogFilterProvider);
+    if (!filter.allows(source.unifiedSource)) return;
     final feedKey = state.activeFeedKey;
     final generation = _catalogGeneration;
     final modeState = _getFeedState(feedKey);
@@ -346,9 +436,14 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
     final previousPage = modeState.currentPage;
     final isAllMode = mode == DisplayMode.all;
-    final page = targetPage ??
-        (isAllMode ? previousPage : (refresh ? 1 : previousPage + 1));
+    final page = targetPage ?? (isAllMode ? previousPage : (refresh ? 1 : previousPage + 1));
     final shouldAppend = !isAllMode && page > 1;
+    bool isCurrent() =>
+        mounted && generation == _catalogGeneration && requestGate.isCurrent(requestToken);
+    var health = modeState.sourceHealth;
+    final reader = source == HomeSourceFilter.hentaiAsmr &&
+        (useHentaiReader ?? modeState.hentaiAccess == HentaiCatalogAccess.reader);
+    var access = reader ? HentaiCatalogAccess.reader : HentaiCatalogAccess.direct;
 
     _updateFeedState(
       feedKey,
@@ -372,7 +467,6 @@ class WorksNotifier extends StateNotifier<WorksState> {
       int totalCount;
       int currentPage = page;
       bool hasMore;
-      late Map<UnifiedSourceKind, UnifiedSourceHealth> health;
 
       if (unifiedBrowse) {
         final result = await _ref.read(unifiedSourceServiceProvider).search(
@@ -380,11 +474,28 @@ class WorksNotifier extends StateNotifier<WorksState> {
               page: page,
               pageSize: pageSize,
               enabledSources: _enabledUnifiedSources(source),
+              filter: filter,
+              asmr18Category: state.asmr18Category,
+              useHentaiReader: reader,
+              shouldRegisterResults: () => isCurrent() && state.activeFeedKey == feedKey,
             );
+        health = result.health;
+        if (!isCurrent()) return;
+        if (state.activeFeedKey != feedKey) {
+          // This result was never registered. Returning to its feed must
+          // request it again rather than show rows with missing mirrors.
+          _updateFeedState(feedKey, (_) => modeState);
+          return;
+        }
+        if (result.status == UnifiedSearchStatus.failed || result.status == UnifiedSearchStatus.noSources) {
+          if (!reader && source == HomeSourceFilter.hentaiAsmr && result.catalogDenied) {
+            access = HentaiCatalogAccess.denied;
+          }
+          throw StateError('${source.label}: catalog unavailable');
+        }
         incomingWorks = result.works;
         totalCount = result.totalCount;
         hasMore = result.hasMore;
-        health = result.health;
       } else {
         Map<String, dynamic> response;
         if (mode == DisplayMode.popular) {
@@ -424,29 +535,28 @@ class WorksNotifier extends StateNotifier<WorksState> {
         currentPage =
             (pagination?['currentPage'] as num?)?.toInt() ?? page;
         hasMore = (currentPage * pageSize) < totalCount;
-        health = Map<UnifiedSourceKind, UnifiedSourceHealth>.from(
-          state.sourceHealth,
-        )..[UnifiedSourceKind.asmrOne] = UnifiedSourceHealth.healthy;
+        health = const {UnifiedSourceKind.asmrOne: UnifiedSourceHealth.healthy};
       }
 
-      if (generation != _catalogGeneration ||
-          !requestGate.isCurrent(requestToken)) {
-        return;
-      }
+      if (!isCurrent()) return;
 
       final latestModeState = _getFeedState(feedKey);
-      final newRawWorks = mergePagedItems<Work, int>(
-        existing: shouldAppend ? latestModeState.rawWorks : const [],
-        incoming: incomingWorks,
-        idOf: (work) => work.id,
-        replace: !shouldAppend,
-      );
+      final incomplete = health.values.any((h) =>
+          h == UnifiedSourceHealth.broken || h == UnifiedSourceHealth.degraded);
+      final newRawWorks = unifiedBrowse && incomplete && page == previousPage
+          ? UnifiedSourceRegistry.instance.mergeCatalogRows(latestModeState.rawWorks, incomingWorks)
+          : mergePagedItems<Work, int>(
+              existing: latestModeState.rawWorks,
+              incoming: incomingWorks,
+              idOf: (work) => work.id,
+              replace: !shouldAppend,
+            );
       final blockedItems = _ref.read(blockedItemsProvider);
       final filteredWorks = _filterWorks(newRawWorks, blockedItems);
 
       var isLastPage = false;
       if (mode == DisplayMode.popular || mode == DisplayMode.recommended) {
-        final currentTotal = filteredWorks.length;
+        final currentTotal = newRawWorks.length;
         hasMore = incomingWorks.length >= pageSize &&
             currentTotal < 100 &&
             currentTotal < totalCount;
@@ -460,6 +570,13 @@ class WorksNotifier extends StateNotifier<WorksState> {
         (snapshot) => snapshot.copyWith(
           works: filteredWorks,
           rawWorks: newRawWorks,
+          loadedPages: {
+            if (isAllMode && (page != 1 || !refresh || incomplete)) ...snapshot.loadedPages,
+            currentPage: filteredWorks.map((work) => work.id).toSet(),
+          },
+          failedPage: incomplete ? page : null,
+          sourceHealth: health,
+          hentaiAccess: access,
           isLoading: false,
           isRefreshing: false,
           isLoadingMore: false,
@@ -472,33 +589,39 @@ class WorksNotifier extends StateNotifier<WorksState> {
           loadMoreError: null,
         ),
       );
-      if (state.activeFeedKey == feedKey) {
-        state = state.copyWith(sourceHealth: health);
-      }
     } catch (e) {
-      if (generation != _catalogGeneration ||
-          !requestGate.isCurrent(requestToken)) {
-        return;
+      if (!isCurrent()) return;
+      if (!_usesUnifiedBrowse(mode, source)) {
+        health = const {UnifiedSourceKind.asmrOne: UnifiedSourceHealth.broken};
       }
-      _log.captureOutput('Failed to load works for $feedKey: $e');
-      final message = '加载失败: ${e.toString()}';
+      _log.captureOutput('Failed to load works for $feedKey: ${e.runtimeType}');
+      final message = switch (access) {
+        HentaiCatalogAccess.denied =>
+          'HentaiASMR menolak permintaan katalog (HTTP 403). Coba lagi atau buka katalog publik melalui Jina.',
+        HentaiCatalogAccess.reader =>
+          'Katalog HentaiASMR tidak tersedia melalui Jina. Coba lagi atau kembali ke sumber langsung.',
+        HentaiCatalogAccess.direct => 'Catalog unavailable',
+      };
+      final retainPage = modeState.hasLoaded;
+      if (retainPage && page == previousPage + 1 && source.unifiedSource != null) {
+        health = {...health, source.unifiedSource!: UnifiedSourceHealth.degraded};
+      }
+      final pageError = retainPage || (append && !isAllMode);
       _updateFeedState(
         feedKey,
-        (snapshot) => snapshot.copyWith(
-          isLoading: false,
-          isRefreshing: false,
-          isLoadingMore: false,
-          error: append ? null : message,
-          loadMoreError: append ? message : null,
-        ),
+        (snapshot) =>
+            (isAllMode && !retainPage ? const WorksModeSnapshot(hasMore: false) : snapshot)
+                .copyWith(
+                  sourceHealth: health,
+                  failedPage: page,
+                  hentaiAccess: access,
+                  isLoading: false,
+                  isRefreshing: false,
+                  isLoadingMore: false,
+                  error: pageError ? null : message,
+                  loadMoreError: pageError ? message : null,
+                ),
       );
-      if (state.activeFeedKey == feedKey &&
-          !_usesUnifiedBrowse(mode, source)) {
-        final health = Map<UnifiedSourceKind, UnifiedSourceHealth>.from(
-          state.sourceHealth,
-        )..[UnifiedSourceKind.asmrOne] = UnifiedSourceHealth.broken;
-        state = state.copyWith(sourceHealth: health);
-      }
     } finally {
       requestGate.complete(requestToken);
     }
@@ -506,7 +629,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
   Future<void> refresh({bool resetPage = false}) async {
     await loadWorks(
-      targetPage: resetPage ? 1 : state.currentPage,
+      refresh: true,
+      useHentaiReader: false,
+      targetPage: resetPage ? 1 : state.failedPage ?? (state.displayMode == DisplayMode.all ? 1 : state.currentPage),
       supersede: true,
     );
   }
@@ -521,9 +646,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
   }
 
   Future<void> goToPage(int page) async {
-    if (state.displayMode != DisplayMode.all || page < 1) return;
+    if (!state.canSortBrowse || page < 1) return;
     final maxPage = (state.totalCount / state.pageSize).ceil();
-    if (page > maxPage && maxPage > 0) return;
+    if (page > maxPage) return;
     await loadWorks(targetPage: page);
   }
 
@@ -592,12 +717,20 @@ class WorksNotifier extends StateNotifier<WorksState> {
   }
 
   void setSourceFilter(HomeSourceFilter source) {
+    _sourceChanged = true;
     if (state.sourceFilter == source) return;
     final displayMode = source.supportsCuratedModes
         ? state.displayMode
         : DisplayMode.all;
     state = state.copyWith(sourceFilter: source, displayMode: displayMode);
     unawaited(_sourcePreference.save(source));
+    _loadCurrentFeedIfNeeded();
+  }
+
+  void setAsmr18Category(Asmr18CatalogCategory category) {
+    if (state.asmr18Category == category) return;
+    state = state.copyWith(asmr18Category: category);
+    unawaited(_asmr18CategoryPreference.save(category));
     _loadCurrentFeedIfNeeded();
   }
 
@@ -623,23 +756,29 @@ class WorksNotifier extends StateNotifier<WorksState> {
       newPage = (currentPage * 2) - 1;
     }
     newPage = newPage.clamp(1, 9999);
-    state = state.copyWith(subtitleFilter: newFilterMode.value);
-    reapplyFilters();
+    _catalogGeneration++;
+    _requestGates.clear();
+    state = state.copyWith(subtitleFilter: newFilterMode.value, modeStates: const {});
     unawaited(loadWorks(targetPage: newPage, supersede: true));
   }
 
   void reapplyFilters() {
     final blockedItems = _ref.read(blockedItemsProvider);
     final updatedStates = state.modeStates.map((key, snapshot) {
+      final works = _filterWorks(snapshot.rawWorks, blockedItems);
       return MapEntry(
         key,
-        snapshot.copyWith(works: _filterWorks(snapshot.rawWorks, blockedItems)),
+        snapshot.copyWith(
+          works: works,
+          loadedPages: {snapshot.currentPage: works.map((work) => work.id).toSet()},
+        ),
       );
     });
     state = state.copyWith(modeStates: updatedStates);
   }
 
   List<Work> _filterWorks(List<Work> works, BlockedItemsState blockedItems) {
+    final filter = _ref.read(catalogFilterProvider);
     final localSubtitleIds = _ref.read(subtitleLibraryProvider);
     final subtitleFilteredWorks = filterWorksBySubtitleMode(
       works,
@@ -648,6 +787,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
     );
 
     return subtitleFilteredWorks.where((work) {
+      if (!filter.accepts(work)) return false;
       if (work.tags != null) {
         for (final tag in work.tags!) {
           if (blockedItems.tags.contains(tag.name)) return false;
@@ -665,10 +805,38 @@ class WorksNotifier extends StateNotifier<WorksState> {
     }).toList(growable: false);
   }
 
-  void resetCatalogForUserChange() {
+  void syncAudioExtensions(Set<String> enabledExtensionIds) {
+    final previousSource = state.sourceFilter;
+    final nextSource = previousSource.isAvailableIn(enabledExtensionIds)
+        ? previousSource
+        : HomeSourceFilter.all;
+    final asmrOneEnabled =
+        enabledExtensionIds.contains(HomeSourceFilter.asmrOne.extensionId);
+    final nextDisplayMode =
+        state.displayMode != DisplayMode.all && !asmrOneEnabled
+            ? DisplayMode.all
+            : (nextSource.supportsCuratedModes
+                ? state.displayMode
+                : DisplayMode.all);
+
     _catalogGeneration++;
     _requestGates.clear();
-    state = state.copyWith(modeStates: const {}, sourceHealth: const {});
+    state = state.copyWith(
+      sourceFilter: nextSource,
+      displayMode: nextDisplayMode,
+      modeStates: const {},
+    );
+
+    if (nextSource != previousSource) {
+      unawaited(_sourcePreference.save(nextSource));
+    }
+    unawaited(loadWorks(targetPage: 1, supersede: true));
+  }
+
+  void resetCatalog() {
+    _catalogGeneration++;
+    _requestGates.clear();
+    state = state.copyWith(modeStates: const {});
     unawaited(loadWorks(targetPage: 1, supersede: true));
   }
 }
@@ -686,6 +854,8 @@ final worksProvider = StateNotifierProvider<WorksNotifier, WorksState>((ref) {
     initialSortDirection: defaultSort.direction,
   );
 
+  ref.listen(catalogFilterProvider, (_, next) => notifier.resetCatalog());
+
   ref.listen(pageSizeProvider, (previous, next) {
     if (previous != next) notifier.updatePageSize(next);
   });
@@ -702,7 +872,24 @@ final worksProvider = StateNotifierProvider<WorksNotifier, WorksState>((ref) {
     final nextUser = next;
     if (prevUser?.name != nextUser?.name || prevUser?.host != nextUser?.host) {
       _log.captureOutput('[WorksProvider] User changed, resetting works cache');
-      notifier.resetCatalogForUserChange();
+      notifier.resetCatalog();
+    }
+  });
+
+  ref.listen(audioExtensionRegistryProvider, (previous, next) {
+    final previousIds = previous?.extensions
+            .map((extension) => extension.manifest.id)
+            .toSet() ??
+        const <String>{};
+    final nextIds =
+        next.extensions.map((extension) => extension.manifest.id).toSet();
+    final unchanged = previousIds.length == nextIds.length &&
+        previousIds.containsAll(nextIds);
+    if (!unchanged) {
+      _log.captureOutput(
+        '[WorksProvider] Audio extensions changed, resetting source catalog',
+      );
+      notifier.syncAudioExtensions(nextIds);
     }
   });
 

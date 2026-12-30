@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show Locale;
@@ -7,7 +8,11 @@ import 'package:path/path.dart' as path;
 
 import '../models/lyric.dart';
 import '../models/audio_track.dart';
+import '../models/ai_job_identity.dart';
 import '../services/cache_service.dart';
+import '../services/asr_subtitle_fallback_service.dart';
+import '../services/online_asr_service.dart';
+import '../services/kikoflu_feature_settings.dart';
 import '../services/download_service.dart';
 import '../services/local_work_metadata_service.dart';
 import '../services/offline_local_file_scanner.dart';
@@ -16,10 +21,19 @@ import '../services/subtitle_database.dart';
 import '../services/log_service.dart';
 import '../utils/encoding_utils.dart';
 import '../services/translation_service.dart';
+import '../services/contextual_subtitle_translation_service.dart';
+import '../services/translation_glossary_service.dart';
+import '../services/subtitle_translation_cache.dart';
+import '../services/subtitle_translation_planner.dart';
+import '../services/subtitle_language_settings.dart';
 import '../services/storage_service.dart';
+import '../services/source_subtitle_service.dart';
 import 'auth_provider.dart';
 import 'audio_provider.dart';
 import 'settings_provider.dart';
+import 'translation_quality_provider.dart';
+import 'subtitle_display_mode_provider.dart';
+import '../subtitles/subtitle_controller.dart';
 
 final _log = LogService.instance;
 
@@ -36,6 +50,9 @@ class LyricState {
   final int translatedCount;
   final int translationTotal;
   final String? translatedSubtitlePath;
+  final bool isGeneratingSubtitle;
+  final String? subtitleGenerationStatus;
+  final bool subtitleGeneratedByAsr;
 
   LyricState({
     this.lyrics = const [],
@@ -49,6 +66,9 @@ class LyricState {
     this.translatedCount = 0,
     this.translationTotal = 0,
     this.translatedSubtitlePath,
+    this.isGeneratingSubtitle = false,
+    this.subtitleGenerationStatus,
+    this.subtitleGeneratedByAsr = false,
   });
 
   LyricState copyWith({
@@ -63,6 +83,9 @@ class LyricState {
     int? translatedCount,
     int? translationTotal,
     String? translatedSubtitlePath,
+    bool? isGeneratingSubtitle,
+    String? subtitleGenerationStatus,
+    bool? subtitleGeneratedByAsr,
   }) {
     return LyricState(
       lyrics: lyrics ?? this.lyrics,
@@ -77,6 +100,12 @@ class LyricState {
       translationTotal: translationTotal ?? this.translationTotal,
       translatedSubtitlePath:
           translatedSubtitlePath ?? this.translatedSubtitlePath,
+      isGeneratingSubtitle:
+          isGeneratingSubtitle ?? this.isGeneratingSubtitle,
+      subtitleGenerationStatus:
+          subtitleGenerationStatus ?? this.subtitleGenerationStatus,
+      subtitleGeneratedByAsr:
+          subtitleGeneratedByAsr ?? this.subtitleGeneratedByAsr,
     );
   }
 
@@ -183,14 +212,25 @@ class LyricController extends StateNotifier<LyricState> {
     return mounted && requestId == _translationRequestId;
   }
 
-  bool _isSameTrack(AudioTrack? a, AudioTrack? b) {
-    if (a == null || b == null) return identical(a, b);
-    return a.id == b.id &&
-        a.url == b.url &&
-        a.title == b.title &&
-        a.workId == b.workId &&
-        a.hash == b.hash &&
-        a.sourcePath == b.sourcePath;
+  TrackIdentity? _trackIdentity(AudioTrack? track) =>
+      track == null ? null : TrackIdentity.fromTrack(track);
+
+  bool _isSameTrack(AudioTrack? a, AudioTrack? b) =>
+      _trackIdentity(a) == _trackIdentity(b);
+
+  bool _isCurrentGeneration(
+    GenerationId? generation,
+    int requestId,
+    AudioTrack? originalTrack,
+  ) {
+    if (!_isCurrentTranslationRequest(requestId)) return false;
+    if (generation == null) {
+      return _isSameTrack(originalTrack, ref.read(currentTrackProvider).value);
+    }
+    final activeTrack = ref.read(currentTrackProvider).value;
+    return activeTrack != null &&
+        generation.requestId == requestId &&
+        generation.track == TrackIdentity.fromTrack(activeTrack);
   }
 
   // 根据音频轨道查找并加载字幕
@@ -223,6 +263,35 @@ class LyricController extends StateNotifier<LyricState> {
         }
       }
 
+      // Source-provided subtitles come before generic source-file matching
+      // and ASR, while an explicit "library highest" preference still wins.
+      try {
+        final sourceSubtitle = await SourceSubtitleService.instance.load(track);
+        if (!_isCurrentLoadRequest(requestId)) return;
+        if (sourceSubtitle != null && sourceSubtitle.lyrics.isNotEmpty) {
+          _log.captureOutput(
+            '[Lyric] 从 source 加载字幕: ${sourceSubtitle.sourceUri}',
+          );
+          _setStateForLoadRequest(
+            requestId,
+            LyricState(
+              lyrics: sourceSubtitle.lyrics,
+              isLoading: false,
+              lyricUrl: sourceSubtitle.sourceUri,
+              timelineOffset: Duration.zero,
+              subtitleGeneratedByAsr: false,
+            ),
+          );
+          await _restoreDownloadedTranslationForCurrentTrack(requestId);
+          return;
+        }
+      } catch (error) {
+        _log.captureOutput(
+          '[Lyric] Source subtitle gagal; lanjut fallback: $error',
+        );
+        if (!_isCurrentLoadRequest(requestId)) return;
+      }
+
       // 从完整文件树查找字幕文件
       final lyricFile = _findLyricFile(track, allFiles);
 
@@ -240,6 +309,12 @@ class LyricController extends StateNotifier<LyricState> {
         }
 
         _log.captureOutput('[Lyric] 未找到匹配字幕: track="${track.title}"');
+        final handledByAsr = await _tryAutomaticAsrFallback(
+          track,
+          requestId,
+        );
+        if (handledByAsr) return;
+
         _setStateForLoadRequest(
           requestId,
           LyricState(lyrics: [], isLoading: false),
@@ -265,6 +340,15 @@ class LyricController extends StateNotifier<LyricState> {
       final workId = track.workId;
 
       if (hash == null || host.isEmpty || workId == null) {
+        _log.captureOutput(
+          '[Lyric] Subtitle source metadata incomplete; mencoba ASR terakhir.',
+        );
+        final handledByAsr = await _tryAutomaticAsrFallback(
+          track,
+          requestId,
+        );
+        if (handledByAsr) return;
+
         _setStateForLoadRequest(
           requestId,
           LyricState(lyrics: [], isLoading: false),
@@ -321,15 +405,9 @@ class LyricController extends StateNotifier<LyricState> {
           );
           if (!_isCurrentLoadRequest(requestId)) return;
         } else {
-          _setStateForLoadRequest(
-            requestId,
-            LyricState(
-              lyrics: [],
-              isLoading: false,
-              error: 'HTTP ${response.statusCode}',
-            ),
+          throw StateError(
+            'Subtitle source HTTP ${response.statusCode}',
           );
-          return;
         }
       }
 
@@ -344,8 +422,17 @@ class LyricController extends StateNotifier<LyricState> {
           lyricUrl: lyricUrl,
         ),
       );
+      await _restoreDownloadedTranslationForCurrentTrack(requestId);
     } catch (e) {
       _log.captureOutput('[Lyric] 加载失败: $e');
+      if (!_isCurrentLoadRequest(requestId)) return;
+
+      final handledByAsr = await _tryAutomaticAsrFallback(
+        track,
+        requestId,
+      );
+      if (handledByAsr) return;
+
       _setStateForLoadRequest(
         requestId,
         LyricState(
@@ -354,6 +441,339 @@ class LyricController extends StateNotifier<LyricState> {
           error: '加载字幕失败: $e',
         ),
       );
+    }
+  }
+
+  Future<void> _resumePlaybackWhenFirstTranslationIsReady({
+    required int requestId,
+    required bool shouldResume,
+  }) async {
+    if (!shouldResume) return;
+
+    const timeout = Duration(seconds: 20);
+    const pollInterval = Duration(milliseconds: 80);
+    final startedAt = DateTime.now();
+
+    while (_isCurrentLoadRequest(requestId)) {
+      if (state.translatedCount > 0 || !state.isTranslating) {
+        break;
+      }
+      if (DateTime.now().difference(startedAt) >= timeout) {
+        break;
+      }
+      await Future<void>.delayed(pollInterval);
+    }
+
+    if (!_isCurrentLoadRequest(requestId)) return;
+    state = state.copyWith(
+      subtitleGenerationStatus: state.translatedCount > 0
+          ? 'Subtitle terjemahan awal siap. Melanjutkan playback…'
+          : 'Subtitle sumber siap. Melanjutkan playback…',
+    );
+    await ref.read(audioPlayerControllerProvider.notifier).play();
+  }
+
+  Future<bool> _tryAutomaticAsrFallback(
+    AudioTrack track,
+    int requestId,
+  ) async {
+    final settings = KikoFluFeatureSettings.instance;
+    if (!settings.autoAsrTranslateFallback) {
+      return false;
+    }
+
+    final wasPlaying = ref.read(isPlayingProvider);
+    if (wasPlaying) {
+      await ref.read(audioPlayerControllerProvider.notifier).pause();
+      if (!_isCurrentLoadRequest(requestId)) return true;
+    }
+
+    _setStateForLoadRequest(
+      requestId,
+      LyricState(
+        lyrics: const [],
+        isLoading: false,
+        isGeneratingSubtitle: true,
+        subtitleGenerationStatus: wasPlaying
+            ? 'Playback dijeda sementara untuk menyiapkan subtitle…'
+            : 'Menyiapkan mesin subtitle…',
+        subtitleGeneratedByAsr: true,
+      ),
+    );
+
+    bool cancelled() => !_isCurrentLoadRequest(requestId);
+    var resumedFromPartialSubtitle = false;
+    var progressiveTranslationUsed = false;
+    var progressiveTranslatedCount = 0;
+    var progressiveSourceCount = 0;
+    final progressiveTranslatedLyrics = <LyricLine>[];
+    final progressiveTranslationService = TranslationService();
+    final progressiveShouldTranslate =
+        await progressiveTranslationService.isFreeOnlineSelected();
+    final progressivePair =
+        progressiveTranslationService.freeOnlineLanguagePair(
+      sourceLanguage: SubtitleLanguageSettings.instance.sourceLanguage,
+    );
+
+    try {
+      final result = await AsrSubtitleFallbackService.instance.generate(
+        track: track,
+        isCancelled: cancelled,
+        onStatus: (status) {
+          if (!_isCurrentLoadRequest(requestId)) return;
+          state = state.copyWith(
+            isGeneratingSubtitle: true,
+            subtitleGenerationStatus: status,
+            subtitleGeneratedByAsr: true,
+          );
+        },
+        onPartialLyrics: (partialLyrics, isComplete) async {
+          if (!_isCurrentLoadRequest(requestId) || partialLyrics.isEmpty) {
+            return;
+          }
+
+          state = state.copyWith(
+            lyrics: partialLyrics,
+            isGeneratingSubtitle: !isComplete,
+            subtitleGenerationStatus: progressiveShouldTranslate
+                ? 'Subtitle awal siap; menerjemahkan potongan terbaru…'
+                : (isComplete
+                    ? 'Subtitle sumber selesai dibuat.'
+                    : 'Subtitle awal siap; sisa audio diproses di belakang…'),
+            subtitleGeneratedByAsr: true,
+          );
+
+          if (!progressiveShouldTranslate) {
+            if (wasPlaying && !resumedFromPartialSubtitle) {
+              resumedFromPartialSubtitle = true;
+              await ref.read(audioPlayerControllerProvider.notifier).play();
+            }
+            progressiveSourceCount = partialLyrics.length;
+            return;
+          }
+
+          while (progressiveTranslatedLyrics.length < partialLyrics.length) {
+            progressiveTranslatedLyrics.add(
+              partialLyrics[progressiveTranslatedLyrics.length],
+            );
+          }
+
+          final newIndexes = <int>[];
+          final newTexts = <String>[];
+          for (var i = progressiveSourceCount; i < partialLyrics.length; i++) {
+            final text = partialLyrics[i].text;
+            if (text.isEmpty || text == '♪ - ♪') continue;
+            newIndexes.add(i);
+            newTexts.add(text);
+          }
+          progressiveSourceCount = partialLyrics.length;
+
+          if (newTexts.isNotEmpty) {
+            progressiveTranslationUsed = true;
+            state = state.copyWith(
+              isTranslating: true,
+              translationTotal:
+                  progressiveTranslatedCount + newTexts.length,
+            );
+
+            await progressiveTranslationService.translateBatch(
+              newTexts,
+              sourceLang: progressivePair.$1,
+              onItemTranslated: (
+                itemIndex,
+                translatedText,
+                completed,
+                total,
+              ) {
+                if (!_isCurrentLoadRequest(requestId)) return;
+                final lyricIndex = newIndexes[itemIndex];
+                progressiveTranslatedLyrics[lyricIndex] =
+                    partialLyrics[lyricIndex].copyWith(text: translatedText);
+                progressiveTranslatedCount++;
+                unawaited(
+                  ref
+                      .read(subtitleDisplayModeProvider.notifier)
+                      .setMode(SubtitleDisplayMode.translated),
+                );
+                state = state.copyWith(
+                  lyrics: partialLyrics,
+                  translatedLyrics:
+                      List<LyricLine>.unmodifiable(progressiveTranslatedLyrics),
+                  showTranslated: true,
+                  isTranslating: true,
+                  translatedCount: progressiveTranslatedCount,
+                  translationTotal: progressiveTranslatedCount +
+                      (newTexts.length - completed),
+                  subtitleGenerationStatus:
+                      'Terjemahan awal siap; sisa audio diproses di belakang…',
+                );
+              },
+            );
+
+            if (!_isCurrentLoadRequest(requestId)) return;
+            state = state.copyWith(
+              isTranslating: false,
+              translatedLyrics:
+                  List<LyricLine>.unmodifiable(progressiveTranslatedLyrics),
+              showTranslated: true,
+              translatedCount: progressiveTranslatedCount,
+              translationTotal: progressiveTranslatedCount,
+              subtitleGenerationStatus: isComplete
+                  ? 'Subtitle dan terjemahan selesai dibuat.'
+                  : 'Terjemahan awal siap; sisa audio diproses di belakang…',
+            );
+          }
+
+          if (wasPlaying && !resumedFromPartialSubtitle) {
+            resumedFromPartialSubtitle = true;
+            await ref.read(audioPlayerControllerProvider.notifier).play();
+          }
+        },
+      );
+
+      if (!_isCurrentLoadRequest(requestId)) return true;
+
+      if (result == null || result.lyrics.isEmpty) {
+        _setStateForLoadRequest(
+          requestId,
+          LyricState(
+            lyrics: const [],
+            isLoading: false,
+            subtitleGenerationStatus:
+                'ASR tidak menghasilkan subtitle bertimestamp.',
+            subtitleGeneratedByAsr: true,
+          ),
+        );
+        if (wasPlaying) {
+          await ref.read(audioPlayerControllerProvider.notifier).play();
+        }
+        return true;
+      }
+
+      if (progressiveTranslationUsed) {
+        state = state.copyWith(
+          lyrics: result.lyrics,
+          isLoading: false,
+          lyricUrl: 'asr://${result.serviceName}',
+          isGeneratingSubtitle: false,
+          isTranslating: false,
+          subtitleGenerationStatus:
+              'Subtitle dan terjemahan selesai dibuat.',
+          subtitleGeneratedByAsr: true,
+        );
+      } else {
+        _setStateForLoadRequest(
+          requestId,
+          LyricState(
+            lyrics: result.lyrics,
+            isLoading: false,
+            lyricUrl: 'asr://${result.serviceName}',
+            subtitleGenerationStatus: result.fromCache
+                ? 'Subtitle sumber dimuat dari hasil ASR tersimpan.'
+                : 'Subtitle sumber dibuat oleh mesin ASR.',
+            subtitleGeneratedByAsr: true,
+          ),
+        );
+      }
+
+      final restoredOffline =
+          await _restoreDownloadedTranslationForCurrentTrack(requestId);
+      if (!_isCurrentLoadRequest(requestId)) return true;
+      if (restoredOffline) {
+        if (wasPlaying) {
+          await ref.read(audioPlayerControllerProvider.notifier).play();
+        }
+        return true;
+      }
+
+      if (progressiveTranslationUsed &&
+          progressiveTranslatedLyrics.length == result.lyrics.length) {
+        state = state.copyWith(
+          isTranslating: false,
+          translatedCount: progressiveTranslatedCount,
+          translationTotal: progressiveTranslatedCount,
+          subtitleGenerationStatus:
+              'Subtitle dan terjemahan selesai dibuat.',
+        );
+        return true;
+      }
+
+      final translationService = TranslationService();
+      final shouldTranslate = await translationService.isFreeOnlineSelected();
+      if (!_isCurrentLoadRequest(requestId)) return true;
+
+      if (shouldTranslate) {
+        state = state.copyWith(
+          subtitleGenerationStatus:
+              'Menerjemahkan bagian subtitle terdekat dengan playback…',
+        );
+        unawaited(
+          translateAndSaveCurrentLyrics().catchError((error) {
+            _log.captureOutput(
+              '[Lyric] Terjemahan otomatis setelah ASR gagal: $error',
+            );
+            return null;
+          }),
+        );
+        unawaited(
+          _resumePlaybackWhenFirstTranslationIsReady(
+            requestId: requestId,
+            shouldResume: wasPlaying && !resumedFromPartialSubtitle,
+          ),
+        );
+      } else if (wasPlaying && !resumedFromPartialSubtitle) {
+        await ref.read(audioPlayerControllerProvider.notifier).play();
+      }
+      return true;
+    } on AsrLocalModelNotInstalledException catch (error) {
+      if (!_isCurrentLoadRequest(requestId)) return true;
+      if (wasPlaying) {
+        await ref.read(audioPlayerControllerProvider.notifier).play();
+      }
+      _setStateForLoadRequest(
+        requestId,
+        LyricState(
+          lyrics: const [],
+          isLoading: false,
+          subtitleGenerationStatus:
+              'Model Whisper ${error.modelName} belum diunduh. Buka Fitur AI untuk mengunduh model.',
+          subtitleGeneratedByAsr: true,
+        ),
+      );
+      return true;
+    } on OnlineAsrNotConfiguredException {
+      if (!_isCurrentLoadRequest(requestId)) return true;
+      if (wasPlaying) {
+        await ref.read(audioPlayerControllerProvider.notifier).play();
+      }
+      _setStateForLoadRequest(
+        requestId,
+        LyricState(
+          lyrics: const [],
+          isLoading: false,
+          subtitleGenerationStatus:
+              'ASR belum tersedia. Unduh model di Fitur AI atau konfigurasi ASR online.',
+          subtitleGeneratedByAsr: true,
+        ),
+      );
+      return true;
+    } catch (error) {
+      _log.captureOutput('[Lyric] ASR fallback gagal: $error');
+      if (!_isCurrentLoadRequest(requestId)) return true;
+      if (wasPlaying) {
+        await ref.read(audioPlayerControllerProvider.notifier).play();
+      }
+      _setStateForLoadRequest(
+        requestId,
+        LyricState(
+          lyrics: const [],
+          isLoading: false,
+          subtitleGenerationStatus:
+              'Gagal membuat subtitle melalui ASR.',
+          subtitleGeneratedByAsr: true,
+        ),
+      );
+      return true;
     }
   }
 
@@ -550,6 +970,54 @@ class LyricController extends StateNotifier<LyricState> {
     return bestMatchFile;
   }
 
+  Future<bool> _restoreDownloadedTranslationForCurrentTrack(
+    int requestId,
+  ) async {
+    if (!_isCurrentLoadRequest(requestId) || state.lyrics.isEmpty) {
+      return false;
+    }
+
+    final currentTrack = ref.read(currentTrackProvider).value;
+    if (currentTrack == null) return false;
+
+    final identity = TrackIdentity.fromTrack(currentTrack);
+    final sourceLyrics = List<LyricLine>.from(state.lyrics);
+    final languageSettings = SubtitleLanguageSettings.instance;
+    final downloaded =
+        await SubtitleTranslationCache.instance.loadDownloadedForTrack(
+      track: identity,
+      sourceLyrics: sourceLyrics,
+      sourceLanguage: languageSettings.sourceLanguage,
+      targetLanguage: languageSettings.targetLanguage,
+    );
+
+    if (!_isCurrentLoadRequest(requestId)) return false;
+    final activeTrack = ref.read(currentTrackProvider).value;
+    if (activeTrack == null || TrackIdentity.fromTrack(activeTrack) != identity) {
+      return false;
+    }
+    if (downloaded == null) return false;
+
+    final mode = ref.read(subtitleDisplayModeProvider);
+    final translatableCount = sourceLyrics
+        .where((line) => line.text.isNotEmpty && line.text != '♪ - ♪')
+        .length;
+
+    state = state.copyWith(
+      translatedLyrics: downloaded.lyrics,
+      translatedSubtitlePath: downloaded.path,
+      translatedCount: translatableCount,
+      translationTotal: translatableCount,
+      showTranslated:
+          mode == SubtitleDisplayMode.translated ||
+          mode == SubtitleDisplayMode.bilingual,
+    );
+    _log.captureOutput(
+      '[Lyric] Terjemahan offline dimuat untuk track="${currentTrack.title}".',
+    );
+    return true;
+  }
+
   // 清空字幕
   void clearLyrics() {
     _beginLoadRequest();
@@ -566,23 +1034,48 @@ class LyricController extends StateNotifier<LyricState> {
     state = state.copyWith(timelineOffset: Duration.zero);
   }
 
-  /// 切换歌词翻译（已有翻译时在原文/翻译间切换）。
+  Future<void> setSubtitleDisplayMode(SubtitleDisplayMode mode) async {
+    await ref.read(subtitleDisplayModeProvider.notifier).setMode(mode);
+    if (!mounted) return;
+    state = state.copyWith(
+      showTranslated:
+          mode == SubtitleDisplayMode.translated ||
+          mode == SubtitleDisplayMode.bilingual,
+    );
+  }
+
+  /// Cycle original -> translated -> bilingual once a translation exists.
   Future<void> toggleTranslation() async {
     if (state.lyrics.isEmpty || state.isTranslating) return;
 
     if (state.isTranslated) {
-      state = state.copyWith(showTranslated: !state.showTranslated);
+      final mode = await ref
+          .read(subtitleDisplayModeProvider.notifier)
+          .cycleTranslatedModes();
+      if (!mounted) return;
+      state = state.copyWith(
+        showTranslated:
+            mode == SubtitleDisplayMode.translated ||
+            mode == SubtitleDisplayMode.bilingual,
+      );
       return;
     }
 
     await translateAndSaveCurrentLyrics();
   }
 
-  /// 翻译当前播放字幕，完成后立即显示翻译，并按偏好设置保存到字幕库。
+  /// Translate the active subtitle without ever blocking playback.
+  ///
+  /// Free Online uses a durable document cache outside the subtitle library.
+  /// Source + target language are part of the cache identity.
   Future<String?> translateAndSaveCurrentLyrics() async {
     if (state.lyrics.isEmpty || state.isTranslating) return null;
 
     if (state.isTranslated) {
+      await ref
+          .read(subtitleDisplayModeProvider.notifier)
+          .setMode(SubtitleDisplayMode.translated);
+      if (!mounted) return state.translatedSubtitlePath;
       state = state.copyWith(showTranslated: true);
       return state.translatedSubtitlePath;
     }
@@ -591,6 +1084,12 @@ class LyricController extends StateNotifier<LyricState> {
     final sourceLyrics = List<LyricLine>.from(state.lyrics);
     final sourceOffset = state.timelineOffset;
     final currentTrack = ref.read(currentTrackProvider).value;
+    final generation = currentTrack == null
+        ? null
+        : GenerationId(
+            track: TrackIdentity.fromTrack(currentTrack),
+            requestId: requestId,
+          );
 
     state = state.copyWith(
       isTranslating: true,
@@ -600,11 +1099,28 @@ class LyricController extends StateNotifier<LyricState> {
 
     try {
       final translationService = TranslationService();
+      final isFreeOnline = await translationService.isFreeOnlineSelected();
+      final freeOnlineIdentity =
+          isFreeOnline ? await translationService.freeOnlineEngineIdentity() : null;
+      final selectedPair = translationService.freeOnlineLanguagePair(
+        sourceLanguage: SubtitleLanguageSettings.instance.sourceLanguage,
+      );
+      final translationQuality = ref.read(translationQualityProvider);
+      final glossary =
+          isFreeOnline ? await TranslationGlossaryService.instance.load() : null;
+      final translationStrategy = isFreeOnline
+          ? (translationQuality.contextEnabled
+              ? 'free-online-context-v1'
+              : 'free-online-segment-v1')
+          : 'legacy-provider-v1';
+      if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+        return null;
+      }
 
-      // 收集需要翻译的文本（跳过空行和音符占位）
+      // Collect translatable subtitle segments while preserving a stable
+      // mapping back to the original timed lines.
       final textsToTranslate = <String>[];
       final indexMap = <int>[];
-
       for (int i = 0; i < sourceLyrics.length; i++) {
         final text = sourceLyrics[i].text;
         if (text.isNotEmpty && text != '♪ - ♪') {
@@ -620,74 +1136,202 @@ class LyricController extends StateNotifier<LyricState> {
         return null;
       }
 
-      // 将歌词行用换行符拼接后复用文本浏览的分块翻译机制。
-      const separator = '\n';
-      final joinedText = textsToTranslate.join(separator);
-      final translatedText = await translationService.translateLongText(
-        joinedText,
-        onProgress: (current, total) {
-          if (_isCurrentTranslationRequest(requestId)) {
-            state = state.copyWith(
-              translatedCount: current,
-              translationTotal: total,
-            );
+      state = state.copyWith(translationTotal: textsToTranslate.length);
+
+      // A complete Free Online document cache avoids repeated network requests.
+      // Its key includes source content and engine version, so changed Japanese
+      // subtitles cannot reuse stale Indonesian output.
+      if (isFreeOnline && currentTrack != null && freeOnlineIdentity != null) {
+        final cached = await SubtitleTranslationCache.instance.load(
+          track: TrackIdentity.fromTrack(currentTrack),
+          sourceLyrics: sourceLyrics,
+          engineId: freeOnlineIdentity.$1,
+          engineVersion: freeOnlineIdentity.$2,
+          sourceLanguage: selectedPair.$1,
+          targetLanguage: selectedPair.$2,
+          glossaryVersion: glossary?.version ??
+              SubtitleTranslationCache.defaultGlossaryVersion,
+          translationStrategy: translationStrategy,
+        );
+        if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+          return null;
+        }
+        if (cached != null) {
+          final cachedPath = await SubtitleTranslationCache.instance.pathFor(
+            track: TrackIdentity.fromTrack(currentTrack),
+            sourceLyrics: sourceLyrics,
+            engineId: freeOnlineIdentity.$1,
+            engineVersion: freeOnlineIdentity.$2,
+            sourceLanguage: selectedPair.$1,
+            targetLanguage: selectedPair.$2,
+            glossaryVersion: glossary?.version ??
+                SubtitleTranslationCache.defaultGlossaryVersion,
+            translationStrategy: translationStrategy,
+          );
+          await ref
+              .read(subtitleDisplayModeProvider.notifier)
+              .setMode(SubtitleDisplayMode.translated);
+          if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+            return null;
           }
-        },
-      );
-      if (!_isCurrentTranslationRequest(requestId)) return null;
-
-      final latestTrack = ref.read(currentTrackProvider).value;
-      if (!_isSameTrack(currentTrack, latestTrack)) {
-        if (_isCurrentTranslationRequest(requestId)) {
-          state = state.copyWith(isTranslating: false);
-        }
-        return null;
-      }
-
-      // 将翻译结果按换行符拆回逐行，映射回原歌词
-      final translatedTexts = translatedText.split(separator);
-      if (translatedTexts.length > textsToTranslate.length) {
-        final overflow = translatedTexts.skip(textsToTranslate.length - 1);
-        translatedTexts
-          ..removeRange(textsToTranslate.length - 1, translatedTexts.length)
-          ..add(overflow.join(' '));
-      } else if (translatedTexts.length < textsToTranslate.length) {
-        for (var i = translatedTexts.length; i < textsToTranslate.length; i++) {
-          translatedTexts.add(textsToTranslate[i]);
+          state = state.copyWith(
+            translatedLyrics: cached,
+            showTranslated: true,
+            isTranslating: false,
+            translatedCount: textsToTranslate.length,
+            translationTotal: textsToTranslate.length,
+            translatedSubtitlePath: cachedPath,
+          );
+          return state.translatedSubtitlePath;
         }
       }
 
-      // 构建翻译后的歌词列表（保留原时间戳）
+      final progressive = List<LyricLine>.from(sourceLyrics);
       final translated = List<LyricLine>.from(sourceLyrics);
-      for (int i = 0; i < indexMap.length; i++) {
-        final idx = indexMap[i];
-        translated[idx] = sourceLyrics[idx].copyWith(text: translatedTexts[i]);
+      var switchedToTranslatedMode = false;
+
+      void publishProgress(
+        int lyricIndex,
+        String translatedText,
+        int completed,
+        int total,
+      ) {
+        if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+          return;
+        }
+        progressive[lyricIndex] =
+            sourceLyrics[lyricIndex].copyWith(text: translatedText);
+        translated[lyricIndex] = progressive[lyricIndex];
+
+        if (!switchedToTranslatedMode) {
+          switchedToTranslatedMode = true;
+          unawaited(
+            ref
+                .read(subtitleDisplayModeProvider.notifier)
+                .setMode(SubtitleDisplayMode.translated),
+          );
+        }
+
+        state = state.copyWith(
+          translatedLyrics: List<LyricLine>.unmodifiable(progressive),
+          showTranslated: true,
+          isTranslating: true,
+          translatedCount: completed,
+          translationTotal: total,
+        );
       }
 
-      final shouldAutoSave = await ref
-          .read(autoSaveTranslatedLyricsProvider.notifier)
-          .resolvedEnabled();
-      if (!_isCurrentTranslationRequest(requestId) ||
-          !_isSameTrack(currentTrack, ref.read(currentTrackProvider).value)) {
+      if (isFreeOnline && glossary != null) {
+        final subtitleTranslator = ContextualSubtitleTranslationService();
+        final allSourceTexts =
+            sourceLyrics.map((line) => line.text).toList(growable: false);
+        final pending = indexMap.toSet();
+        var completed = 0;
+
+        const maxConcurrentTranslations = 3;
+        while (pending.isNotEmpty) {
+          if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+            return null;
+          }
+
+          final batch = <int>[];
+          while (batch.length < maxConcurrentTranslations &&
+              pending.isNotEmpty) {
+            final rawPlaybackPosition =
+                ref.read(positionProvider).value ?? Duration.zero;
+            final effectivePlaybackPosition =
+                rawPlaybackPosition - sourceOffset;
+            final lyricIndex = translationQuality.playbackPriorityEnabled
+                ? SubtitleTranslationPlanner.pickNextIndex(
+                    pending: pending,
+                    lyrics: sourceLyrics,
+                    playbackPosition: effectivePlaybackPosition,
+                  )
+                : pending.first;
+            pending.remove(lyricIndex);
+            batch.add(lyricIndex);
+          }
+
+          await Future.wait(
+            batch.map((lyricIndex) async {
+              final translatedText =
+                  await subtitleTranslator.translateSegment(
+                sourceLines: allSourceTexts,
+                index: lyricIndex,
+                glossary: glossary,
+                sourceLanguage: selectedPair.$1,
+                targetLanguage: selectedPair.$2,
+                contextEnabled: translationQuality.contextEnabled,
+              );
+              if (!_isCurrentGeneration(
+                generation,
+                requestId,
+                currentTrack,
+              )) {
+                return;
+              }
+
+              completed++;
+              publishProgress(
+                lyricIndex,
+                translatedText,
+                completed,
+                textsToTranslate.length,
+              );
+            }),
+          );
+        }
+      } else {
+        await translationService.translateBatch(
+          textsToTranslate,
+          sourceLang: selectedPair.$1,
+          onItemTranslated: (itemIndex, translatedText, completed, total) {
+            final lyricIndex = indexMap[itemIndex];
+            publishProgress(
+              lyricIndex,
+              translatedText,
+              completed,
+              total,
+            );
+          },
+        );
+      }
+
+      if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
         return null;
       }
 
-      final savedPath = shouldAutoSave
-          ? await _saveTranslatedLyricsToLibrary(
-              translated,
-              requestId: requestId,
-              currentTrack: currentTrack,
-              timelineOffset: sourceOffset,
-            )
-          : null;
-      if (!_isCurrentTranslationRequest(requestId)) return null;
+      String? savedPath;
+      if (!isFreeOnline) {
+        final shouldAutoSave = await ref
+            .read(autoSaveTranslatedLyricsProvider.notifier)
+            .resolvedEnabled();
+        if (shouldAutoSave) {
+          savedPath = await _saveTranslatedLyricsToLibrary(
+            translated,
+            requestId: requestId,
+            currentTrack: currentTrack,
+            timelineOffset: sourceOffset,
+          );
+        }
+      }
+      if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+        return null;
+      }
+
+      await ref
+          .read(subtitleDisplayModeProvider.notifier)
+          .setMode(SubtitleDisplayMode.translated);
+      if (!_isCurrentGeneration(generation, requestId, currentTrack)) {
+        return null;
+      }
 
       state = state.copyWith(
         translatedLyrics: translated,
         showTranslated: true,
         isTranslating: false,
-        translatedCount: state.translationTotal,
-        translationTotal: state.translationTotal,
+        translatedCount: textsToTranslate.length,
+        translationTotal: textsToTranslate.length,
         translatedSubtitlePath: savedPath,
       );
       return savedPath;
@@ -698,6 +1342,62 @@ class LyricController extends StateNotifier<LyricState> {
       }
       rethrow;
     }
+  }
+
+  /// Persist the current Free Online translation only when the user asks for it.
+  /// The saved document is then reusable without network access.
+  Future<String?> downloadCurrentTranslationForOffline() async {
+    final translated = state.translatedLyrics;
+    final currentTrack = ref.read(currentTrackProvider).value;
+    if (translated == null ||
+        translated.isEmpty ||
+        state.lyrics.isEmpty ||
+        state.isTranslating ||
+        currentTrack == null) {
+      return null;
+    }
+
+    if (state.translatedSubtitlePath != null) {
+      return state.translatedSubtitlePath;
+    }
+
+    final translationService = TranslationService();
+    if (!await translationService.isFreeOnlineSelected()) {
+      return state.translatedSubtitlePath;
+    }
+
+    final identity = await translationService.freeOnlineEngineIdentity();
+    final selectedPair = translationService.freeOnlineLanguagePair(
+      sourceLanguage: SubtitleLanguageSettings.instance.sourceLanguage,
+    );
+    final quality = ref.read(translationQualityProvider);
+    final glossary = await TranslationGlossaryService.instance.load();
+    if (!_isSameTrack(currentTrack, ref.read(currentTrackProvider).value)) {
+      return null;
+    }
+
+    final strategy = quality.contextEnabled
+        ? 'free-online-context-v1'
+        : 'free-online-segment-v1';
+    final savedPath = await SubtitleTranslationCache.instance.save(
+      track: TrackIdentity.fromTrack(currentTrack),
+      sourceLyrics: List<LyricLine>.from(state.lyrics),
+      translatedLyrics: List<LyricLine>.from(translated),
+      engineId: identity.$1,
+      engineVersion: identity.$2,
+      sourceLanguage: selectedPair.$1,
+      targetLanguage: selectedPair.$2,
+      glossaryVersion: glossary.version,
+      translationStrategy: strategy,
+      offlineDownload: true,
+    );
+
+    if (savedPath != null &&
+        mounted &&
+        _isSameTrack(currentTrack, ref.read(currentTrackProvider).value)) {
+      state = state.copyWith(translatedSubtitlePath: savedPath);
+    }
+    return savedPath;
   }
 
   Future<String?> _saveTranslatedLyricsToLibrary(
@@ -756,8 +1456,13 @@ class LyricController extends StateNotifier<LyricState> {
     return filePath;
   }
 
-  /// 清除翻译结果
+  /// 清除当前内存中的翻译结果；持久缓存由 Model Manager 单独管理。
   void clearTranslation() {
+    unawaited(
+      ref
+          .read(subtitleDisplayModeProvider.notifier)
+          .setMode(SubtitleDisplayMode.original),
+    );
     state = LyricState(
       lyrics: state.lyrics,
       isLoading: state.isLoading,
@@ -884,6 +1589,7 @@ class LyricController extends StateNotifier<LyricState> {
         ),
       );
 
+      await _restoreDownloadedTranslationForCurrentTrack(requestId);
       _log.captureOutput('[Lyric] 成功从本地文件加载字幕，共 ${lyrics.length} 行');
     } catch (e) {
       _log.captureOutput('[Lyric] 从本地文件加载字幕失败: $e');
@@ -1022,6 +1728,7 @@ class LyricController extends StateNotifier<LyricState> {
           lyricUrl: lyricUrl,
         ),
       );
+      await _restoreDownloadedTranslationForCurrentTrack(requestId);
     } catch (e) {
       if (!_isCurrentLoadRequest(requestId)) return;
       _setStateForLoadRequest(

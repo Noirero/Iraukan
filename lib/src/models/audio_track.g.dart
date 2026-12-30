@@ -23,6 +23,16 @@ AudioTrack _$AudioTrackFromJson(Map<String, dynamic> json) => AudioTrack(
       subtitleWorkDirPath: json['subtitleWorkDirPath'] as String?,
       sourceKey: json['sourceKey'] as String?,
       sourceWorkId: json['sourceWorkId'] as String?,
+      sourceTrackId: json['sourceTrackId'] as String?,
+      startOffset: json['startOffset'] == null
+          ? null
+          : Duration(microseconds: (json['startOffset'] as num).toInt()),
+      endOffset: json['endOffset'] == null
+          ? null
+          : Duration(microseconds: (json['endOffset'] as num).toInt()),
+      playbackHeaders: (json['playbackHeaders'] as Map<String, dynamic>?)
+              ?.map((k, e) => MapEntry(k, e as String)) ??
+          const {},
     );
 
 Map<String, dynamic> _$AudioTrackToJson(AudioTrack instance) =>
@@ -41,6 +51,10 @@ Map<String, dynamic> _$AudioTrackToJson(AudioTrack instance) =>
       'subtitleWorkDirPath': instance.subtitleWorkDirPath,
       'sourceKey': instance.sourceKey,
       'sourceWorkId': instance.sourceWorkId,
+      'sourceTrackId': instance.sourceTrackId,
+      'startOffset': instance.startOffset?.inMicroseconds,
+      'endOffset': instance.endOffset?.inMicroseconds,
+      'playbackHeaders': instance.playbackHeaders,
     };
 
 Playlist _$PlaylistFromJson(Map<String, dynamic> json) => Playlist(

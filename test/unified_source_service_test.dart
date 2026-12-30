@@ -2,9 +2,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/sources/source_adapter.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_models.dart';
+import 'package:kikoeru_flutter/src/sources/unified_source_preferences.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_registry.dart';
 import 'package:kikoeru_flutter/src/sources/unified_source_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'fixtures/catalog_search.dart' show catalogSearchTests;
 
 class _FakeAdapter implements UnifiedSourceAdapter {
   @override
@@ -61,6 +64,7 @@ SourceWorkCandidate _candidate({
   required String title,
   String? canonical,
   String? circle,
+  String? release,
 }) {
   final url = 'https://${source.id}.example/$localId';
   return SourceWorkCandidate(
@@ -68,6 +72,7 @@ SourceWorkCandidate _candidate({
       id: id,
       title: title,
       name: circle,
+      release: release,
       sourceId: canonical,
       sourceUrl: url,
     ),
@@ -83,9 +88,93 @@ SourceWorkCandidate _candidate({
 }
 
 void main() {
+  catalogSearchTests();
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     UnifiedSourceRegistry.instance.clear();
+  });
+
+  test('only single-source browse keeps first occurrence order', () async {
+    const source = UnifiedSourceKind.japaneseAsmr;
+    final candidates = <SourceWorkCandidate>[
+      for (final (code, date) in const [
+        ('RJ00100000', '2001-01-01'),
+        ('RJ100009', null),
+        ('RJ100008', '2026/12/12'),
+        ('RJ100000', '2030'),
+        ('RJ100007', '2026/12/12'),
+        ('BJ100000', ''),
+      ])
+        _candidate(
+          source: source,
+          id: -1,
+          localId: code,
+          title: code,
+          canonical: code,
+          release: date,
+        ),
+    ];
+    final service = UnifiedSourceService(
+      registry: UnifiedSourceRegistry.instance,
+      adapters: [
+        _FakeAdapter(kind: source, candidates: candidates),
+        _FakeAdapter(
+          kind: UnifiedSourceKind.hentaiAsmr,
+          candidates: [
+            _candidate(
+              source: UnifiedSourceKind.hentaiAsmr,
+              id: -2,
+              localId: 'mirror',
+              canonical: 'RJ100009',
+              title: 'mirror',
+            ),
+          ],
+        ),
+      ],
+    );
+    final browse = await service.search(
+      keyword: ' ',
+      enabledSources: {source},
+      page: 1,
+      pageSize: 40,
+    );
+    expect(browse.works.map((w) => w.sourceId), [
+      'RJ00100000',
+      'RJ100009',
+      'RJ100008',
+      'RJ100007',
+      'BJ100000',
+    ]);
+    expect(browse.works.first.id, 100000);
+    final keyword = await service.search(
+      keyword: 'work',
+      enabledSources: {source},
+      page: 1,
+      pageSize: 40,
+    );
+    expect(keyword.works.first.release, '2026/12/12');
+    final combined = await service.search(keyword: '', page: 1, pageSize: 40);
+    expect(combined.works.first.id, 100009);
+    expect(service.registry.bundleFor(100009)!.sources, hasLength(2));
+  });
+
+  test('Hydration keeps equal provider numbers separate in memory and after restart', () async {
+    final registry = UnifiedSourceRegistry.instance;
+    final service = UnifiedSourceService(adapters: const [], registry: registry);
+    const japanese = Work(
+      id: 42,
+      sourceId: '42',
+      title: 'Same',
+      sourceUrl: 'https://japaneseasmr.com/42/',
+    );
+    final other = japanese.copyWith(sourceUrl: 'https://e.erovoice.us/42.html');
+    final first = await service.hydrateWork(japanese);
+    expect(first!.sources.single.source, UnifiedSourceKind.japaneseAsmr);
+    final next = await service.hydrateWork(other);
+    expect(next!.sources.single.source, UnifiedSourceKind.eroVoice);
+    registry.clear();
+    final restored = await service.hydrateWork(japanese);
+    expect(restored!.sources.single.source, UnifiedSourceKind.japaneseAsmr);
   });
 
   test('same canonical id merges into one logical work with stable id', () async {
@@ -250,7 +339,7 @@ void main() {
     expect(result.health[UnifiedSourceKind.eroVoice], UnifiedSourceHealth.broken);
   });
 
-  test('preferred source failure falls back to next source', () async {
+  test('automatic mode falls back when the first source fails', () async {
     final registry = UnifiedSourceRegistry.instance;
     final primary = _candidate(
       source: UnifiedSourceKind.asmrOne,
@@ -290,10 +379,11 @@ void main() {
 
     final search = await service.search(keyword: 'fallback', page: 1, pageSize: 20);
     final work = search.works.single;
-    final resolved = await service.resolveTracks(
-      work,
-      preferredSource: UnifiedSourceKind.asmrOne,
+    await expectLater(
+      service.resolveTracks(work, preferredSource: UnifiedSourceKind.asmrOne),
+      throwsA(isA<SourcePlaybackUnavailableException>()),
     );
+    final resolved = await service.resolveTracks(work);
 
     expect(resolved.source.source, UnifiedSourceKind.hentaiAsmr);
     expect(resolved.usedFallback, isTrue);
@@ -349,6 +439,27 @@ void main() {
     expect(detail.sourceUrl, canonical.ref.detailUrl);
   });
 
+  test('hydration keeps the fresh HentaiASMR card and restores only missing mirrors', () async {
+    const saved = Work(id: 1790699, sourceId: 'RJ01790699', title: 'Work');
+    const fresh = UnifiedSourceRef(
+      source: UnifiedSourceKind.hentaiAsmr, localId: 'RJ01790699', canonicalId: 'RJ01790699',
+      detailUrl: 'https://hentaiasmr.moe/RJ01790699-current.html',
+    );
+    const mirror = UnifiedSourceRef(
+      source: UnifiedSourceKind.japaneseAsmr, localId: '42', detailUrl: 'https://japaneseasmr.com/42/',
+    );
+    UnifiedWorkBundle bundle(List<UnifiedSourceRef> refs) =>
+        UnifiedWorkBundle(work: saved, canonicalKey: 'id:RJ1790699', sources: refs);
+    await UnifiedSourcePreferences.saveBundle(bundle([
+      fresh.copyWith(detailUrl: 'https://hentaiasmr.moe/rj01790699.html'), mirror,
+    ]));
+    final registry = UnifiedSourceRegistry.instance..register(bundle([fresh]));
+    final service = UnifiedSourceService(adapters: const [], registry: registry);
+    expect((await service.hydrateWork(saved))!.sources, [fresh, mirror]);
+    registry.clear();
+    expect((await service.hydrateWork(saved))!.sources, [fresh, mirror]);
+  });
+
   test('multi-source fallback bundle survives a registry restart', () async {
     final registry = UnifiedSourceRegistry.instance;
     final primary = _candidate(
@@ -401,10 +512,7 @@ void main() {
       registry: registry,
     );
 
-    final resolved = await secondService.resolveTracks(
-      work,
-      preferredSource: UnifiedSourceKind.asmrOne,
-    );
+    final resolved = await secondService.resolveTracks(work);
     expect(resolved.source.source, UnifiedSourceKind.hentaiAsmr);
     expect(registry.bundleFor(work.id)!.sources, hasLength(2));
   });

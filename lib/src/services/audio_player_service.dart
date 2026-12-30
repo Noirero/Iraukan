@@ -2,37 +2,63 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
-import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:smtc_windows/smtc_windows.dart';
 
 import '../models/audio_track.dart';
 import '../models/audio_gain_settings.dart';
+import '../sources/unified_source_models.dart';
 import 'cache_service.dart';
 import 'caching_stream_audio_source.dart';
+import 'audio_stream_strategy.dart';
+import 'audio_file_url_resolver.dart';
 import 'audio_haptics_service.dart';
 import 'log_service.dart';
 import 'playback_history_service.dart';
+import 'playback_request.dart';
 import 'playback_session_store.dart';
+import 'track_playback_progress_store.dart';
 import 'download_path_service.dart';
 import 'storage_service.dart';
+import 'vpn_controller.dart';
+import 'vpn_route.dart';
 import '../utils/image_blur_util.dart';
 import '../utils/local_file_url.dart';
 
 final _log = LogService.instance;
+
+enum OpusFailure implements Exception { vpn, http, timeout, renderer, playback }
 
 class AudioPlayerService {
   static AudioPlayerService? _instance;
   static AudioPlayerService get instance =>
       _instance ??= AudioPlayerService._();
 
+  static Future<void> stopForRouteChange() async {
+    final service = _instance;
+    if (service == null || service._localSource) return;
+    final track = service.currentTrack;
+    if (track != null && AudioStreamStrategy.shouldTryHeaderAwareFallback(track)) {
+      service._opusStatus('route closed');
+    }
+    await service.stop();
+  }
+
+  bool get _localSource {
+    final source = _player.audioSource;
+    return source is UriAudioSource && source.uri.scheme == 'file';
+  }
+
   AudioPlayerService._() {
     if (Platform.isAndroid) {
       _androidLoudnessEnhancer = AndroidLoudnessEnhancer();
       _player = AudioPlayer(
+        // Keep HLS manifest and segment headers on the native player.
+        useProxyForRequestHeaders: false,
         audioPipeline: AudioPipeline(
           androidAudioEffects: [_androidLoudnessEnhancer!],
         ),
@@ -64,6 +90,7 @@ class AudioPlayerService {
   bool _isSwitchingTrack = false; // Flag to indicate track switching state
 
   static const Duration _sessionCheckpointInterval = Duration(seconds: 5);
+  AudioTrack? _loadedTrack;
   final PlaybackSessionStore _playbackSessionStore =
       const SharedPreferencesPlaybackSessionStore();
   Future<void> _sessionWrite = Future.value();
@@ -71,6 +98,14 @@ class AudioPlayerService {
   bool _isRestoringSession = false;
   bool _sessionCompleted = false;
   bool _handlingTrackCompletion = false;
+  int _loadGeneration = 0;
+  // Match the provider's receive budget. play() itself lasts until pause/end.
+  static const _opusStartup = Duration(seconds: 24);
+  Timer? _opusWatch;
+  Object? _opusAttempt;
+  CachingStreamAudioSource? _opusRange;
+  bool _opusRetried = false;
+  void Function(OpusFailure)? onOpusFailure;
   int _pauseGeneration = 0;
   String? _sessionOwnerKey;
 
@@ -183,10 +218,26 @@ class AudioPlayerService {
               pause();
               break;
             case PressedButton.next:
-              skipToNext();
+              if (hasNext) {
+                unawaited(
+                  skipToNext().catchError((error) {
+                    _log.captureOutput(
+                      '[AudioPlayerService] SMTC next failed: ${error.runtimeType}',
+                    );
+                  }),
+                );
+              }
               break;
             case PressedButton.previous:
-              skipToPrevious();
+              if (hasPrevious) {
+                unawaited(
+                  skipToPrevious().catchError((error) {
+                    _log.captureOutput(
+                      '[AudioPlayerService] SMTC previous failed: ${error.runtimeType}',
+                    );
+                  }),
+                );
+              }
               break;
             case PressedButton.stop:
               stop();
@@ -200,7 +251,7 @@ class AudioPlayerService {
         _smtc!.enableSmtc();
       } catch (e) {
         _log.captureOutput(
-          '[AudioPlayerService] Failed to initialize SMTC: $e',
+          '[AudioPlayerService] Failed to initialize SMTC: ${e.runtimeType}',
         );
       }
     }
@@ -254,21 +305,40 @@ class AudioPlayerService {
       );
     } catch (e) {
       _log.captureOutput(
-        '[AudioPlayerService] Error updating AudioSession: $e',
+        '[AudioPlayerService] Error updating AudioSession: ${e.runtimeType}',
       );
     }
   }
 
   void _setupPlayerListeners() {
+    // On Android a post-prepare ExoPlayer failure is sent on the event
+    // channel. play() can still be pending and playerStateStream omits errors.
+    _player.playbackEventStream.listen(null, onError: (Object error) {
+      final track = currentTrack;
+      if (track == null || _opusAttempt == null || !_player.playing) return;
+      unawaited(_recoverHeaderAwarePlayback(track, error));
+    });
+
     // 预加载下一首：当前剩余时长低于阈值时，后台提前缓存队列中下一首
-    _player.positionStream.listen((position) {
-      _maybePreloadNextTrack(position, _player.duration);
-      _checkpointPlaybackSession(position);
+    _player.positionStream.listen((absolutePosition) {
+      if (_isSwitchingTrack) return;
+      final logicalPosition = _logicalPosition(absolutePosition);
+      if (_opusWatch != null && logicalPosition > Duration.zero) {
+        _cancelOpusWatch();
+        _opusStatus('position advanced');
+      }
+      final logicalDuration = _logicalDuration(_player.duration);
+      _maybePreloadNextTrack(logicalPosition, logicalDuration);
+      _checkpointPlaybackSession(logicalPosition);
+      _maybeCompleteActiveSegment(absolutePosition);
     });
 
     // Listen to player state changes
     _player.playerStateStream.listen((state) {
-      if (state.playing && state.processingState == ProcessingState.completed) {
+      if (_opusAttempt != null) {
+        _opusStatus('state');
+      }
+      if (!_isSwitchingTrack && state.playing && state.processingState == ProcessingState.completed) {
         if (Platform.isMacOS) {
           // macOS: Use dedicated handler to prevent duplicate triggers
           if (!_completionHandled) {
@@ -328,8 +398,9 @@ class AudioPlayerService {
   void _updatePlaybackState() {
     if (_audioHandler == null) return;
 
-    final playing = _player.playing;
-    final processingState = _player.processingState;
+    final blocked = VpnRoute.blocked && !_localSource;
+    final playing = !blocked && _player.playing;
+    final processingState = blocked ? ProcessingState.idle : _player.processingState;
 
     // Determine the effective processing state
     // If we are switching tracks, force buffering state to keep system controls active
@@ -359,8 +430,8 @@ class AudioPlayerService {
         androidCompactActionIndices: const [0, 1, 2],
         processingState: effectiveProcessingState,
         playing: playing,
-        updatePosition: _player.position,
-        bufferedPosition: _player.bufferedPosition,
+        updatePosition: position,
+        bufferedPosition: _logicalPosition(_player.bufferedPosition),
         speed: _player.speed,
         queueIndex: _currentIndex >= 0 ? _currentIndex : null,
       ),
@@ -396,6 +467,8 @@ class AudioPlayerService {
     if (tracks.isNotEmpty && _currentIndex < tracks.length) {
       try {
         await _loadTrack(tracks[_currentIndex]);
+      } on PlayerInterruptedException {
+        rethrow;
       } catch (_) {
         await clearQueue();
         rethrow;
@@ -404,6 +477,14 @@ class AudioPlayerService {
   }
 
   Future<void> clearQueue() async {
+    _loadedTrack = null;
+    _loadGeneration++;
+    _opusRange?.retire();
+    _opusRange = null;
+    if (_isSwitchingTrack) {
+      _isSwitchingTrack = false;
+      _trackLoadingController.add(false);
+    }
     _queue.clear();
     _currentIndex = 0;
     _queueController.add(const []);
@@ -412,42 +493,61 @@ class AudioPlayerService {
     if (_audioHandler case final _AudioPlayerHandler handler) {
       handler.mediaItem.add(null);
     }
-    await _clearPlaybackSession();
+    // A closed VPN gate during cold start is temporary. Keep the saved
+    // queue and position for the next restore, but expose no loaded track.
+    if (!_isRestoringSession || !VpnRoute.blocked) await _clearPlaybackSession();
   }
 
   Future<void> _loadTrack(
     AudioTrack track, {
     bool emitCurrentTrack = true,
+    bool continuous = false,
   }) async {
+    final previous = _loadedTrack;
+    _loadedTrack = null;
+    final reuse = previous != null && previous.isSegmented && track.isSegmented &&
+        previous.hash != null && previous.hash == track.hash && previous.url == track.url &&
+        previous.workId == track.workId && previous.sourceKey == track.sourceKey &&
+        previous.sourceWorkId == track.sourceWorkId && mapEquals(previous.playbackHeaders, track.playbackHeaders) &&
+        _player.processingState == ProcessingState.ready && !_isSwitchingTrack &&
+        (_localSource || !VpnRoute.blocked);
     final localPath = LocalFileUrl.pathFromUrl(track.url);
-    final sourceUri = Uri.tryParse(track.url);
-    final sourceKind = localPath != null
-        ? 'local'
-        : (sourceUri?.scheme.isNotEmpty ?? false)
-        ? sourceUri!.scheme
-        : 'unknown';
-    _log.captureOutput(
-      '[Audio] _loadTrack: id="${track.id}", title="${track.title}", '
-      'source=$sourceKind',
-    );
+    final useStreamingCache = AudioStreamStrategy.shouldUseCachingStream(track);
+    final generation = ++_loadGeneration;
+    final pauseGeneration = _pauseGeneration;
+    final opus = AudioStreamStrategy.shouldTryHeaderAwareFallback(track);
+    void checkStartup() {
+      if (generation != _loadGeneration || pauseGeneration != _pauseGeneration) {
+        throw PlayerInterruptedException('Playback interrupted');
+      }
+      VpnRoute.requireOpen();
+    }
+    _log.captureOutput('[Audio] Loading index=$_currentIndex');
 
     // 换曲目后清空预加载标记，让新的"下一首"可重新触发预取
     _prefetchedNextHash = null;
+    if (!reuse) {
+      _cancelOpusWatch();
+      _opusAttempt = null;
+      _opusRange?.retire();
+      _opusRange = null;
+      _opusRetried = false;
+    }
     _sessionCompleted = false;
     _lastSessionPositionMs = 0;
 
-    _trackLoadingController.add(true);
+    if (!reuse) _trackLoadingController.add(true);
 
     // Set switching flag and update state to buffering immediately
     _isSwitchingTrack = true;
-    _updatePlaybackState();
+    if (!reuse) _updatePlaybackState();
 
     // Reset completion flag for new track (macOS specific)
     if (Platform.isMacOS) {
       _completionHandled = false;
     }
 
-    try {
+    Future<void> loadSource() async {
       // 清理上一首歌创建的临时文件
       await _cleanupTempPlaybackFile();
       await _hapticsService.stop();
@@ -459,13 +559,8 @@ class AudioPlayerService {
       // 优先检查是否是本地文件（file:// 协议）
       if (localPath != null) {
         final localFile = File(localPath);
-        _log.captureOutput('[Audio] 检查本地文件: $localPath');
 
         if (await localFile.exists()) {
-          final fileStat = await localFile.stat();
-          _log.captureOutput(
-            '[Audio] 本地文件存在: size=${fileStat.size} bytes, modified=${fileStat.modified}',
-          );
           final isCachedAudio =
               track.hash != null &&
               localPath.toLowerCase().endsWith('.audio') &&
@@ -484,16 +579,19 @@ class AudioPlayerService {
               downloadPath: localPath,
               analysisPath: playbackPath,
             );
-            _log.captureOutput('[Audio] 使用本地文件播放: ${track.title}');
+            _log.captureOutput('[Audio] Local playback');
             loaded = true;
           }
         } else {
-          _log.captureOutput('[Audio] 本地文件不存在: $localPath');
+          _log.captureOutput('[Audio] Local file missing');
         }
       }
 
       // 如果不是本地文件，且有 hash，尝试使用缓存
-      if (!loaded && track.hash != null && track.hash!.isNotEmpty) {
+      if (!loaded &&
+          useStreamingCache &&
+          track.hash != null &&
+          track.hash!.isNotEmpty) {
         final streamUrl = fallbackStreamUrl ?? track.url;
         audioFilePath = await CacheService.settleAudioCacheDownload(
           track.hash!,
@@ -504,28 +602,71 @@ class AudioPlayerService {
         }
 
         if (!loaded) {
+          CachingStreamAudioSource? source;
           try {
             await CacheService.resetAudioCachePartial(track.hash!);
-            final source = CachingStreamAudioSource(
+            source = CachingStreamAudioSource(
               uri: Uri.parse(streamUrl),
               hash: track.hash!,
+              headers: track.playbackHeaders,
             );
+            VpnRoute.requireOpen();
             await _player.setAudioSource(source);
             unawaited(_hapticsService.prepareForTrack(track));
-            _log.captureOutput('[Audio] 流式播放并写入缓存: ${track.title}');
+            _log.captureOutput('[Audio] Streaming with cache');
             loaded = true;
           } catch (error) {
-            _log.captureOutput('[Audio] 构建缓存流失败，回退到直接流式: $error');
+            if (source?.redirectRejected == true) rethrow;
+            _log.captureOutput('[Audio] Cache stream failed: ${error.runtimeType}');
           }
         }
       }
 
       if (!loaded) {
-        final streamUrl = fallbackStreamUrl ?? track.url;
-        await _player.setUrl(streamUrl);
+        var streamUrl = fallbackStreamUrl ?? track.url;
+        if (localPath == null || fallbackStreamUrl != null) {
+          streamUrl = PlaybackRequest(streamUrl, track.playbackHeaders).initialUrl;
+        }
+        if (opus) {
+          // Native redirects replay default headers. Keep every provider GET
+          // on the guarded range source, including the first read at zero.
+          checkStartup();
+          try {
+            await _prepareOpusRange(track, streamUrl);
+          } catch (error) {
+            checkStartup();
+            if (!_canRetryOpus(error)) rethrow;
+            _opusStatus('prepare failed', error);
+            await _player.stop();
+            checkStartup();
+            await _prepareOpusRange(track, streamUrl, retry: true);
+          }
+          checkStartup();
+        } else {
+          VpnRoute.requireOpen();
+          final protectedSource = track.sourceKey?.trim().toLowerCase() == UnifiedSourceKind.asmrHentaiNet.id;
+          await _player.setUrl(
+            streamUrl,
+            headers: protectedSource || track.playbackHeaders.isEmpty ? null : track.playbackHeaders,
+          );
+          _log.captureOutput('[Audio] Direct stream ready');
+        }
         unawaited(_hapticsService.prepareForTrack(track));
-        _log.captureOutput('[Audio] 流式播放: $streamUrl');
       }
+
+      await _seekToSegmentStart(track);
+    }
+
+    try {
+      if (!reuse) {
+        await loadSource();
+      } else if (!continuous || previous.segmentEnd != track.segmentStart) {
+        // Seeking back on a natural boundary replays the audio since the
+        // last position event. Only explicit jumps need a seek.
+        await _player.seek(track.segmentStart);
+        _hapticsService.seek(track.segmentStart);
+      }
+      if (generation != _loadGeneration) throw PlayerInterruptedException('Track replaced');
 
       // Do not replace system Now Playing metadata until the source itself is
       // known to be usable. Metadata failure must not invalidate playable audio.
@@ -538,23 +679,82 @@ class AudioPlayerService {
           customTitle: _privacyCustomTitle,
         );
       } catch (error) {
-        _log.captureOutput('[Audio] Failed to update media item: $error');
+        _log.captureOutput('[Audio] Failed to update media item: ${error.runtimeType}');
       }
     } catch (e) {
-      _log.captureOutput('Error loading audio source: $e');
-      rethrow;
+      if (generation != _loadGeneration ||
+          (opus && (pauseGeneration != _pauseGeneration || e is PlayerInterruptedException))) {
+        throw PlayerInterruptedException('Playback interrupted');
+      }
+      if (opus) {
+        _opusStatus('load failed', e);
+        _opusRange?.retire();
+        await _player.stop();
+        if (generation != _loadGeneration) throw PlayerInterruptedException('Track replaced');
+        throw _opusFailure(e);
+      }
+      _log.captureOutput('Error loading audio source: ${e.runtimeType}');
+      // Upstream callers and the app zone also log failures. Never pass
+      // through a backend exception containing the signed request.
+      throw StateError('Audio source failed to load (${e.runtimeType})');
     } finally {
-      _isSwitchingTrack = false;
-      _trackLoadingController.add(false);
-      _updatePlaybackState();
+      if (generation == _loadGeneration) {
+        _isSwitchingTrack = false;
+        if (!reuse) _trackLoadingController.add(false);
+        _updatePlaybackState();
+      }
     }
 
+    if (opus) checkStartup();
+    if (generation != _loadGeneration) {
+      throw PlayerInterruptedException('Track replaced');
+    }
     // Publish and persist only after the source is ready. A failed URL or a
     // missing local file must never become the app's current resumable track.
+    _loadedTrack = track;
     if (emitCurrentTrack) {
       _currentTrackController.add(track);
     }
     await persistPlaybackSession();
+    if (opus) checkStartup();
+  }
+
+  Future<void> _seekToSegmentStart(AudioTrack track) async {
+    final start = track.segmentStart;
+    if (start <= Duration.zero) return;
+    await _player.seek(start);
+  }
+
+  Duration _logicalPosition(Duration absolutePosition) {
+    final track = currentTrack;
+    if (track == null || !track.isSegmented) return absolutePosition;
+    return track.toRelativePosition(absolutePosition);
+  }
+
+  Duration? _logicalDuration(Duration? sourceDuration) {
+    final track = currentTrack;
+    if (track == null) return sourceDuration;
+    if (!track.isSegmented) return sourceDuration ?? track.duration;
+
+    final explicit = track.segmentDuration;
+    if (explicit != null) return explicit;
+    if (sourceDuration == null) return null;
+
+    final remaining = sourceDuration - track.segmentStart;
+    return remaining < Duration.zero ? Duration.zero : remaining;
+  }
+
+  void _maybeCompleteActiveSegment(Duration absolutePosition) {
+    final track = currentTrack;
+    final end = track?.segmentEnd;
+    if (track == null ||
+        end == null ||
+        !_player.playing ||
+        _handlingTrackCompletion) {
+      return;
+    }
+    if (absolutePosition < end) return;
+    unawaited(_handleTrackCompletion(continuous: true));
   }
 
   // Update media item for system notification
@@ -592,7 +792,7 @@ class AudioPlayerService {
             displayArtworkUrl = null;
           }
         } catch (e) {
-          _log.captureOutput('模糊封面失败: $e');
+          _log.captureOutput('模糊封面失败: ${e.runtimeType}');
           displayArtworkUrl = null;
         }
       }
@@ -604,7 +804,7 @@ class AudioPlayerService {
         album: track.album ?? '',
         title: displayTitle,
         artist: track.artist ?? '',
-        duration: track.duration,
+        duration: track.segmentDuration ?? track.duration,
         artUri: displayArtworkUrl != null ? Uri.parse(displayArtworkUrl) : null,
       ),
     );
@@ -626,13 +826,25 @@ class AudioPlayerService {
   }
 
   // Handle track completion logic
-  Future<void> _handleTrackCompletion() async {
+  Future<void> _handleTrackCompletion({bool continuous = false}) async {
+    if (VpnRoute.blocked && !_localSource) return;
     if (!_player.playing || _sessionCompleted || _handlingTrackCompletion) {
       return;
     }
     _handlingTrackCompletion = true;
     try {
       final pauseGeneration = _pauseGeneration;
+      final generation = _loadGeneration;
+      final completedTrack = currentTrack;
+      if (completedTrack != null) {
+        await TrackPlaybackProgressStore.instance.save(
+          completedTrack,
+          duration ?? position,
+          duration: duration ?? completedTrack.segmentDuration,
+          completed: true,
+        );
+      }
+      if (generation != _loadGeneration || !identical(currentTrack, completedTrack)) return;
       _trackEndController.add(null);
       if (pauseGeneration != _pauseGeneration) return;
       if (_appLoopMode == LoopMode.one) {
@@ -646,7 +858,7 @@ class AudioPlayerService {
         unawaited(play());
       } else if (_currentIndex < _queue.length - 1) {
         // Has next track - play it
-        await _switchToIndexAndPlay(_currentIndex + 1);
+        await _switchToIndexAndPlay(_currentIndex + 1, continuous: continuous);
       } else if (_appLoopMode == LoopMode.all && _queue.isNotEmpty) {
         // List repeat - go back to first track
         await _switchToIndexAndPlay(0);
@@ -656,8 +868,10 @@ class AudioPlayerService {
         await pause();
         await _clearPlaybackSession();
       }
+    } on OpusFailure catch (failure) {
+      onOpusFailure?.call(failure);
     } catch (e) {
-      _log.captureOutput('[Audio] Failed to advance playback queue: $e');
+      _log.captureOutput('[Audio] Failed to advance playback queue: ${e.runtimeType}');
     } finally {
       _handlingTrackCompletion = false;
     }
@@ -677,6 +891,7 @@ class AudioPlayerService {
 
     if (!hasNext) return;
     final nextTrack = _queue[_currentIndex + 1];
+    if (nextTrack.isSegmented && nextTrack.url == currentTrack?.url) return;
 
     final hash = nextTrack.hash;
     final url = nextTrack.url;
@@ -693,6 +908,13 @@ class AudioPlayerService {
   }
 
   Future<void> _preloadNextTrackToCache(AudioTrack track) async {
+    if (!AudioStreamStrategy.shouldUseCachingStream(track)) {
+      _log.captureOutput(
+        '[Audio] Lewati preload cache untuk external/adaptive stream',
+      );
+      return;
+    }
+
     final hash = track.hash;
     if (hash == null || hash.isEmpty) return;
     final url = track.url;
@@ -702,31 +924,26 @@ class AudioPlayerService {
       // 若已命中缓存（含已下载文件），直接跳过
       final cached = await CacheService.getCachedAudioFile(hash);
       if (cached != null) {
-        _log.captureOutput('[Audio] 下一首已缓存，无需预加载: ${track.title}');
+        _log.captureOutput('[Audio] Next track already cached');
         succeeded = true;
         return;
       }
 
       // 复用 CacheService 的下载 + finalize 流程，把整首流式音频写到本地缓存
-      final dio = Dio();
-      dio.options.headers.addAll(StorageService.serverCookieHeaders);
-      dio.options.connectTimeout = const Duration(seconds: 15);
-      dio.options.receiveTimeout = const Duration(seconds: 60);
-
-      _log.captureOutput('[Audio] 开始预加载下一首: ${track.title}');
+      _log.captureOutput('[Audio] Preloading next track');
       final cachedPath = await CacheService.cacheAudioFile(
         hash: hash,
         url: url,
-        dio: dio,
+        headers: track.playbackHeaders,
       );
       if (cachedPath == null) {
-        _log.captureOutput('[Audio] 预加载下一首未完成: ${track.title}');
+        _log.captureOutput('[Audio] Preload incomplete');
         return;
       }
       succeeded = true;
-      _log.captureOutput('[Audio] 预加载下一首完成: ${track.title}');
+      _log.captureOutput('[Audio] Preload complete');
     } catch (e) {
-      _log.captureOutput('[Audio] 预加载下一首失败: ${track.title} - $e');
+      _log.captureOutput('[Audio] Preload failed: ${e.runtimeType}');
     } finally {
       if (!succeeded && _prefetchedNextHash == hash) {
         _prefetchedNextHash = null;
@@ -764,7 +981,62 @@ class AudioPlayerService {
   }
 
   // Playback controls
+  void _cancelOpusWatch() {
+    _opusWatch?.cancel();
+    _opusWatch = null;
+  }
+
+  int? _nativeCode(Object? error) => switch (error) {
+    PlatformException(:final code) => int.tryParse(code),
+    PlayerException(:final code) => code,
+    _ => null,
+  };
+
+  OpusFailure _opusFailure(Object error) {
+    if (VpnRoute.blocked) return OpusFailure.vpn;
+    if ((_opusRange?.lastStatus ?? 0) >= 400) return OpusFailure.http;
+    if (error is TimeoutException) return OpusFailure.timeout;
+    if (Platform.isAndroid && _nativeCode(error) == 1) return OpusFailure.renderer;
+    return OpusFailure.playback;
+  }
+
+  bool _canRetryOpus(Object error) =>
+      !_opusRetried && _opusRange?.rejected != true &&
+      error is! PlayerInterruptedException && _opusFailure(error) != OpusFailure.renderer;
+
+  void _opusStatus(String stage, [Object? error]) {
+    // just_audio Android reports ExoPlaybackException.type, not the
+    // underlying HTTP status or a specific decoder failure.
+    final path = _opusRetried ? 'retry' : 'initial';
+    final route = VpnRoute.blocked ? 'blocked' : VpnController.instance.phase.name;
+    final detail = error == null ? '' : ' error=${_nativeCode(error) ?? error.runtimeType}';
+    final message = 'ASMR Hentai Opus $path $stage$detail '
+        'state=${_player.processingState.name} playing=${_player.playing} '
+        'zero=${_player.position == Duration.zero} route=$route';
+    if (error == null) {
+      _log.info(message, tag: 'Audio');
+    } else {
+      _log.warning(message, tag: 'Audio');
+    }
+  }
+
+  Future<void> _prepareOpusRange(AudioTrack track, String url, {bool retry = false}) async {
+    VpnRoute.requireOpen();
+    _opusRetried = retry;
+    _opusRange?.retire();
+    final source = _opusRange = CachingStreamAudioSource(
+      uri: Uri.parse(url),
+      hash: track.hash ?? track.id,
+      headers: track.playbackHeaders,
+      contentTypeOverride: 'audio/ogg',
+    );
+    _opusStatus('prepare');
+    await _player.setAudioSource(source).timeout(_opusStartup);
+    if (identical(source, _opusRange)) _opusStatus('prepared');
+  }
+
   Future<void> play() async {
+    if (VpnRoute.blocked && !_localSource) return;
     _sessionCompleted = false;
 
     // macOS specific: Ensure completion check timer is running
@@ -773,7 +1045,37 @@ class AudioPlayerService {
       _startCompletionCheckTimer();
     }
 
-    final playback = _player.play();
+    // just_audio can fail before the position write completes. Observe it
+    // immediately, without awaiting the lifetime of the playing track.
+    final track = currentTrack;
+    final attempt = !_isSwitchingTrack && track != null &&
+        AudioStreamStrategy.shouldTryHeaderAwareFallback(track)
+        ? Object()
+        : null;
+    _cancelOpusWatch();
+    _opusAttempt = attempt;
+    if (attempt != null && track != null) {
+      _opusStatus('play');
+      _opusWatch = Timer(_opusStartup, () {
+        _opusWatch = null;
+        if (!identical(attempt, _opusAttempt) || VpnRoute.blocked ||
+            !_player.playing || _player.position != Duration.zero) {
+          return;
+        }
+        final state = _player.processingState;
+        if (state == ProcessingState.buffering || state == ProcessingState.loading) {
+          unawaited(_recoverHeaderAwarePlayback(track, TimeoutException('Startup')));
+        }
+      });
+    }
+    unawaited(
+      Future<void>.sync(_player.play).catchError((Object error) {
+        _log.captureOutput('[Audio] Playback failed: ${error.runtimeType}');
+        if (track != null && attempt != null && identical(attempt, _opusAttempt)) {
+          unawaited(_recoverHeaderAwarePlayback(track, error));
+        }
+      }),
+    );
     _updatePlaybackState();
     if (_hapticsEnabled) {
       _hapticsService.start();
@@ -790,17 +1092,58 @@ class AudioPlayerService {
         }
       });
     }
-    // just_audio completes this Future when playback is paused, stopped, or
-    // reaches the end. Keep observing errors without blocking callers for the
-    // lifetime of the track.
-    unawaited(
-      playback.catchError((Object error, StackTrace stackTrace) {
-        _log.captureOutput('[Audio] Playback failed: $error');
-      }),
-    );
+  }
+
+  Future<void> _recoverHeaderAwarePlayback(
+    AudioTrack track,
+    Object originalError,
+  ) async {
+    if (!identical(track, currentTrack) || VpnRoute.blocked) return;
+    // The original play Future may fail as well. Only this attempt may
+    // resume after stopping; pause, a new load or a route stop cancels it.
+    final recovery = Object();
+    _cancelOpusWatch();
+    _opusAttempt = recovery;
+    bool current() => identical(recovery, _opusAttempt) &&
+        identical(track, currentTrack) && !VpnRoute.blocked;
+    _opusStatus('play failed', originalError);
+    final resumePosition = _logicalPosition(_player.position);
+    try {
+      if (!_canRetryOpus(originalError)) {
+        final failure = _opusFailure(originalError);
+        final paused = pause();
+        onOpusFailure?.call(failure);
+        await paused;
+        return;
+      }
+      await _player.stop();
+      if (!current()) return;
+      await _prepareOpusRange(track, track.url, retry: true);
+      if (!current()) return;
+
+      final absolutePosition = track.isSegmented
+          ? track.toAbsolutePosition(resumePosition)
+          : resumePosition;
+      if (absolutePosition > Duration.zero) {
+        await _player.seek(absolutePosition);
+        if (!current()) return;
+      }
+
+      VpnRoute.requireOpen();
+      await play();
+    } catch (error) {
+      if (!current()) return;
+      _opusAttempt = null;
+      _opusStatus('recovery failed', error);
+      _opusRange?.retire();
+      onOpusFailure?.call(_opusFailure(error));
+      if (error is TimeoutException) await _player.stop();
+    }
   }
 
   Future<void> pause() async {
+    _cancelOpusWatch();
+    _opusAttempt = null;
     _pauseGeneration++;
     await _player.pause();
     _updatePlaybackState();
@@ -809,6 +1152,9 @@ class AudioPlayerService {
   }
 
   Future<void> stop() async {
+    _loadedTrack = null;
+    _cancelOpusWatch();
+    _opusAttempt = null;
     _pauseGeneration++;
     await _player.stop();
     _updatePlaybackState();
@@ -821,33 +1167,26 @@ class AudioPlayerService {
     if (Platform.isMacOS) {
       _completionHandled = false;
     }
-    await _player.seek(position);
-    _hapticsService.seek(position);
+    final track = currentTrack;
+    final absolutePosition = track?.isSegmented == true
+        ? track!.toAbsolutePosition(position)
+        : (position < Duration.zero ? Duration.zero : position);
+    await _player.seek(absolutePosition);
+    _hapticsService.seek(absolutePosition);
     _updatePlaybackState();
     await persistPlaybackPosition();
   }
 
-  Future<void> seekForward(Duration duration) async {
-    final currentPosition = _player.position;
-    final totalDuration = _player.duration;
-    if (totalDuration != null) {
-      final newPosition = currentPosition + duration;
-      await _player.seek(
-        newPosition > totalDuration ? totalDuration : newPosition,
-      );
-      _updatePlaybackState();
-      await persistPlaybackPosition();
-    }
+  Future<void> seekForward(Duration amount) async {
+    final totalDuration = duration;
+    if (totalDuration == null) return;
+    final newPosition = position + amount;
+    await seek(newPosition > totalDuration ? totalDuration : newPosition);
   }
 
-  Future<void> seekBackward(Duration duration) async {
-    final currentPosition = _player.position;
-    final newPosition = currentPosition - duration;
-    await _player.seek(
-      newPosition < Duration.zero ? Duration.zero : newPosition,
-    );
-    _updatePlaybackState();
-    await persistPlaybackPosition();
+  Future<void> seekBackward(Duration amount) async {
+    final newPosition = position - amount;
+    await seek(newPosition < Duration.zero ? Duration.zero : newPosition);
   }
 
   Future<void> skipToNext() async {
@@ -874,14 +1213,18 @@ class AudioPlayerService {
     }
   }
 
-  Future<void> _switchToIndexAndPlay(int index) async {
+  Future<void> _switchToIndexAndPlay(int index, {bool continuous = false}) async {
     final pauseGeneration = _pauseGeneration;
     final previousIndex = _currentIndex;
     _currentIndex = index;
     try {
-      await _loadTrack(_queue[_currentIndex]);
-      if (pauseGeneration != _pauseGeneration) return;
+      final track = _queue[index];
+      await _loadTrack(track, continuous: continuous);
+      if (pauseGeneration != _pauseGeneration || !identical(currentTrack, track)) return;
+      if (continuous && _player.playing && _player.processingState == ProcessingState.ready) return;
       await play();
+    } on PlayerInterruptedException {
+      rethrow;
     } catch (_) {
       _currentIndex = previousIndex;
       rethrow;
@@ -979,31 +1322,45 @@ class AudioPlayerService {
       existingIndex[_queue[i].id] = i;
     }
 
-    bool appended = false;
+    bool changed = false;
     for (final track in tracks) {
-      final existing = existingIndex[track.id];
+      var entry = track;
+      var existing = existingIndex[entry.id];
+      if (existing != null && LocalFileUrl.isLocalFileUrl(track.url) &&
+          track.workId != null && track.hash?.isNotEmpty == true) {
+        // A restored online entry must not win over the file just verified
+        // by Downloads or Favorites. Legacy native tracks lack a source key.
+        final source = track.sourceKey ?? UnifiedSourceKind.asmrOne.id;
+        final queued = _queue[existing];
+        if (queued.workId != track.workId || queued.hash != track.hash ||
+            (queued.sourceKey ?? UnifiedSourceKind.asmrOne.id) != source) {
+          // Disambiguate the queue slot only; retain the logical track ID.
+          entry = track.copyWith(
+            id: 'offline:$source:${track.workId}:${track.id}',
+            sourceTrackId: track.sourceTrackId ?? track.id,
+          );
+          existing = existingIndex[entry.id];
+        }
+        if (existing != null && _queue[existing].url != entry.url) {
+          _queue[existing] = entry;
+          changed = true;
+        }
+      }
       if (existing != null) {
         indexMap[track.id] = existing;
         continue;
       }
 
-      _queue.add(track);
+      _queue.add(entry);
       final newIndex = _queue.length - 1;
-      existingIndex[track.id] = newIndex;
+      existingIndex[entry.id] = newIndex;
       indexMap[track.id] = newIndex;
-      appended = true;
+      changed = true;
     }
 
-    if (appended) {
+    if (changed) {
       _queueController.add(List.from(_queue));
       await persistPlaybackSession();
-    }
-
-    // Ensure we still report indexes for tracks that already existed
-    for (final track in tracks) {
-      indexMap[track.id] ??=
-          existingIndex[track.id] ??
-          _queue.indexWhere((element) => element.id == track.id);
     }
 
     return indexMap;
@@ -1037,7 +1394,7 @@ class AudioPlayerService {
     final snapshot = PlaybackSessionSnapshot(
       queue: List<AudioTrack>.from(_queue),
       currentIndex: _currentIndex,
-      position: _player.position,
+      position: position,
       ownerKey: _sessionOwnerKey ??= _currentSessionOwnerKey() ?? '',
     );
     if (snapshot.ownerKey.isEmpty) return _sessionWrite;
@@ -1049,10 +1406,10 @@ class AudioPlayerService {
     if (_queue.isEmpty || _isRestoringSession || _sessionCompleted) {
       return _sessionWrite;
     }
-    final position = _player.position;
-    _lastSessionPositionMs = position.inMilliseconds;
+    final logicalPosition = position;
+    _lastSessionPositionMs = logicalPosition.inMilliseconds;
     return _enqueueSessionWrite(
-      () => _playbackSessionStore.savePosition(position),
+      () => _playbackSessionStore.savePosition(logicalPosition),
     );
   }
 
@@ -1062,7 +1419,7 @@ class AudioPlayerService {
 
   Future<void> _enqueueSessionWrite(Future<void> Function() operation) {
     _sessionWrite = _sessionWrite.then((_) => operation()).catchError((error) {
-      _log.captureOutput('[AudioSession] Failed to persist session: $error');
+      _log.captureOutput('[AudioSession] Failed to persist session: ${error.runtimeType}');
     });
     return _sessionWrite;
   }
@@ -1091,13 +1448,15 @@ class AudioPlayerService {
       await _loadTrack(_queue[_currentIndex], emitCurrentTrack: false);
 
       var restoredPosition = snapshot.position;
-      final trackDuration = _player.duration;
+      final trackDuration = duration;
       if (trackDuration != null &&
           trackDuration > Duration.zero &&
           restoredPosition >= trackDuration) {
-        restoredPosition = trackDuration - const Duration(milliseconds: 1);
+        restoredPosition = trackDuration > const Duration(milliseconds: 1)
+            ? trackDuration - const Duration(milliseconds: 1)
+            : Duration.zero;
       }
-      await _player.seek(restoredPosition);
+      await seek(restoredPosition);
       _lastSessionPositionMs = restoredPosition.inMilliseconds;
       _updatePlaybackState();
       _currentTrackController.add(_queue[_currentIndex]);
@@ -1105,8 +1464,10 @@ class AudioPlayerService {
         '[AudioSession] Restored ${_queue.length} tracks at '
         'index=$_currentIndex position=${restoredPosition.inMilliseconds}ms',
       );
+    } on PlayerInterruptedException {
+      return;
     } catch (error) {
-      _log.captureOutput('[AudioSession] Failed to restore session: $error');
+      _log.captureOutput('[AudioSession] Failed to restore session: ${error.runtimeType}');
       await clearQueue();
     } finally {
       _isRestoringSession = false;
@@ -1139,27 +1500,32 @@ class AudioPlayerService {
     final token = StorageService.getString('auth_token');
     if (token == null || token.isEmpty) return value;
 
-    final uri = Uri.tryParse(value);
-    if (uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
-        !uri.queryParameters.containsKey('token')) {
+    final uri = AudioFileUrlResolver.httpUri(value);
+    final server = AudioFileUrlResolver.serverUri(StorageService.getString('server_host'));
+    if (uri == null) return value;
+    if (uri.origin != server?.origin) {
+      return AudioFileUrlResolver.withoutSessionToken(value, token);
+    }
+    if (!uri.queryParameters.containsKey('token')) {
       return value;
     }
     return uri
-        .replace(queryParameters: {...uri.queryParameters, 'token': token})
+        .replace(queryParameters: {...uri.queryParametersAll, 'token': token})
         .toString();
   }
 
   // Getters and Streams
   Stream<PlayerState> get playerStateStream => _player.playerStateStream;
-  Stream<Duration> get positionStream => _player.positionStream;
-  Stream<Duration?> get durationStream => _player.durationStream;
+  Stream<Duration> get positionStream =>
+      _player.positionStream.map(_logicalPosition);
+  Stream<Duration?> get durationStream =>
+      _player.durationStream.map(_logicalDuration);
   Stream<List<AudioTrack>> get queueStream => _queueController.stream;
   Stream<AudioTrack?> get currentTrackStream => _currentTrackController.stream;
   Stream<bool> get trackLoadingStream => _trackLoadingController.stream;
 
-  Duration get position => _player.position;
-  Duration? get duration => _player.duration;
+  Duration get position => _logicalPosition(_player.position);
+  Duration? get duration => _logicalDuration(_player.duration);
   bool get playing => _player.playing;
   PlayerState get playerState => _player.playerState;
 
@@ -1286,6 +1652,10 @@ class AudioPlayerService {
 
   // Cleanup
   Future<void> dispose() async {
+    _loadGeneration++;
+    _opusRange?.retire();
+    _cancelOpusWatch();
+    _opusAttempt = null;
     await persistPlaybackPosition();
     _completionCheckTimer?.cancel();
     await _hapticsService.stop();
@@ -1302,7 +1672,7 @@ class AudioPlayerService {
     String? analysisPath,
   }) async {
     if (!await _isInDownloadDirectory(downloadPath)) {
-      _log.captureOutput('[Audio] 跳过触感分析，非下载目录文件: ${track.title}');
+      _log.captureOutput('[Audio] Haptics analysis skipped');
       await _hapticsService.skipForTrack(track);
       return;
     }
@@ -1312,7 +1682,7 @@ class AudioPlayerService {
       p.normalize(resolvedAnalysisPath),
       p.normalize(downloadPath),
     )) {
-      _log.captureOutput('[Audio] 使用播放副本进行触感分析: $resolvedAnalysisPath');
+      _log.captureOutput('[Audio] Analyzing playback copy');
     }
 
     await _hapticsService.prepareForTrack(
@@ -1329,7 +1699,7 @@ class AudioPlayerService {
       if (p.equals(path, root)) return true;
       return p.isWithin(root, path);
     } catch (e) {
-      _log.captureOutput('[Audio] 检查下载目录失败: $e');
+      _log.captureOutput('[Audio] 检查下载目录失败: ${e.runtimeType}');
       return false;
     }
   }
@@ -1340,10 +1710,10 @@ class AudioPlayerService {
       final tempFile = File(_tempPlaybackFilePath!);
       if (await tempFile.exists()) {
         await tempFile.delete();
-        _log.captureOutput('[Audio] 已删除临时音频文件: $_tempPlaybackFilePath');
+        _log.captureOutput('[Audio] Removed temporary audio');
       }
     } catch (e) {
-      _log.captureOutput('[Audio] 删除临时音频文件失败: $e');
+      _log.captureOutput('[Audio] 删除临时音频文件失败: ${e.runtimeType}');
     } finally {
       _tempPlaybackFilePath = null;
     }
@@ -1379,7 +1749,7 @@ class AudioPlayerService {
       final lyricFile = File(lyricPath);
       if (await lyricFile.exists()) {
         hasLyricFile = true;
-        _log.captureOutput('[Audio] 检测到同名字幕文件: $lyricPath');
+        _log.captureOutput('[Audio] Matching subtitle detected');
         break;
       }
     }
@@ -1399,10 +1769,10 @@ class AudioPlayerService {
       try {
         await file.copy(tempPath);
         _tempPlaybackFilePath = tempPath;
-        _log.captureOutput('[Audio] 已复制音频到临时路径: $tempPath');
+        _log.captureOutput('[Audio] Created temporary audio');
         return tempPath;
       } catch (e) {
-        _log.captureOutput('[Audio] 复制文件失败: $e');
+        _log.captureOutput('[Audio] 复制文件失败: ${e.runtimeType}');
         return null;
       }
     }
@@ -1437,10 +1807,10 @@ class AudioPlayerService {
     try {
       await file.copy(tempPath);
       _tempPlaybackFilePath = tempPath;
-      _log.captureOutput('[Audio] 使用带扩展名的缓存播放副本: $tempPath');
+      _log.captureOutput('[Audio] Created cache playback copy');
       return tempPath;
     } catch (error) {
-      _log.captureOutput('[Audio] 创建缓存播放副本失败: $error');
+      _log.captureOutput('[Audio] 创建缓存播放副本失败: ${error.runtimeType}');
       return null;
     }
   }
@@ -1454,17 +1824,17 @@ class AudioPlayerService {
         downloadPath: cachePath,
         analysisPath: playbackPath,
       );
-      _log.captureOutput('[Audio] 使用缓存文件播放: ${track.title}');
+      _log.captureOutput('[Audio] Playing cached audio');
       return true;
     } catch (error) {
-      _log.captureOutput('[Audio] 缓存文件无法播放，清除后回退到远程流: $error');
+      _log.captureOutput('[Audio] 缓存文件无法播放，清除后回退到远程流: ${error.runtimeType}');
       try {
         final hash = track.hash;
         if (hash != null && hash.isNotEmpty) {
           await CacheService.invalidateAudioCache(hash);
         }
       } catch (invalidateError) {
-        _log.captureOutput('[Audio] 清除失效音频缓存失败: $invalidateError');
+        _log.captureOutput('[Audio] 清除失效音频缓存失败: ${invalidateError.runtimeType}');
       }
       await _cleanupTempPlaybackFile();
       return false;
@@ -1491,15 +1861,11 @@ class AudioPlayerService {
         .replaceFirst(RegExp(r'/+$'), '');
     if (host == null || host.isEmpty) return null;
 
-    final normalizedHost = host.startsWith('http://') ||
-            host.startsWith('https://')
-        ? host
-        : 'https://$host';
-    final token = StorageService.getString('auth_token');
-    final uri = Uri.parse('$normalizedHost/api/media/stream/$hash');
-    return token == null || token.isEmpty
-        ? uri.toString()
-        : uri.replace(queryParameters: {'token': token}).toString();
+    return AudioFileUrlResolver.mediaUrl(
+      '/api/media/stream/$hash',
+      host,
+      StorageService.getString('auth_token') ?? '',
+    );
   }
 
   Future<Directory> _getTempAudioDirectory() async {
@@ -1551,8 +1917,14 @@ class _AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
   }
 
   @override
-  Future<void> skipToNext() => _service.skipToNext();
+  Future<void> skipToNext() async {
+    if (!_service.hasNext) return;
+    await _service.skipToNext();
+  }
 
   @override
-  Future<void> skipToPrevious() => _service.skipToPrevious();
+  Future<void> skipToPrevious() async {
+    if (!_service.hasPrevious) return;
+    await _service.skipToPrevious();
+  }
 }

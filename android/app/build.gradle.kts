@@ -1,4 +1,4 @@
-import java.util.Properties
+import hiraukan.ProductionSigning
 
 plugins {
     id("com.android.application")
@@ -7,26 +7,21 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-val keystoreProperties = Properties()
-val keystorePropertiesFile = rootProject.file("key.properties")
-if (keystorePropertiesFile.exists()) {
-    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
-}
-val releaseKeystoreFile = keystoreProperties.getProperty("storeFile")?.let(rootProject::file)
-val hasReleaseKeystore = releaseKeystoreFile?.exists() == true
+val production = ProductionSigning.load(
+    rootDir.parentFile, providers.environmentVariable("HIRAUKAN_PROD_SIGNING_FILE").orNull
+)
 
-// Keep the historical production applicationId so signed APKs can update
-// existing Hiraukan installations. CI may override it only for standalone
-// validation builds that intentionally coexist with production.
-val productionApplicationId = "com.meteor.kikoeruflutter"
-val applicationIdOverride = System.getenv("HIRAUAKAN_APPLICATION_ID")
-    ?.trim()
-    ?.takeIf { it.isNotEmpty() }
-val resolvedApplicationId = applicationIdOverride ?: productionApplicationId
-val isStandaloneValidationBuild =
-    resolvedApplicationId != productionApplicationId
+androidComponents {
+    beforeVariants(selector().withFlavor("distribution" to "prod").withBuildType("release")) {
+        it.enable = production != null
+    }
+}
 
 android {
+    // Only the userspace backend is used. Do not ship the root CLI tools.
+    packaging.jniLibs.excludes += setOf("**/libwg.so", "**/libwg-quick.so")
+    // Keep the Kotlin/Java namespace stable for now so native channel classes do not need to move.
+    // Android install identity is controlled by applicationId below.
     namespace = "com.meteor.kikoeruflutter"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
@@ -42,43 +37,57 @@ android {
     }
 
     defaultConfig {
-        applicationId = resolvedApplicationId
+        // Hiraukan owns a distinct Android identity instead of reusing KikoFlu's package.
+        applicationId = "com.noirero.hiraukan"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = "Hiraukan"
     }
 
     signingConfigs {
-        create("release") {
-            if (hasReleaseKeystore && releaseKeystoreFile != null) {
-                storeFile = releaseKeystoreFile
-                storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
+        create("hiraukanBeta") {
+            storeFile = rootProject.file("hiraukan-beta-key.jks")
+            storePassword = "hiraukan-test-only-2026"
+            keyAlias = "hiraukan-test"
+            keyPassword = "hiraukan-test-only-2026"
+        }
+        production?.let { props ->
+            create("hiraukanProduction") {
+                storeFile = File(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
             }
+        }
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("beta") {
+            dimension = "distribution"
+            applicationIdSuffix = ".beta"
+            versionNameSuffix = "-beta"
+            manifestPlaceholders["appLabel"] = "Hiraukan Beta"
+            signingConfig = signingConfigs.getByName("hiraukanBeta")
+        }
+        create("prod") {
+            dimension = "distribution"
+            manifestPlaceholders["appLabel"] = "Hiraukan"
+            signingConfig = signingConfigs.findByName("hiraukanProduction")
         }
     }
 
     buildTypes {
         release {
-            signingConfig = when {
-                hasReleaseKeystore -> signingConfigs.getByName("release")
-                isStandaloneValidationBuild -> signingConfigs.getByName("debug")
-                else -> throw GradleException(
-                    "Production release build requires the historical Hiraukan signing keystore. " +
-                        "Refusing to create com.meteor.kikoeruflutter with a debug certificate."
-                )
-            }
+            // Signing is selected by flavor. Beta uses a stable beta-only key;
+            // prod is signed only when the permanent release key is provided.
         }
         debug {
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 }
@@ -87,14 +96,24 @@ flutter {
     source = "../.."
 }
 
+// just_audio 0.9.44 is compiled against Media3 1.4.1. Keep all Media3
+// artifacts aligned on 1.6.1, which contains the 32-bit FLAC extractor fix,
+// while retaining Android's native AudioTrack playback backend.
 dependencies {
-    // flutter_local_notifications and related Java APIs require desugaring.
+    implementation("androidx.webkit:webkit:1.14.0")
+    implementation("me.zhanghai.android.libarchive:library:1.1.6")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
+    // flutter_local_notifications 10+ requires core library desugaring on
+    // Android even when scheduled notifications are not used.
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 
-    // local_auth requires a FragmentActivity/AppCompat-compatible host.
+    // local_auth's biometric prompt requires an AppCompat-compatible Activity
+    // theme. Declare it explicitly instead of relying on a transitive AndroidX
+    // dependency so the theme resources stay deterministic across plugin updates.
     implementation("androidx.appcompat:appcompat:1.8.0")
 
-    // Keep Media3 aligned for just_audio and the 32-bit FLAC extractor fix.
+
     val media3Version = "1.6.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")

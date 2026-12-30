@@ -208,20 +208,15 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
                 SettingsSectionCard(
                   child: SettingsListTile(
                     icon: Icons.notifications_outlined,
-                    iconColor: _notificationGranted
-                        ? Colors.green
-                        : Theme.of(context).colorScheme.primary,
                     iconSize: 32,
                     title: S.of(context).notificationPermission,
                     subtitle: _notificationGranted
                         ? S.of(context).notificationGrantedStatus
                         : S.of(context).notificationDeniedStatus,
                     trailing: _notificationGranted
-                        ? const Icon(Icons.check_circle, color: Colors.green)
-                        : FilledButton(
-                            onPressed: _requestNotificationPermission,
-                            child: Text(S.of(context).requestPermission),
-                          ),
+                        ? Icon(Icons.check_circle, color: Theme.of(context).colorScheme.primary)
+                        : const Icon(Icons.chevron_right),
+                    onTap: _notificationGranted ? null : _requestNotificationPermission,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -230,20 +225,15 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
                 SettingsSectionCard(
                   child: SettingsListTile(
                     icon: Icons.battery_charging_full,
-                    iconColor: _ignoreBatteryOptimizationsGranted
-                        ? Colors.green
-                        : Theme.of(context).colorScheme.primary,
                     iconSize: 32,
                     title: S.of(context).backgroundRunningPermission,
                     subtitle: _ignoreBatteryOptimizationsGranted
                         ? S.of(context).backgroundGrantedStatus
                         : S.of(context).notificationDeniedStatus,
                     trailing: _ignoreBatteryOptimizationsGranted
-                        ? const Icon(Icons.check_circle, color: Colors.green)
-                        : FilledButton(
-                            onPressed: _requestIgnoreBatteryOptimizations,
-                            child: Text(S.of(context).requestPermission),
-                          ),
+                        ? Icon(Icons.check_circle, color: Theme.of(context).colorScheme.primary)
+                        : const Icon(Icons.chevron_right),
+                    onTap: _ignoreBatteryOptimizationsGranted ? null : _requestIgnoreBatteryOptimizations,
                   ),
                 ),
               ],

@@ -3,8 +3,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
-import 'audio_format_settings_screen.dart';
-import 'blocked_items_screen.dart';
 import 'llm_settings_screen.dart';
 import '../models/audio_gain_settings.dart';
 import '../models/audio_tap_playlist_mode.dart';
@@ -22,518 +20,391 @@ import '../widgets/sort_dialog.dart';
 import '../widgets/confirmation_dialog.dart';
 import '../widgets/common_input_dialog.dart';
 
-/// 偏好设置页面
-class PreferencesScreen extends ConsumerWidget {
-  const PreferencesScreen({super.key});
+Future<void> showAudioTapPlaylistModeDialog(
+  BuildContext pageContext,
+  WidgetRef ref,
+) async {
+  final currentMode = await ref
+      .read(audioTapPlaylistModeProvider.notifier)
+      .getMode();
+  if (!pageContext.mounted) return;
 
-  Future<void> _showAudioTapPlaylistModeDialog(
-    BuildContext pageContext,
-    WidgetRef ref,
-  ) async {
-    final currentMode = await ref
-        .read(audioTapPlaylistModeProvider.notifier)
-        .getMode();
-    if (!pageContext.mounted) return;
+  AudioTapPlaylistMode? selectedMode;
+  await showDialog<void>(
+    context: pageContext,
+    builder: (dialogContext) => CommonOptionDialog<AudioTapPlaylistMode>(
+      title: S.of(dialogContext).audioTapPlaylistMode,
+      description: S.of(dialogContext).selectAudioTapPlaylistMode,
+      icon: Icons.playlist_play,
+      value: currentMode,
+      options: [
+        for (final mode in AudioTapPlaylistMode.values)
+          RadioOption(
+            value: mode,
+            title: Text(mode.localizedName(dialogContext)),
+            subtitle: Text(mode.localizedDescription(dialogContext)),
+          ),
+      ],
+      onChanged: (value) async {
+        selectedMode = value;
+        await ref.read(audioTapPlaylistModeProvider.notifier).updateMode(value);
+        return true;
+      },
+    ),
+  );
 
-    AudioTapPlaylistMode? selectedMode;
-    await showDialog<void>(
-      context: pageContext,
-      builder: (dialogContext) => CommonOptionDialog<AudioTapPlaylistMode>(
-        title: S.of(dialogContext).audioTapPlaylistMode,
-        description: S.of(dialogContext).selectAudioTapPlaylistMode,
-        icon: Icons.playlist_play,
-        value: currentMode,
-        options: [
-          for (final mode in AudioTapPlaylistMode.values)
-            RadioOption(
-              value: mode,
-              title: Text(mode.localizedName(dialogContext)),
-              subtitle: Text(mode.localizedDescription(dialogContext)),
-            ),
-        ],
-        onChanged: (value) async {
-          selectedMode = value;
-          await ref
-              .read(audioTapPlaylistModeProvider.notifier)
-              .updateMode(value);
-          return true;
-        },
-      ),
-    );
-
-    if (selectedMode != null && pageContext.mounted) {
-      SnackBarUtil.showSuccess(
-        pageContext,
-        S.of(pageContext).setToValue(selectedMode!.localizedName(pageContext)),
-      );
-    }
-  }
-
-  void _showSubtitleLibraryPriorityDialog(
-    BuildContext pageContext,
-    WidgetRef ref,
-  ) {
-    final currentPriority = ref.read(subtitleLibraryPriorityProvider);
-
-    showDialog(
-      context: pageContext,
-      builder: (dialogContext) => CommonOptionDialog<SubtitleLibraryPriority>(
-        title: S.of(dialogContext).subtitleLibraryPriority,
-        icon: Icons.library_books,
-        description: S.of(dialogContext).selectSubtitlePriority,
-        value: currentPriority,
-        options: [
-          for (final priority in SubtitleLibraryPriority.values)
-            RadioOption(
-              value: priority,
-              title: Text(priority.localizedName(dialogContext)),
-              subtitle: Text(
-                priority == SubtitleLibraryPriority.highest
-                    ? S.of(dialogContext).subtitlePriorityHighestDesc
-                    : S.of(dialogContext).subtitlePriorityLowestDesc,
-              ),
-            ),
-        ],
-        onChanged: (value) {
-          ref
-              .read(subtitleLibraryPriorityProvider.notifier)
-              .updatePriority(value);
-          SnackBarUtil.showSuccess(
-            pageContext,
-            S.of(pageContext).setToValue(value.localizedName(pageContext)),
-          );
-          return true;
-        },
-      ),
+  if (selectedMode != null && pageContext.mounted) {
+    SnackBarUtil.showSuccess(
+      pageContext,
+      S.of(pageContext).setToValue(selectedMode!.localizedName(pageContext)),
     );
   }
+}
 
-  void _showDefaultSortDialog(BuildContext context, WidgetRef ref) {
-    final currentSort = ref.read(defaultSortProvider);
+void showSubtitleLibraryPriorityDialog(
+  BuildContext pageContext,
+  WidgetRef ref,
+) {
+  final currentPriority = ref.read(subtitleLibraryPriorityProvider);
 
-    showDialog(
-      context: context,
-      builder: (context) => CommonSortDialog(
-        title: S.of(context).defaultSortSettings,
-        currentOption: currentSort.order,
-        currentDirection: currentSort.direction,
-        availableOptions: SortOrder.values
-            .where((option) => option != SortOrder.updatedAt)
-            .toList(),
-        onSort: (option, direction) {
-          ref
-              .read(defaultSortProvider.notifier)
-              .updateDefaultSort(option, direction);
-          SnackBarUtil.showSuccess(context, S.of(context).defaultSortUpdated);
-        },
-        autoClose: false,
-      ),
-    );
-  }
-
-  void _showTranslationSourceDialog(BuildContext pageContext, WidgetRef ref) {
-    final currentSource = ref.read(translationSourceProvider);
-
-    showDialog(
-      context: pageContext,
-      builder: (dialogContext) => CommonOptionDialog<TranslationSource>(
-        title: S.of(dialogContext).translationSourceSettings,
-        icon: Icons.translate,
-        description: S.of(dialogContext).selectTranslationProvider,
-        value: currentSource,
-        options: [
-          for (final source in TranslationSource.values)
-            RadioOption(
-              value: source,
-              title: Text(source.localizedName(dialogContext)),
-              subtitle: Text(
-                _getTranslationSourceDescription(dialogContext, source),
-              ),
+  showDialog(
+    context: pageContext,
+    builder: (dialogContext) => CommonOptionDialog<SubtitleLibraryPriority>(
+      title: S.of(dialogContext).subtitleLibraryPriority,
+      icon: Icons.library_books,
+      description: S.of(dialogContext).selectSubtitlePriority,
+      value: currentPriority,
+      options: [
+        for (final priority in SubtitleLibraryPriority.values)
+          RadioOption(
+            value: priority,
+            title: Text(priority.localizedName(dialogContext)),
+            subtitle: Text(
+              priority == SubtitleLibraryPriority.highest
+                  ? S.of(dialogContext).subtitlePriorityHighestDesc
+                  : S.of(dialogContext).subtitlePriorityLowestDesc,
             ),
-        ],
-        onChanged: (value) async {
-          if (value == TranslationSource.llm) {
-            final llmSettings = ref.read(llmSettingsProvider);
-            if (llmSettings.apiKey.isEmpty) {
-              final shouldConfigure = await showCommonConfirmationDialog(
-                context: dialogContext,
-                title: S.of(dialogContext).needsConfiguration,
-                content: Text(S.of(dialogContext).llmConfigRequiredMessage),
-                confirmLabel: S.of(dialogContext).goToConfigure,
-                variant: ConfirmationDialogVariant.warning,
+          ),
+      ],
+      onChanged: (value) {
+        ref
+            .read(subtitleLibraryPriorityProvider.notifier)
+            .updatePriority(value);
+        SnackBarUtil.showSuccess(
+          pageContext,
+          S.of(pageContext).setToValue(value.localizedName(pageContext)),
+        );
+        return true;
+      },
+    ),
+  );
+}
+
+void showDefaultSortDialog(BuildContext context, WidgetRef ref) {
+  final currentSort = ref.read(defaultSortProvider);
+
+  showDialog(
+    context: context,
+    builder: (context) => CommonSortDialog(
+      title: S.of(context).defaultSortSettings,
+      currentOption: currentSort.order,
+      currentDirection: currentSort.direction,
+      availableOptions: SortOrder.values
+          .where((option) => option != SortOrder.updatedAt)
+          .toList(),
+      onSort: (option, direction) {
+        ref
+            .read(defaultSortProvider.notifier)
+            .updateDefaultSort(option, direction);
+        SnackBarUtil.showSuccess(context, S.of(context).defaultSortUpdated);
+      },
+      autoClose: false,
+    ),
+  );
+}
+
+void showTranslationSourceDialog(BuildContext pageContext, WidgetRef ref) {
+  final currentSource = ref.read(translationSourceProvider);
+
+  showDialog(
+    context: pageContext,
+    builder: (dialogContext) => CommonOptionDialog<TranslationSource>(
+      title: S.of(dialogContext).translationSourceSettings,
+      icon: Icons.translate,
+      description: S.of(dialogContext).selectTranslationProvider,
+      value: currentSource,
+      options: [
+        for (final source in TranslationSource.values)
+          RadioOption(
+            value: source,
+            title: Text(source.localizedName(dialogContext)),
+            subtitle: Text(
+              _getTranslationSourceDescription(dialogContext, source),
+            ),
+          ),
+      ],
+      onChanged: (value) async {
+        if (value == TranslationSource.llm) {
+          final llmSettings = ref.read(llmSettingsProvider);
+          if (llmSettings.apiKey.isEmpty) {
+            final shouldConfigure = await showCommonConfirmationDialog(
+              context: dialogContext,
+              title: S.of(dialogContext).needsConfiguration,
+              content: Text(S.of(dialogContext).llmConfigRequiredMessage),
+              confirmLabel: S.of(dialogContext).goToConfigure,
+              variant: ConfirmationDialogVariant.warning,
+            );
+
+            if (shouldConfigure && dialogContext.mounted) {
+              final navigator = Navigator.of(dialogContext);
+              navigator.pop();
+              await navigator.push(
+                MaterialPageRoute(
+                  builder: (context) => const LLMSettingsScreen(),
+                ),
               );
 
-              if (shouldConfigure && dialogContext.mounted) {
-                final navigator = Navigator.of(dialogContext);
-                navigator.pop();
-                await navigator.push(
-                  MaterialPageRoute(
-                    builder: (context) => const LLMSettingsScreen(),
-                  ),
+              final newSettings = ref.read(llmSettingsProvider);
+              if (newSettings.apiKey.isNotEmpty && pageContext.mounted) {
+                ref
+                    .read(translationSourceProvider.notifier)
+                    .updateSource(TranslationSource.llm);
+                SnackBarUtil.showSuccess(
+                  pageContext,
+                  S.of(pageContext).autoSwitchedToLlm,
                 );
-
-                final newSettings = ref.read(llmSettingsProvider);
-                if (newSettings.apiKey.isNotEmpty && pageContext.mounted) {
-                  ref
-                      .read(translationSourceProvider.notifier)
-                      .updateSource(TranslationSource.llm);
-                  SnackBarUtil.showSuccess(
-                    pageContext,
-                    S.of(pageContext).autoSwitchedToLlm,
-                  );
-                }
               }
-              return false;
             }
-          }
-
-          ref.read(translationSourceProvider.notifier).updateSource(value);
-          SnackBarUtil.showSuccess(
-            pageContext,
-            S.of(pageContext).setToValue(value.localizedName(pageContext)),
-          );
-          return true;
-        },
-      ),
-    );
-  }
-
-  void _showTranslationTargetLanguageDialog(
-    BuildContext pageContext,
-    WidgetRef ref,
-  ) {
-    final translationSource = ref.read(translationSourceProvider);
-    final preferences = ref.read(translationLanguagePreferencesProvider);
-    final customLanguageEnabled = translationSource == TranslationSource.llm;
-    final currentLanguage = preferences.targetLanguage;
-    final groupValue =
-        currentLanguage == TranslationTargetLanguage.custom &&
-            !customLanguageEnabled
-        ? TranslationTargetLanguage.followApp
-        : currentLanguage;
-    const options = TranslationTargetLanguage.values;
-
-    showDialog(
-      context: pageContext,
-      builder: (dialogContext) => CommonOptionDialog<TranslationTargetLanguage>(
-        title: S.of(dialogContext).translationTargetLanguage,
-        icon: Icons.language,
-        description: S.of(dialogContext).selectTranslationTargetLanguage,
-        value: groupValue,
-        options: [
-          for (final language in options)
-            RadioOption(
-              value: language,
-              enabled:
-                  customLanguageEnabled ||
-                  language != TranslationTargetLanguage.custom,
-              title: Text(
-                _languageOptionLabel(
-                  dialogContext,
-                  language.localizedName(dialogContext),
-                  language == TranslationTargetLanguage.custom
-                      ? preferences.customTargetLanguage
-                      : null,
-                ),
-              ),
-              subtitle:
-                  language == TranslationTargetLanguage.custom &&
-                      !customLanguageEnabled
-                  ? Text(S.of(dialogContext).translationCustomTargetRequiresLlm)
-                  : null,
-            ),
-        ],
-        onChanged: (value) async {
-          if (value == TranslationTargetLanguage.custom &&
-              !customLanguageEnabled) {
             return false;
           }
-          if (value == TranslationTargetLanguage.custom) {
-            final customLanguage = await _showCustomLanguageDialog(
-              pageContext,
-              title: S.of(pageContext).translationCustomTargetLanguage,
-              initialValue: preferences.customTargetLanguage,
-            );
-            if (customLanguage == null) return false;
-            await ref
-                .read(translationLanguagePreferencesProvider.notifier)
-                .updateCustomTargetLanguage(customLanguage);
-          }
+        }
 
+        ref.read(translationSourceProvider.notifier).updateSource(value);
+        SnackBarUtil.showSuccess(
+          pageContext,
+          S.of(pageContext).setToValue(value.localizedName(pageContext)),
+        );
+        return true;
+      },
+    ),
+  );
+}
+
+void showTranslationTargetLanguageDialog(
+  BuildContext pageContext,
+  WidgetRef ref,
+) {
+  final translationSource = ref.read(translationSourceProvider);
+  final preferences = ref.read(translationLanguagePreferencesProvider);
+  final customLanguageEnabled = translationSource == TranslationSource.llm;
+  final currentLanguage = preferences.targetLanguage;
+  final groupValue =
+      currentLanguage == TranslationTargetLanguage.custom &&
+          !customLanguageEnabled
+      ? TranslationTargetLanguage.followApp
+      : currentLanguage;
+  const options = TranslationTargetLanguage.values;
+
+  showDialog(
+    context: pageContext,
+    builder: (dialogContext) => CommonOptionDialog<TranslationTargetLanguage>(
+      title: S.of(dialogContext).translationTargetLanguage,
+      icon: Icons.language,
+      description: S.of(dialogContext).selectTranslationTargetLanguage,
+      value: groupValue,
+      options: [
+        for (final language in options)
+          RadioOption(
+            value: language,
+            enabled:
+                customLanguageEnabled ||
+                language != TranslationTargetLanguage.custom,
+            title: Text(
+              _languageOptionLabel(
+                dialogContext,
+                language.localizedName(dialogContext),
+                language == TranslationTargetLanguage.custom
+                    ? preferences.customTargetLanguage
+                    : null,
+              ),
+            ),
+            subtitle:
+                language == TranslationTargetLanguage.custom &&
+                    !customLanguageEnabled
+                ? Text(S.of(dialogContext).translationCustomTargetRequiresLlm)
+                : null,
+          ),
+      ],
+      onChanged: (value) async {
+        if (value == TranslationTargetLanguage.custom &&
+            !customLanguageEnabled) {
+          return false;
+        }
+        if (value == TranslationTargetLanguage.custom) {
+          final customLanguage = await _showCustomLanguageDialog(
+            pageContext,
+            title: S.of(pageContext).translationCustomTargetLanguage,
+            initialValue: preferences.customTargetLanguage,
+          );
+          if (customLanguage == null) return false;
           await ref
               .read(translationLanguagePreferencesProvider.notifier)
-              .updateTargetLanguage(value);
-          if (!pageContext.mounted) return false;
-          SnackBarUtil.showSuccess(
-            pageContext,
-            S.of(pageContext).setToValue(value.localizedName(pageContext)),
-          );
-          return true;
-        },
-      ),
-    );
-  }
+              .updateCustomTargetLanguage(customLanguage);
+        }
 
-  Future<String?> _showCustomLanguageDialog(
-    BuildContext context, {
-    required String title,
-    required String initialValue,
-  }) async {
-    final result = await showCommonTextInputDialog(
-      context,
-      title: title,
-      labelText: S.of(context).translationCustomLanguageHint,
-      hintText: S.of(context).translationCustomLanguageHint,
-      confirmLabel: S.of(context).confirm,
-      initialValue: initialValue,
-      icon: Icons.language,
-      validator: (value) => value.isEmpty
-          ? S.of(context).translationCustomLanguageHint
-          : null,
-    );
-    return result?.trim().isEmpty == true ? null : result?.trim();
-  }
+        await ref
+            .read(translationLanguagePreferencesProvider.notifier)
+            .updateTargetLanguage(value);
+        if (!pageContext.mounted) return false;
+        SnackBarUtil.showSuccess(
+          pageContext,
+          S.of(pageContext).setToValue(value.localizedName(pageContext)),
+        );
+        return true;
+      },
+    ),
+  );
+}
 
-  String _languageOptionLabel(
-    BuildContext context,
-    String label,
-    String? customValue,
-  ) {
-    final trimmedValue = customValue?.trim();
-    if (trimmedValue == null || trimmedValue.isEmpty) {
-      return label;
-    }
-    return S.of(context).translationCustomLanguageLabel(trimmedValue);
-  }
+Future<String?> _showCustomLanguageDialog(
+  BuildContext context, {
+  required String title,
+  required String initialValue,
+}) async {
+  final result = await showCommonTextInputDialog(
+    context,
+    title: title,
+    labelText: S.of(context).translationCustomLanguageHint,
+    hintText: S.of(context).translationCustomLanguageHint,
+    confirmLabel: S.of(context).confirm,
+    initialValue: initialValue,
+    icon: Icons.language,
+    validator: (value) =>
+        value.isEmpty ? S.of(context).translationCustomLanguageHint : null,
+  );
+  return result?.trim().isEmpty == true ? null : result?.trim();
+}
 
-  /// 预加载阈值的当前展示文案
-  String _preloadValueLabel(
-    BuildContext context,
-    PreloadNextSettings settings,
-  ) {
-    final s = S.of(context);
-    switch (settings.mode) {
-      case PreloadThresholdMode.off:
-        return s.preloadOptionOff;
-      case PreloadThresholdMode.seconds10:
-        return s.preloadOptionSeconds(10);
-      case PreloadThresholdMode.seconds20:
-        return s.preloadOptionSeconds(20);
-      case PreloadThresholdMode.seconds30:
-        return s.preloadOptionSeconds(30);
-      case PreloadThresholdMode.custom:
-        return s.preloadCustomValueLabel(settings.customSeconds);
-    }
+String _languageOptionLabel(
+  BuildContext context,
+  String label,
+  String? customValue,
+) {
+  final trimmedValue = customValue?.trim();
+  if (trimmedValue == null || trimmedValue.isEmpty) {
+    return label;
   }
+  return S.of(context).translationCustomLanguageLabel(trimmedValue);
+}
 
-  void _showPreloadThresholdDialog(BuildContext pageContext) {
-    showDialog<void>(
-      context: pageContext,
-      builder: (_) => _PreloadThresholdDialog(pageContext: pageContext),
-    );
+/// 预加载阈值的当前展示文案
+String preloadValueLabel(BuildContext context, PreloadNextSettings settings) {
+  final s = S.of(context);
+  switch (settings.mode) {
+    case PreloadThresholdMode.off:
+      return s.preloadOptionOff;
+    case PreloadThresholdMode.seconds10:
+      return s.preloadOptionSeconds(10);
+    case PreloadThresholdMode.seconds20:
+      return s.preloadOptionSeconds(20);
+    case PreloadThresholdMode.seconds30:
+      return s.preloadOptionSeconds(30);
+    case PreloadThresholdMode.custom:
+      return s.preloadCustomValueLabel(settings.customSeconds);
   }
+}
 
-  String _targetLanguageLabel(
-    BuildContext context,
-    TranslationLanguagePreferences preferences,
-    bool customLanguageEnabled,
-  ) {
-    if (preferences.targetLanguage == TranslationTargetLanguage.custom &&
-        !customLanguageEnabled) {
-      return TranslationTargetLanguage.followApp.localizedName(context);
-    }
-    if (preferences.targetLanguage == TranslationTargetLanguage.custom &&
-        preferences.customTargetLanguage.isNotEmpty) {
-      return S
-          .of(context)
-          .translationCustomLanguageLabel(preferences.customTargetLanguage);
-    }
-    return preferences.targetLanguage.localizedName(context);
-  }
+void showPreloadThresholdDialog(BuildContext pageContext) {
+  showDialog<void>(
+    context: pageContext,
+    builder: (_) => _PreloadThresholdDialog(pageContext: pageContext),
+  );
+}
 
-  String _getTranslationSourceDescription(
-    BuildContext context,
-    TranslationSource source,
-  ) {
-    final s = S.of(context);
-    switch (source) {
-      case TranslationSource.google:
-        return s.translationDescGoogle;
-      case TranslationSource.youdao:
-        return s.translationDescYoudao;
-      case TranslationSource.microsoft:
-        return s.translationDescMicrosoft;
-      case TranslationSource.llm:
-        return s.translationDescLlm;
-    }
+String targetLanguageLabel(
+  BuildContext context,
+  TranslationLanguagePreferences preferences,
+  bool customLanguageEnabled,
+) {
+  if (preferences.targetLanguage == TranslationTargetLanguage.custom &&
+      !customLanguageEnabled) {
+    return TranslationTargetLanguage.followApp.localizedName(context);
   }
+  if (preferences.targetLanguage == TranslationTargetLanguage.custom &&
+      preferences.customTargetLanguage.isNotEmpty) {
+    return S
+        .of(context)
+        .translationCustomLanguageLabel(preferences.customTargetLanguage);
+  }
+  return preferences.targetLanguage.localizedName(context);
+}
 
-  void _showProxySettingsDialog(BuildContext context) {
-    showDialog<void>(
-      context: context,
-      builder: (_) => const _ProxySettingsDialog(),
-    );
+String _getTranslationSourceDescription(
+  BuildContext context,
+  TranslationSource source,
+) {
+  final s = S.of(context);
+  switch (source) {
+    case TranslationSource.freeOnline:
+      return Localizations.localeOf(context).languageCode == 'id'
+          ? 'Gratis dan online, tanpa kunci API.'
+          : 'Free online translation without an API key.';
+    case TranslationSource.google:
+      return s.translationDescGoogle;
+    case TranslationSource.youdao:
+      return s.translationDescYoudao;
+    case TranslationSource.microsoft:
+      return s.translationDescMicrosoft;
+    case TranslationSource.llm:
+      return s.translationDescLlm;
   }
+}
 
-  Widget _buildProxySettings(BuildContext context, WidgetRef ref) {
-    final proxySettings = ref.watch(proxySettingsProvider);
-    return SettingsListTile(
-      icon: Icons.vpn_lock_outlined,
-      title: S.of(context).proxySettingsOptional,
-      subtitle: proxySettings.mode.localizedDescription(context),
-      trailing: Text(proxySettings.mode.localizedName(context)),
-      onTap: () => _showProxySettingsDialog(context),
-    );
-  }
+void showProxySettingsDialog(BuildContext context) {
+  showDialog<void>(
+    context: context,
+    builder: (_) => const _ProxySettingsDialog(),
+  );
+}
+
+void showPageSizeDialog(BuildContext context, WidgetRef ref, int pageSize) {
+  showDialog<void>(
+    context: context,
+    builder: (dialogContext) => CommonOptionDialog<int>(
+      title: S.of(dialogContext).pageSizeSettings,
+      icon: Icons.format_list_numbered,
+      value: pageSize,
+      options: [
+        for (final value in [20, 40, 60, 100])
+          RadioOption(value: value, title: Text(value.toString())),
+      ],
+      onChanged: (value) {
+        ref.read(pageSizeProvider.notifier).updatePageSize(value);
+        return true;
+      },
+    ),
+  );
+}
+
+class AdvancedAudioScreen extends ConsumerWidget {
+  const AdvancedAudioScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final priority = ref.watch(subtitleLibraryPriorityProvider);
-    final defaultSort = ref.watch(defaultSortProvider);
-    final translationSource = ref.watch(translationSourceProvider);
-    final translationLanguagePreferences = ref.watch(
-      translationLanguagePreferencesProvider,
-    );
-    final autoSaveTranslatedLyrics = ref.watch(
-      autoSaveTranslatedLyricsProvider,
-    );
-    final preloadSettings = ref.watch(preloadNextSettingsProvider);
-    final audioTapPlaylistMode = ref.watch(audioTapPlaylistModeProvider);
-
     return SettingsSubpageScaffold(
-      title: S.of(context).preferenceSettings,
+      title: Localizations.localeOf(context).languageCode == 'id'
+          ? 'Audio lanjutan'
+          : 'Advanced audio',
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           SettingsSectionList(
             children: [
-              SettingsNavigationTile(
-                icon: Icons.translate,
-                title: S.of(context).translationSource,
-                subtitle: S
-                    .of(context)
-                    .currentSettingLabel(
-                      translationSource.localizedName(context),
-                    ),
-                onTap: () => _showTranslationSourceDialog(context, ref),
-              ),
-              SettingsNavigationTile(
-                icon: Icons.language,
-                title: S.of(context).translationTargetLanguage,
-                subtitle: S.of(context).currentSettingLabel(
-                      _targetLanguageLabel(
-                        context,
-                        translationLanguagePreferences,
-                        translationSource == TranslationSource.llm,
-                      ),
-                    ),
-                onTap: () => _showTranslationTargetLanguageDialog(context, ref),
-              ),
-              SettingsSwitchTile(
-                icon: Icons.save_alt,
-                title: S.of(context).autoSaveTranslatedLyrics,
-                subtitle: S.of(context).autoSaveTranslatedLyricsDesc,
-                value: autoSaveTranslatedLyrics,
-                onChanged: (enabled) => ref
-                    .read(autoSaveTranslatedLyricsProvider.notifier)
-                    .setEnabled(enabled),
-              ),
-              if (translationSource == TranslationSource.llm)
-                SettingsNavigationTile(
-                  icon: Icons.settings_input_component,
-                  title: S.of(context).llmSettings,
-                  subtitle: S.of(context).llmSettingsSubtitle,
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (context) => const LLMSettingsScreen(),
-                      ),
-                    );
-                  },
-                ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          SettingsSectionList(
-            children: [
-              SettingsNavigationTile(
-                icon: Icons.library_books,
-                title: S.of(context).subtitleLibraryPriority,
-                subtitle: S
-                    .of(context)
-                    .currentSettingLabel(priority.localizedName(context)),
-                onTap: () => _showSubtitleLibraryPriorityDialog(context, ref),
-              ),
-              SettingsNavigationTile(
-                icon: Icons.sort,
-                title: S.of(context).defaultSortSettingTitle,
-                subtitle:
-                    '${defaultSort.order.localizedLabel(context)} - ${defaultSort.direction.localizedLabel(context)}',
-                onTap: () => _showDefaultSortDialog(context, ref),
-              ),
-              SettingsNavigationTile(
-                icon: Icons.block,
-                title: S.of(context).blockingSettings,
-                subtitle: S.of(context).blockingSettingsSubtitle,
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (context) => const BlockedItemsScreen(),
-                    ),
-                  );
-                },
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          SettingsSectionList(
-            children: [
-              SettingsNavigationTile(
-                icon: Icons.playlist_play,
-                title: S.of(context).audioTapPlaylistMode,
-                subtitle: S
-                    .of(context)
-                    .currentSettingLabel(
-                      audioTapPlaylistMode.localizedName(context),
-                    ),
-                onTap: () => _showAudioTapPlaylistModeDialog(context, ref),
-              ),
-              SettingsNavigationTile(
-                icon: Icons.audio_file,
-                title: S.of(context).audioFormatPreference,
-                subtitle: S.of(context).audioFormatSubtitle,
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (context) => const AudioFormatSettingsScreen(),
-                    ),
-                  );
-                },
-              ),
-              SettingsNavigationTile(
-                icon: Icons.fast_forward,
-                title: S.of(context).preloadNextTitle,
-                subtitle: S
-                    .of(context)
-                    .currentSettingLabel(
-                      _preloadValueLabel(context, preloadSettings),
-                    ),
-                onTap: () => _showPreloadThresholdDialog(context),
-              ),
               if (_supportsAudioGain(Theme.of(context).platform))
-                _AudioGainSettingsTile(ref: ref),
-              SettingsSwitchTile(
-                icon: Icons.screen_lock_portrait,
-                title: S.of(context).keepScreenAwake,
-                subtitle: S.of(context).keepScreenAwakeDesc,
-                value: ref.watch(keepScreenAwakeProvider),
-                onChanged: (value) {
-                  ref.read(keepScreenAwakeProvider.notifier).setEnabled(value);
-                },
-              ),
+                const _AudioGainSettingsTile(),
               if (Theme.of(context).platform == TargetPlatform.android ||
                   Theme.of(context).platform == TargetPlatform.iOS)
-                _AudioHapticsSettingsTile(ref: ref),
+                const _AudioHapticsSettingsTile(),
               // 仅在 Android, Windows 和 macOS 平台上显示音频直通设置
               if (Theme.of(context).platform == TargetPlatform.android ||
                   Theme.of(context).platform == TargetPlatform.windows ||
@@ -579,8 +450,6 @@ class PreferencesScreen extends ConsumerWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 16),
-          SettingsSectionCard(child: _buildProxySettings(context, ref)),
         ],
       ),
     );
@@ -595,10 +464,8 @@ class PreferencesScreen extends ConsumerWidget {
   }
 }
 
-class _AudioGainSettingsTile extends StatelessWidget {
-  const _AudioGainSettingsTile({required this.ref});
-
-  final WidgetRef ref;
+class _AudioGainSettingsTile extends ConsumerWidget {
+  const _AudioGainSettingsTile();
 
   String _valueLabel(double decibels) {
     if (decibels == 0) return '0 dB';
@@ -608,7 +475,7 @@ class _AudioGainSettingsTile extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(audioGainSettingsProvider);
     final notifier = ref.read(audioGainSettingsProvider.notifier);
     final passthroughEnabled = ref.watch(audioPassthroughProvider);
@@ -668,13 +535,11 @@ class _AudioGainSettingsTile extends StatelessWidget {
   }
 }
 
-class _AudioHapticsSettingsTile extends StatelessWidget {
-  const _AudioHapticsSettingsTile({required this.ref});
-
-  final WidgetRef ref;
+class _AudioHapticsSettingsTile extends ConsumerWidget {
+  const _AudioHapticsSettingsTile();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(audioHapticsSettingsProvider);
     final notifier = ref.read(audioHapticsSettingsProvider.notifier);
     final colorScheme = Theme.of(context).colorScheme;
@@ -799,29 +664,8 @@ class _PreloadThresholdDialogState
     final updated = ref.read(preloadNextSettingsProvider);
     SnackBarUtil.showSuccess(
       pageContext,
-      S
-          .of(pageContext)
-          .setToValue(_preloadValueLabelForSettings(pageContext, updated)),
+      S.of(pageContext).setToValue(preloadValueLabel(pageContext, updated)),
     );
-  }
-
-  String _preloadValueLabelForSettings(
-    BuildContext context,
-    PreloadNextSettings settings,
-  ) {
-    final s = S.of(context);
-    switch (settings.mode) {
-      case PreloadThresholdMode.off:
-        return s.preloadOptionOff;
-      case PreloadThresholdMode.seconds10:
-        return s.preloadOptionSeconds(10);
-      case PreloadThresholdMode.seconds20:
-        return s.preloadOptionSeconds(20);
-      case PreloadThresholdMode.seconds30:
-        return s.preloadOptionSeconds(30);
-      case PreloadThresholdMode.custom:
-        return s.preloadCustomValueLabel(settings.customSeconds);
-    }
   }
 
   @override

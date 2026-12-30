@@ -9,7 +9,7 @@ import '../sources/unified_source_registry.dart';
 import '../utils/responsive_grid_helper.dart';
 import '../utils/work_cover_prefetch.dart';
 import 'enhanced_work_card.dart';
-import 'unified_source_filter_bar.dart';
+import 'home_artwork_work_card.dart';
 import 'unified_work_card.dart';
 import 'virtualized_sliver_collection.dart';
 
@@ -42,7 +42,7 @@ class WorksGridView extends ConsumerWidget {
     this.physics,
     this.showInlineLoadingIndicator = false,
     this.unifiedSourcesEnabled = false,
-    this.showUnifiedSourceFilterBar = true,
+    this.useHomeArtworkCards = false,
   });
 
   final List<Work> works;
@@ -76,9 +76,7 @@ class WorksGridView extends ConsumerWidget {
   /// during an earlier federated search.
   final bool unifiedSourcesEnabled;
 
-  /// Search owns the multi-source filter bar. Home supplies its own single-
-  /// source + SFW/NSFW selector, so it disables this automatic search bar.
-  final bool showUnifiedSourceFilterBar;
+  final bool useHomeArtworkCards;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -86,13 +84,6 @@ class WorksGridView extends ConsumerWidget {
     final auth = ref.watch(
       authProvider.select((state) => (state.host ?? '', state.token ?? '')),
     );
-    final hasUnifiedWorks = unifiedSourcesEnabled &&
-        works.any((work) => UnifiedSourceRegistry.instance.contains(work.id));
-    final effectiveSliversBefore = <Widget>[
-      ...sliversBefore,
-      if (showUnifiedSourceFilterBar && hasUnifiedWorks)
-        const SliverToBoxAdapter(child: UnifiedSourceFilterBar()),
-    ];
 
     return LayoutBuilder(builder: (context, constraints) {
       final mediaSize = MediaQuery.sizeOf(context);
@@ -103,8 +94,8 @@ class WorksGridView extends ConsumerWidget {
           ? constraints.maxHeight.clamp(0.0, mediaSize.height).toDouble()
           : mediaSize.height;
       final isLandscape = availableWidth > availableHeight;
-      // More breathing room around cover artwork keeps the multi-source feed
-      // aligned with the calmer Hiraukan visual language.
+      // Keep the calmer Hiraukan spacing from the validated main UI refresh
+      // while preserving Beta's artwork-first home cards.
       final spacing = isLandscape ? 20.0 : 12.0;
       final defaultPadding = spacing;
       final collectionPadding = padding ?? EdgeInsets.all(defaultPadding);
@@ -137,7 +128,7 @@ class WorksGridView extends ConsumerWidget {
       return VirtualizedSliverCollection<Work>(
         controller: scrollController,
         pageStorageKey: pageStorageKey,
-        sliversBefore: effectiveSliversBefore,
+        sliversBefore: sliversBefore,
         items: works,
         itemId: (work) => work.id,
         itemBuilder: (context, work, index) {
@@ -145,6 +136,14 @@ class WorksGridView extends ConsumerWidget {
               UnifiedSourceRegistry.instance.contains(work.id)) {
             return UnifiedWorkCard(
               key: ValueKey('unified_${work.id}'),
+              work: work,
+              crossAxisCount: crossAxisCount,
+              isListLayout: layoutType == LayoutType.list,
+            );
+          }
+          if (useHomeArtworkCards) {
+            return HomeArtworkWorkCard(
+              key: ValueKey('home_${work.id}'),
               work: work,
               crossAxisCount: crossAxisCount,
               isListLayout: layoutType == LayoutType.list,

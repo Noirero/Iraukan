@@ -3,7 +3,7 @@ description: A cross-platform Flutter app for browsing and playing Kikoeru serve
 
 publish_to: 'none'
 
-version: 3.8.2+3008002
+version: 3.8.2
 
 environment:
   sdk: '>=3.12.1 <4.0.0'
@@ -26,6 +26,7 @@ dependencies:
 
   # Network & API
   dio: ^5.4.0
+  html: ^0.15.6
   connectivity_plus: ^5.0.2
   http: ^1.6.0
   translator: ^1.0.0

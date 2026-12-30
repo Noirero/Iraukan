@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,11 +7,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/auth_provider.dart';
 import '../providers/proxy_provider.dart';
 import '../services/kikoeru_api_service.dart';
+import '../services/hiraukan_update.dart';
 import '../utils/server_utils.dart';
 import '../utils/snackbar_util.dart';
 import '../utils/l10n_extensions.dart';
 import '../../l10n/app_localizations.dart';
 import '../services/proxy_config.dart';
+import '../services/vpn_controller.dart';
+import 'vpn_screen.dart';
 import '../widgets/responsive_dialog.dart';
 import '../widgets/radio_option_group.dart';
 import '../widgets/settings_option_dialog.dart';
@@ -325,6 +330,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (Platform.isAndroid) VpnTile(onReturn: () {
+                  if (dialogContext.mounted) {
+                    setDialogState(() => proxyMode = ref.read(proxySettingsProvider).mode);
+                  }
+                }),
+                if (VpnController.instance.wanted)
+                  Text(vpnProxyNotice(context))
+                else
                 CompactRadioOptionGroup<ProxyMode>(
                   groupValue: proxyMode,
                   options: [
@@ -683,14 +696,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               // Logo/Header
-              Container(
-                height: 120,
-                margin: const EdgeInsets.only(bottom: 48),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 48),
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Image.asset(
                       'assets/icons/app_icon_login.png',
+                      color: Theme.of(context).colorScheme.primary,
                       width: 64,
                       height: 64,
                       errorBuilder: (context, error, stackTrace) {
@@ -704,7 +717,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'KikoFlu',
+                      Distribution.current.product,
+                      textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.headlineMedium
                           ?.copyWith(
                             color: Theme.of(context).colorScheme.primary,
@@ -731,13 +745,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           // 左侧：Logo区域
           Expanded(
             flex: 2,
-            child: Container(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Image.asset(
                     'assets/icons/app_icon_login.png',
+                    color: Theme.of(context).colorScheme.primary,
                     width: 80,
                     height: 80,
                     errorBuilder: (context, error, stackTrace) {
@@ -751,7 +766,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    'KikoFlu',
+                    Distribution.current.product,
+                    textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.headlineLarge?.copyWith(
                       color: Theme.of(context).colorScheme.primary,
                       fontWeight: FontWeight.bold,

@@ -1,6 +1,22 @@
 import 'dart:convert';
 
 class SourceHtmlParser {
+  static bool unavailableCatalog(String html) =>
+      html.trim().isEmpty || html.contains('/cdn-cgi/challenge-platform/') ||
+      RegExp(r'^(Just a moment|Attention Required|Verify you are human)', caseSensitive: false)
+          .hasMatch(extractTitle(html) ?? '');
+
+  // Only a whole query can be shorthand. Never normalize numbers in titles,
+  // URLs, provider-local IDs or the advanced query language.
+  static String? rjQuery(String input) {
+    final match = RegExp(r'^(?:rj[\s-]*)?(\d(?:[\s-]?\d){4,11})$', caseSensitive: false)
+        .firstMatch(input.trim());
+    if (match == null) return null;
+    final digits = match[1]!.replaceAll(RegExp(r'[\s-]'), '').replaceFirst(RegExp('^0+'), '');
+    if (digits.isEmpty || digits.length > 10) return null;
+    return 'RJ${digits.padLeft(digits.length > 6 ? 8 : 6, '0')}';
+  }
+
   static final RegExp _rjPattern = RegExp(
     r'\b(?:RJ|BJ|VJ)0*\d{5,10}\b',
     caseSensitive: false,
@@ -18,6 +34,30 @@ class SourceHtmlParser {
     final prefix = raw.substring(0, 2);
     final digits = raw.substring(2).replaceFirst(RegExp(r'^0+(?=\d)'), '');
     return '$prefix$digits';
+  }
+
+  // Restored permalinks may include private query parameters or fragments.
+  static Uri publicDetailUri(String url, String baseUrl, String expected) {
+    final uri = Uri.parse(url);
+    if (uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        uri.host.isEmpty ||
+        (uri.origin != baseUrl && uri.origin != baseUrl.replaceFirst('://', '://www.'))) {
+      throw const FormatException('Invalid detail origin');
+    }
+    requireMatchingWork(expected, uri.path);
+    return Uri.parse('${uri.origin}${uri.path}');
+  }
+
+  static void requireMatchingWork(String expected, String? actual) {
+    if (conflictsWithWork(canonicalMatchKey(expected), actual)) {
+      throw const FormatException('Provider returned another work');
+    }
+  }
+
+  static bool conflictsWithWork(String? key, String? value) {
+    final found = canonicalMatchKey(value);
+    return key != null && found != null && key != found;
   }
 
   /// Stable Work.id for a logical unified work.
@@ -119,6 +159,15 @@ class SourceHtmlParser {
   }
 
   static String? extractFirstImage(String html, {Uri? base}) {
+    final poster = RegExp(
+      r'''<video\b[^>]*poster=["']([^"']+)["']''',
+      caseSensitive: false,
+    ).firstMatch(html);
+    if (poster != null) {
+      final resolved = resolveUrl(poster.group(1), base: base);
+      if (resolved != null && resolved.isNotEmpty) return resolved;
+    }
+
     final meta = extractMetaContent(html, 'og:image');
     if (meta != null && meta.isNotEmpty) return resolveUrl(meta, base: base);
 
@@ -150,6 +199,34 @@ class SourceHtmlParser {
         final resolved = resolveUrl(raw, base: base);
         if (resolved != null &&
             (resolved.startsWith('http://') || resolved.startsWith('https://'))) {
+          urls.add(resolved);
+        }
+      }
+    }
+    return urls.toList(growable: false);
+  }
+
+  static List<String> extractPlayableUrls(String html, {Uri? base}) {
+    final urls = <String>{...extractAudioUrls(html, base: base)};
+    final normalized = html.replaceAll(r'\/', '/');
+    final patterns = <RegExp>[
+      RegExp(
+        r'''(?:src|href|file|url)\s*[:=]\s*["']([^"']+\.m3u8(?:\?[^"']*)?)["']''',
+        caseSensitive: false,
+      ),
+      RegExp(
+        r'''(https?://[^\s"'<>]+\.m3u8(?:\?[^\s"'<>]*)?)''',
+        caseSensitive: false,
+      ),
+    ];
+
+    for (final pattern in patterns) {
+      for (final match in pattern.allMatches(normalized)) {
+        final raw = decodeEntities(match.group(1)!);
+        final resolved = resolveUrl(raw, base: base);
+        if (resolved != null &&
+            (resolved.startsWith('http://') ||
+                resolved.startsWith('https://'))) {
           urls.add(resolved);
         }
       }

@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="com.noirero.hiraukan.beta" />
+    </queries>
+    <application>
+        <provider android:name="com.meteor.kikoeruflutter.RouteFixture"
+            android:authorities="com.noirero.hiraukan.beta.test.routes"
+            android:exported="true" />
+        <service android:name="com.meteor.kikoeruflutter.RouteFixture$ExternalVpn"
+            android:permission="android.permission.BIND_VPN_SERVICE" android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.VpnService"/>
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

@@ -1,7 +1,7 @@
 {
   "@@locale": "en",
 
-  "appTitle": "KikoFlu",
+  "appTitle": "Hiraukan",
 
   "navHome": "Home",
   "navSearch": "Search",
@@ -672,7 +672,6 @@
   "showMetadata": "Show Metadata",
   "relatedRecommendations": "Related Works",
 
-  "myTabsDisplaySettings": "My Page Tab Settings",
   "showTab": "Show Tab",
   "tabOrder": "Tab Order",
 
@@ -1472,7 +1471,7 @@
   "showSubtitleTagOnCard": "Show subtitle tag on work card",
   "showAgeRatingOnCard": "Show age rating on work card",
 
-  "myTabsDisplaySettings": "\"My\" Page Settings",
+  "myTabsDisplaySettings": "ASMR.one Library Tabs",
   "showOnlineMarks": "Show online marked works",
   "cannotBeDisabled": "Cannot be disabled",
   "showPlaylists": "Show created playlists",

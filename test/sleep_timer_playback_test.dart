@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
+import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/services/vpn_route.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _first = AudioTrack(
   id: '1',
@@ -18,6 +23,10 @@ const _second = AudioTrack(
 );
 
 class _Player extends Fake implements AudioPlayer {
+  @override
+  Stream<PlaybackEvent> get playbackEventStream => const Stream.empty();
+  @override
+  AudioSource? get audioSource => null;
   final states = StreamController<PlayerState>.broadcast();
   int plays = 0;
   int seeks = 0;
@@ -34,9 +43,14 @@ class _Player extends Fake implements AudioPlayer {
   @override
   Stream<PlayerState> get playerStateStream => states.stream;
   @override
-  Stream<Duration> get positionStream => const Stream.empty();
+  Stream<Duration> get positionStream => positions.stream;
+  final positions = StreamController<Duration>.broadcast();
   @override
   Stream<Duration?> get durationStream => const Stream.empty();
+  @override
+  Duration get duration => const Duration(minutes: 10);
+  @override
+  Duration position = Duration.zero;
 
   void complete() {
     processingState = ProcessingState.completed;
@@ -59,6 +73,7 @@ class _Player extends Fake implements AudioPlayer {
   Future<void> seek(Duration? position, {int? index}) async {
     seeks++;
     await seeking?.future;
+    this.position = position ?? Duration.zero;
     processingState = ProcessingState.ready;
   }
 
@@ -80,7 +95,10 @@ class _Player extends Fake implements AudioPlayer {
   Future<void> setLoopMode(LoopMode mode) async {}
 
   @override
-  Future<void> dispose() => states.close();
+  Future<void> dispose() async {
+    await positions.close();
+    await states.close();
+  }
 }
 
 // Keep persistence out of these tests while exercising the real playback logic.
@@ -94,6 +112,72 @@ class _Service extends AudioPlayerService {
 }
 
 void main() {
+  // Track completion writes progress and the next URL reads session settings.
+  late Directory temp;
+  setUpAll(() async {
+    temp = await Directory.systemTemp.createTemp('sleep-playback-');
+    Hive.init(temp.path);
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.init();
+  });
+  tearDownAll(() async {
+    await Hive.close();
+    await temp.delete(recursive: true);
+  });
+
+  testWidgets('active chapter advances without a reload or rewind; skips seek the shared stream', (t) async {
+    final player = _Player();
+    final service = _Service(player, queue: []);
+    final names = <String?>[];
+    service.currentTrackStream.listen((track) => names.add(track?.title));
+    final tracks = [
+      for (var i = 0; i < 9; i++)
+        AudioTrack(
+          id: 'p$i', sourceTrackId: 'p$i', title: 'Part $i', hash: 'same',
+          sourceKey: 'japanese_asmr', sourceWorkId: 'RJ01778597',
+          url: 'https://v.weeab0o.xyz/RJ01778597.m3u8',
+          startOffset: Duration(seconds: i * 60), endOffset: Duration(seconds: (i + 1) * 60),
+        ),
+    ];
+    await service.updateQueue(tracks, startIndex: 3);
+    expect(player.position.inSeconds, 180);
+    await service.seek(const Duration(seconds: 7));
+    expect(player.position.inSeconds, 187);
+    player.positions.add(player.position = const Duration(milliseconds: 239950));
+    await t.pump();
+    expect(service.currentIndex, 3);
+    player.positions.add(player.position = const Duration(milliseconds: 240180));
+    await t.pump();
+    expect(service.currentIndex, 4);
+    expect(service.position.inMilliseconds, 180);
+    expect(names.last, 'Part 4');
+    expect([player.loads, player.seeks, player.plays], [1, 2, 0]);
+    await service.skipToNext();
+    expect(player.position.inSeconds, 300);
+    await service.skipToPrevious();
+    expect(player.position.inSeconds, 240);
+    await service.skipToIndex(0);
+    expect(player.position, Duration.zero);
+    expect(player.loads, 1);
+    await service.dispose();
+  });
+
+  testWidgets('VPN interruption ignores a late end of stream during remote playback', (tester) async {
+    final player = _Player();
+    final service = _Service(player, queue: [_first, _second]);
+    addTearDown(() => VpnRoute.blocked = false);
+    var ended = false;
+    service.trackEndStream.listen((_) => ended = true);
+    VpnRoute.close();
+    player.complete();
+    await tester.pump();
+    expect(ended, isFalse);
+    expect(service.currentTrack, _first);
+    expect(player.loads, 0);
+    expect(player.plays, 0);
+    await service.dispose();
+  });
+
   for (final mode in LoopMode.values) {
     testWidgets('normal playback still advances or repeats in $mode', (
       tester,
