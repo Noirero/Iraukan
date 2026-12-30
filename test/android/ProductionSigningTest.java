@@ -6,6 +6,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.Signature;
@@ -24,8 +25,7 @@ public final class ProductionSigningTest {
         }
     }
 
-    // Reprotect only the existing public test entry in memory. No key generation
-    // or file output. The production certificate checks below still reject Beta.
+    // Only the existing public test fixture, never a production key.
     static void testPasswords() throws Exception {
         var fixture = Files.readAllBytes(Path.of(".github/test-signing/hiraukan-test-key.jks.b64"));
         var password = Pattern.compile("storePassword = \"([^\"]+)\"")
@@ -39,9 +39,11 @@ public final class ProductionSigningTest {
         char[] storePassword = UUID.randomUUID().toString().toCharArray();
         char[] keyPassword = UUID.randomUUID().toString().toCharArray();
         beta.setKeyEntry(alias, entry, keyPassword, beta.getCertificateChain(alias));
+        beta.setCertificateEntry("certificate-only", beta.getCertificate(alias));
         var bytes = new ByteArrayOutputStream();
         beta.store(bytes, storePassword);
         byte[] encoded = bytes.toByteArray();
+        testDiagnostics(encoded, alias, new String(storePassword), new String(keyPassword));
         try {
             beta.load(new ByteArrayInputStream(encoded), keyPassword);
             throw new AssertionError("Accepted wrong store password");
@@ -66,6 +68,51 @@ public final class ProductionSigningTest {
         System.out.println("Verified PKCS12 signature with distinct passwords");
     }
 
+    private static void expectCode(String code, Runnable check) {
+        try {
+            check.run();
+            throw new AssertionError("Expected " + code);
+        } catch (IllegalArgumentException e) {
+            if (!code.equals(e.getMessage()) || e.getCause() != null) {
+                throw new AssertionError("Expected sanitized " + code);
+            }
+        }
+    }
+
+    private static void testDiagnostics(byte[] encoded, String alias, String store, String key) throws Exception {
+        Path dir = Files.createTempDirectory("public-fixture-");
+        Path p12 = dir.resolve("test.p12");
+        Path config = dir.resolve("test.properties");
+        try {
+            var mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+            Files.createFile(config, mode);
+            Files.createFile(p12, mode);
+            Files.write(p12, encoded);
+            Runnable load = () -> ProductionSigning.load(new File("."), config.toString());
+            for (String[] row : new String[][]{
+                    {"STORE_AUTH", alias, "incorrect", key},
+                    {"STORE_AUTH", alias, key, store},
+                    {"KEY_AUTH", alias, store, "incorrect"},
+                    {"ALIAS_NOT_FOUND", "missing", store, key},
+                    {"NOT_PRIVATE_KEY", "certificate-only", store, key},
+                    {"CERT_REJECTED", alias, store, key}
+            }) {
+                Files.writeString(config, "storeFile=" + p12 + "\nkeyAlias=" + row[1]
+                        + "\nstorePassword=" + row[2] + "\nkeyPassword=" + row[3]
+                        + "\ncertificateSha256=" + "a".repeat(64) + "\n");
+                expectCode(row[0], load);
+            }
+            Files.write(p12, java.util.Arrays.copyOf(encoded, encoded.length - 12));
+            expectCode("STORE_FORMAT", load);
+            Files.setPosixFilePermissions(config, PosixFilePermissions.fromString("rw-r--r--"));
+            expectCode("SIGNING_CONFIG", load);
+        } finally {
+            Files.deleteIfExists(config);
+            Files.deleteIfExists(p12);
+            Files.deleteIfExists(dir);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testPasswords();
         String fixture = "a".repeat(64);
@@ -77,6 +124,7 @@ public final class ProductionSigningTest {
         reject("KikoFlu", () -> ProductionSigning.checkCertificate(kiko, kiko, "CN=Old"));
         reject("debug", () -> ProductionSigning.checkCertificate(fixture, fixture, "C=US,CN=Android Debug"));
         reject("different pin", () -> ProductionSigning.checkCertificate(fixture, "b".repeat(64), "CN=Sample"));
+        expectCode("CERT_MISMATCH", () -> ProductionSigning.checkCertificate(fixture, "b".repeat(64), "CN=Sample"));
         reject("empty pin", () -> ProductionSigning.checkCertificate(fixture, "", "CN=Sample"));
         ProductionSigning.checkCertificate(fixture, fixture.toUpperCase(), "CN=Sample");
     }
