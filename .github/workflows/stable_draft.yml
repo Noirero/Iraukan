@@ -75,11 +75,9 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/prepare_android_signing.sh
-          flutter build apk --no-pub --release --flavor prod --target-platform android-arm64 --split-per-abi \
-            --build-name="${{ steps.plan.outputs.version }}" --build-number="$BUILD_NUMBER" >/dev/null 2>&1 || {
-              echo "::error::Production build failed. Check the reviewed source and private signing setup."
-              exit 1
-            }
+          preflight_signing
+          private_build flutter build apk --no-pub --release --flavor prod --target-platform android-arm64 --split-per-abi \
+            --build-name="${{ steps.plan.outputs.version }}" --build-number="$BUILD_NUMBER"
           mkdir dist
           mv build/app/outputs/flutter-apk/app-arm64-v8a-prod-release.apk "dist/${{ steps.plan.outputs.file }}"
       - name: Verify APK and record its public metadata

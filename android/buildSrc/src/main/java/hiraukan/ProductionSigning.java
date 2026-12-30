@@ -1,12 +1,14 @@
 package hiraukan;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
+import java.security.UnrecoverableKeyException;
 import java.security.cert.X509Certificate;
 import java.util.HexFormat;
 import java.util.Properties;
@@ -18,10 +20,17 @@ public final class ProductionSigning {
     private static final String KIKOFLU = "b49fcc1a879b7dab15f223f7431dfbee447dbe268d1578fc549340c430ddc87f";
     private static final Pattern DEBUG = Pattern.compile("(?i)CN\\s*=\\s*Android\\s+Debug");
 
+    // Only fixed codes may cross the signing boundary. Never chain provider exceptions.
+    private static final class Failure extends IllegalArgumentException {
+        Failure(String code) { super(code); }
+    }
+
     static void checkCertificate(String actual, String expected, String subject) {
-        if (!actual.matches("[a-f0-9]{64}") || !actual.equalsIgnoreCase(expected)
-                || BETA.equals(actual) || KIKOFLU.equals(actual) || DEBUG.matcher(subject).find()) {
-            throw new IllegalArgumentException("Invalid Hiraukan production signing certificate.");
+        if (BETA.equals(actual) || KIKOFLU.equals(actual) || DEBUG.matcher(subject).find()) {
+            throw new Failure("CERT_REJECTED");
+        }
+        if (!actual.matches("[a-f0-9]{64}") || !actual.equalsIgnoreCase(expected)) {
+            throw new Failure("CERT_MISMATCH");
         }
     }
 
@@ -50,19 +59,51 @@ public final class ProductionSigning {
             }
             File file = external(checkout, props.getProperty("storeFile"));
             props.setProperty("storeFile", file.getPath());
-            KeyStore store = KeyStore.getInstance(file, props.getProperty("storePassword").toCharArray());
-            String alias = props.getProperty("keyAlias");
-            if (!(store.getKey(alias, props.getProperty("keyPassword").toCharArray()) instanceof PrivateKey)) {
-                throw new IllegalArgumentException();
+            KeyStore store;
+            try {
+                store = KeyStore.getInstance(file, props.getProperty("storePassword").toCharArray());
+            } catch (IOException e) {
+                // A failed integrity check can also mean damaged data.
+                throw new Failure(e.getCause() instanceof UnrecoverableKeyException
+                        ? "STORE_AUTH" : "STORE_FORMAT");
+            } catch (java.security.KeyStoreException e) {
+                throw new Failure("STORE_FORMAT");
             }
-            X509Certificate cert = (X509Certificate) store.getCertificate(alias);
-            cert.checkValidity();
+            if (!"PKCS12".equalsIgnoreCase(store.getType())) throw new Failure("STORE_FORMAT");
+            String alias = props.getProperty("keyAlias");
+            if (!store.containsAlias(alias)) throw new Failure("ALIAS_NOT_FOUND");
+            try {
+                if (!(store.getKey(alias, props.getProperty("keyPassword").toCharArray()) instanceof PrivateKey)) {
+                    throw new Failure("NOT_PRIVATE_KEY");
+                }
+            } catch (UnrecoverableKeyException e) {
+                throw new Failure("KEY_AUTH");
+            }
+            if (!(store.getCertificate(alias) instanceof X509Certificate cert)) throw new Failure("CERT_REJECTED");
+            try {
+                cert.checkValidity();
+            } catch (java.security.cert.CertificateException e) {
+                throw new Failure("CERT_REJECTED");
+            }
             String actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
             checkCertificate(actual, props.getProperty("certificateSha256"), cert.getSubjectX500Principal().getName());
             return props;
+        } catch (Failure failure) {
+            throw failure;
         } catch (Exception ignored) {
-            // Never forward parser/key-store errors containing private file contents.
-            throw new IllegalArgumentException("Invalid private Hiraukan signing inputs or certificate.");
+            throw new Failure("SIGNING_CONFIG");
+        }
+    }
+
+    // Run the same checks before Flutter starts. Gradle still validates independently.
+    public static void main(String[] args) {
+        try {
+            if (load(new File("."), System.getenv("HIRAUKAN_PROD_SIGNING_FILE")) == null) {
+                throw new Failure("SIGNING_CONFIG");
+            }
+        } catch (Failure failure) {
+            System.out.println(failure.getMessage());
+            System.exit(1);
         }
     }
 }
