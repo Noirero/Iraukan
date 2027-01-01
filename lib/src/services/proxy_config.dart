@@ -83,12 +83,10 @@ class ProxyConfig {
       mode = _parseMode(storedMode) ?? ProxyMode.system;
       address = storedAddress;
     } else {
-      // Migrate the old boolean setting without treating an empty or invalid
-      // address as an enabled manual proxy.
+      // Preserve an explicit proxy requirement even if the address needs repair.
       final oldEnabled = prefs?.getBool(_keyEnabled) ?? false;
-      final migratedManual = oldEnabled && storedAddress.isNotEmpty;
-      mode = migratedManual ? ProxyMode.manual : ProxyMode.system;
-      address = migratedManual ? storedAddress : '';
+      mode = oldEnabled ? ProxyMode.manual : ProxyMode.system;
+      address = oldEnabled ? storedAddress : '';
       if (prefs != null) {
         try {
           await _persist(prefs);
@@ -103,8 +101,10 @@ class ProxyConfig {
 
   /// 保存配置（同时更新内存中的值）
   static Future<void> saveMode(ProxyMode newMode, String newAddress) async {
+    final normalized = normalizeAddress(newAddress);
+    if (normalized == null && (newMode == ProxyMode.manual || newAddress.trim().isNotEmpty)) return;
     mode = newMode;
-    address = normalizeAddress(newAddress) ?? '';
+    address = normalized ?? '';
     try {
       final prefs = await SharedPreferences.getInstance();
       await _persist(prefs);
@@ -168,6 +168,9 @@ class ProxyConfig {
             ? (_systemHttpProxy ?? _systemHttpsProxy)
             : (_systemHttpsProxy ?? _systemHttpProxy),
     };
+    if (mode == ProxyMode.manual && normalized == null) {
+      throw const SocketException('Manual proxy configuration incomplete');
+    }
     return normalized == null ? 'DIRECT' : 'PROXY $normalized';
   }
 
@@ -238,7 +241,7 @@ class ProxyConfig {
   /// Returns a canonical `host:port` value or null for malformed input.
   static String? normalizeAddress(String raw) {
     var value = raw.trim();
-    if (value.isEmpty || value.contains('@')) return null;
+    if (value.isEmpty || value.contains('@') || value.contains('%')) return null;
 
     final scheme = RegExp(
       r'^(https?)://',
@@ -271,13 +274,17 @@ class ProxyConfig {
       if (host.contains(':')) return null;
     }
 
+    if (!RegExp(r'^[0-9]+$').hasMatch(portText)) return null;
     final port = int.tryParse(portText);
     if (port == null || port < 1 || port > 65535) return null;
     if (host.isEmpty || RegExp(r'\s').hasMatch(host)) return null;
 
     final ip = InternetAddress.tryParse(host);
-    if (ip == null && !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$').hasMatch(host)) {
-      return null;
+    if (value.startsWith('[') && ip?.type != InternetAddressType.IPv6) return null;
+    if (ip == null) {
+      if (RegExp(r'^[0-9.]+$').hasMatch(host) || host.length > 253) return null;
+      final label = RegExp(r'^[a-zA-Z0-9](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9])?$');
+      if (!host.split('.').every(label.hasMatch)) return null;
     }
 
     return ip?.type == InternetAddressType.IPv6
