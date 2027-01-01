@@ -110,9 +110,42 @@ class DownloadService {
 
   Future<void> initialize() => _initialization ??= _initialize();
 
+  bool _deferredStartup = false;
+  bool get waitingForStorage => _deferredStartup;
+  bool _scanning = false;
+  int _fileOperations = 0;
+  int _diskRevision = 0;
+  int get diskRevision => _diskRevision;
+
   Future<void> _initialize() async {
+    try {
+      await DownloadPathService.recoverMove();
+    } on Object {
+      // The saved location remains authoritative even if cleanup must wait.
+      _log.warning('Download move cleanup deferred', tag: 'Download');
+    }
+    try {
+      await DownloadPathService.readableDirectory();
+    } on FileSystemException {
+      _deferredStartup = true;
+      await _loadTasks();
+      _emitTasks();
+      return;
+    }
+    await _restoreQueue();
+    try {
+      await reloadMetadataFromDisk();
+    } catch (e) {
+      _log.error('Startup scan failed: ${e.runtimeType}', tag: 'Download');
+    }
+    _initialized = true;
+    await _processQueue();
+  }
+
+  Future<void> _restoreQueue() async {
     await recoverMigration();
     await clearMigrationStages();
+    _deferredStartup = false;
     await _loadTasks();
     // 恢复未完成的下载任务
     for (final task in _tasks.toList()) {
@@ -142,20 +175,18 @@ class DownloadService {
         _restoredPending.add(task.id);
       }
     }
-    // 启动时从硬盘完全同步任务（静默执行）
-    try {
-      await reloadMetadataFromDisk();
-      _log.info('启动时同步完成', tag: 'Download');
-    } catch (e) {
-      _log.error('启动时同步失败: $e', tag: 'Download');
-      // 同步失败则保持当前状态，等待用户手动刷新
-    }
-    _initialized = true;
-    await _processQueue();
   }
 
-  bool get migrationBusy => hasActiveDownloads || _extracting ||
+  bool get locationBusy => (!_deferredStartup && hasActiveDownloads) ||
+      _scanning || _fileOperations > 0 || _extracting || _hls._adding.isNotEmpty ||
       _pendingTaskAdds.isNotEmpty || _runningDownloads.isNotEmpty;
+
+  bool get migrationBusy => DownloadPathService.moving || locationBusy;
+
+  Future<bool> get importPending async {
+    final prefs = await StorageService.getPrefs();
+    return prefs.containsKey(_migrationKey) || prefs.containsKey(_stagesKey);
+  }
 
   // A transfer may be killed between directory renames and the queue write.
   // The durable queue fingerprint tells startup which generation to keep.
@@ -167,7 +198,7 @@ class DownloadService {
   // user-selected download root by glob after a crash.
   Future<void> trackMigrationStages(Directory root, Iterable<Directory> stages) async {
     final prefs = await StorageService.getPrefs();
-    if (prefs.containsKey(_migrationKey) || prefs.containsKey(_stagesKey) ||
+    if (DownloadPathService.moving || prefs.containsKey(_migrationKey) || prefs.containsKey(_stagesKey) ||
         !await prefs.setStringList(_stagesKey, [
           root.path, for (final stage in stages) p.basename(stage.path),
         ])) {
@@ -470,7 +501,7 @@ class DownloadService {
     final downloadDir = await _getDownloadDirectory();
     final workDir = Directory(p.join(downloadDir.path, workId.toString()));
     if (!await workDir.exists()) {
-      await workDir.create(recursive: true);
+      await workDir.create();
     }
     return workDir.path;
   }
@@ -704,6 +735,12 @@ class DownloadService {
 
   Future<Directory?> _findExistingWorkDirectory(int workId) async {
     final downloadDir = await _getDownloadDirectory();
+    if (workId < 0) {
+      if (!_tasks.any((t) => t.workId == workId && isExtensionTask(t))) return null;
+      final dir = Directory(p.join(downloadDir.path, '$workId'));
+      return await FileSystemEntity.type(dir.path, followLinks: false) == FileSystemEntityType.directory
+          ? dir : null;
+    }
     if (!await downloadDir.exists()) {
       _log.warning('下载根目录不存在: ${downloadDir.path}', tag: 'Download');
       return null;
@@ -853,7 +890,13 @@ class DownloadService {
     return result;
   }
 
-  Future<int?> availableBytes() async => freeSpace((await _getDownloadDirectory()).path);
+  Future<int?> availableBytes() async {
+    try {
+      return await freeSpace((await _getDownloadDirectory()).path);
+    } on FileSystemException {
+      return null;
+    }
+  }
 
   Future<void> restartBrowserTask(DownloadTask task) async {
     if (!task.fromBrowser || task.needsBrowser || task.error != 'restart') return;
@@ -896,6 +939,19 @@ class DownloadService {
     required int size,
     void Function(DownloadTask)? onReady,
   }) async {
+    if (DownloadPathService.moving || _deferredStartup) return EnqueueResult.unavailable;
+    _fileOperations++;
+    try {
+      return await _importEroVoice(workId, workTitle, name, source, size, onReady);
+    } on FileSystemException {
+      return EnqueueResult.unavailable;
+    } finally {
+      _fileOperations--;
+    }
+  }
+
+  Future<EnqueueResult> _importEroVoice(int workId, String workTitle, String name,
+      File source, int size, void Function(DownloadTask)? onReady) async {
     if (_isDisposing || !EroVoiceFile.supportedName(name) || size <= 0 ||
         !await EroVoiceFile.valid(source, name, expectedBytes: size, incoming: true)) {
       return EnqueueResult.unavailable;
@@ -1011,7 +1067,7 @@ class DownloadService {
   Future<int?> _stageResources(int workId, String workTitle, void Function(int) progress, {
     DownloadTask? archive,
   }) async {
-    if (_extracting) throw PlatformException(code: 'busy');
+    if (_extracting || DownloadPathService.moving || _deferredStartup) throw PlatformException(code: 'busy');
     _extracting = true;
     _cancelExtraction = false;
     Directory? scratch;
@@ -1149,7 +1205,7 @@ class DownloadService {
     Map<String, dynamic>? chapters,
   }) {
     hash = hash?.trim();
-    if (_isDisposing || hash == null || hash.isEmpty) {
+    if (_isDisposing || DownloadPathService.moving || _deferredStartup || hash == null || hash.isEmpty) {
       return Future.value(EnqueueResult.unavailable);
     }
     final safeFileName = relativePath != null && relativePath.isNotEmpty
@@ -1269,6 +1325,9 @@ class DownloadService {
       }
     }
 
+    // Existing pending/paused rows can refresh their URL without disk I/O.
+    // Check storage before a new transfer or cache copy can replace a row.
+    await DownloadPathService.readableDirectory();
     // EroVoice has no streaming cache. Only a verified download can complete it.
     final cachedPath = ero
         ? null
@@ -1348,7 +1407,8 @@ class DownloadService {
 
   /// 处理下载队列：确保活跃下载数不超过上限
   Future<void> _processQueue() async {
-    if (VpnRoute.blocked || !_initialized || _isDisposing || _isProcessingQueue) return;
+    if (VpnRoute.blocked || !_initialized || _isDisposing || _isProcessingQueue ||
+        DownloadPathService.moving) return;
     _isProcessingQueue = true;
     try {
       // 获取所有等待中的任务
@@ -1357,6 +1417,8 @@ class DownloadService {
           .toList();
 
       if (pendingTasks.isNotEmpty) {
+        final custom = DownloadPathService.getCustomPath();
+        if (custom != null && custom.isNotEmpty && !Directory(custom).existsSync()) return;
         _log.debug(
           '调度下载队列: ${pendingTasks.length} 个等待中, $_activeDownloadCount/$_maxConcurrentDownloads 个进行中',
           tag: 'Download',
@@ -1778,6 +1840,7 @@ class DownloadService {
   }
 
   Future<void> resumeTasks(Iterable<String> taskIds) async {
+    if (DownloadPathService.moving || _deferredStartup) return;
     final ids = taskIds.toSet();
     final selected = _tasks.where((task) =>
         ids.contains(task.id) &&
@@ -1803,6 +1866,7 @@ class DownloadService {
         tracks[task.workId] = const [];
       }
     }
+    if (DownloadPathService.moving) return;
     var changed = false;
     for (final task in selected) {
       if (!_tasks.any((current) => identical(task, current))) continue;
@@ -1829,6 +1893,16 @@ class DownloadService {
   }
 
   Future<void> deleteTask(String taskId) async {
+    if (DownloadPathService.moving || _deferredStartup) return;
+    _fileOperations++;
+    try {
+      await _deleteTask(taskId);
+    } finally {
+      _fileOperations--;
+    }
+  }
+
+  Future<void> _deleteTask(String taskId) async {
     final task = _tasks.cast<DownloadTask?>().firstWhere(
       (candidate) => candidate?.id == taskId,
       orElse: () => null,
@@ -1927,6 +2001,8 @@ class DownloadService {
     String relativePath, {
     String? workDirPath,
   }) async {
+    if (DownloadPathService.moving || _deferredStartup) throw const FileSystemException('Location busy');
+    _fileOperations++;
     try {
       final workDir = workDirPath ?? await _getWorkDownloadDirectory(workId);
       final file = File(
@@ -1981,6 +2057,8 @@ class DownloadService {
     } catch (e) {
       _log.error('删除文件失败: $e', tag: 'Download');
       rethrow;
+    } finally {
+      _fileOperations--;
     }
   }
 
@@ -2019,9 +2097,12 @@ class DownloadService {
         t.status == DownloadStatus.completed).singleOrNull;
     if (task == null || task.fileName.endsWith('.downloading')) return null;
 
-    final workDir = _workDirectoryForMetadata(
-      await _getDownloadDirectory(), workId, task.workMetadata,
-    );
+    Directory workDir;
+    try {
+      workDir = _workDirectoryForMetadata(await _getDownloadDirectory(), workId, task.workMetadata);
+    } on FileSystemException {
+      return null;
+    }
     // Restored task names may use different separators or ./ for one file.
     String destination(DownloadTask item) => DownloadFilePathService.localPathForRelativePath(
       rootPath: workDir.path, relativePath: item.fileName,
@@ -2534,7 +2615,7 @@ class DownloadService {
         _tasks
           ..clear()
           ..addAll(uniqueTasks.values);
-        if (taskIdsMigrated || uniqueTasks.length != loadedTasks.length) {
+        if (!_deferredStartup && (taskIdsMigrated || uniqueTasks.length != loadedTasks.length)) {
           await _saveTasks();
           _log.info(
             '已迁移下载任务身份并清理重复项: '
@@ -2568,23 +2649,20 @@ class DownloadService {
   /// 扫描硬盘文件系统，删除不存在的任务，添加新发现的文件
   /// 用于手动刷新，确保下载完成界面与硬盘文件完全一致
   Future<void> reloadMetadataFromDisk() async {
+    if (_scanning || DownloadPathService.moving) throw const FileSystemException('Location busy');
+    _scanning = true;
     try {
-      _log.info('开始从硬盘同步任务...', tag: 'Download');
-
-      // 获取下载目录
-      final downloadDir = await _getDownloadDirectory();
-      if (!await downloadDir.exists()) {
-        _log.warning('下载目录不存在，清空所有已完成任务', tag: 'Download');
-        _tasks.removeWhere((t) => t.status == DownloadStatus.completed);
-        _emitTasks();
-        await _saveTasks();
-        return;
+      final downloadDir = await DownloadPathService.readableDirectory();
+      final original = await downloadDir.resolveSymbolicLinks();
+      if (_deferredStartup) {
+        await _restoreQueue();
+        _initialized = true;
       }
 
       // 扫描硬盘上所有的作品文件夹
       final workFolders = <int, Directory>{};
       var ignoredDirectoryCount = 0;
-      await for (final entity in downloadDir.list()) {
+      await for (final entity in downloadDir.list(followLinks: false)) {
         if (entity is! Directory) continue;
 
         final folder = _localMetadataService.parseWorkFolder(entity);
@@ -2602,9 +2680,9 @@ class DownloadService {
       );
 
       // 第一步：删除硬盘上不存在的已完成任务
-      final tasksToRemove = <String>[];
-      for (final task in _tasks) {
-        if (task.status == DownloadStatus.completed) {
+      final tasksToRemove = <DownloadTask>[];
+      for (final task in _tasks.toList()) {
+        if (task.status == DownloadStatus.completed && DownloadPathService.canPrune) {
           // Provider-local/BJ/VJ identities have negative IDs. Verify only
           // the exact queued path; never import arbitrary negative folders.
           final workDir = task.workId < 0 && isExtensionTask(task)
@@ -2612,8 +2690,7 @@ class DownloadService {
               : workFolders[task.workId];
           if (workDir == null) {
             // 作品文件夹不存在，删除任务
-            tasksToRemove.add(task.id);
-            _log.warning('作品文件夹不存在，删除任务: ${task.workTitle}', tag: 'Download');
+            tasksToRemove.add(task);
           } else {
             // 检查文件是否存在
             final file = File(
@@ -2622,18 +2699,11 @@ class DownloadService {
                 relativePath: task.fileName,
               ),
             );
-            if (!await file.exists()) {
-              tasksToRemove.add(task.id);
-              _log.warning('文件不存在，删除任务: ${task.fileName}', tag: 'Download');
+            if (!await file.exists() && await _confirmedMissing(downloadDir, file)) {
+              tasksToRemove.add(task);
             }
           }
         }
-      }
-
-      // 执行删除
-      if (tasksToRemove.isNotEmpty) {
-        _tasks.removeWhere((t) => tasksToRemove.contains(t.id));
-        _log.info('删除了 ${tasksToRemove.length} 个不存在的任务', tag: 'Download');
       }
 
       // 第二步：检查并升级旧版本文件（没有元数据的文件）
@@ -2666,7 +2736,7 @@ class DownloadService {
 
         // 递归扫描文件夹中的所有文件
         Future<void> scanDirectory(Directory dir, String relativePath) async {
-          await for (final entity in dir.list()) {
+          await for (final entity in dir.list(followLinks: false)) {
             if (entity is File) {
               final fileName = entity.path.split(Platform.pathSeparator).last;
 
@@ -2732,6 +2802,11 @@ class DownloadService {
         await scanDirectory(workDir, '');
       }
 
+      // Do not apply a partial listing if storage disappeared mid-scan.
+      if (await (await DownloadPathService.readableDirectory()).resolveSymbolicLinks() != original) {
+        throw const FileSystemException('Download location changed');
+      }
+      _tasks.removeWhere(tasksToRemove.contains);
       // 添加新任务
       if (newTasks.isNotEmpty) {
         _tasks.addAll(newTasks);
@@ -2756,17 +2831,36 @@ class DownloadService {
       }
 
       // 通知更新并保存
+      _diskRevision++;
       _emitTasks();
       await _saveTasks();
+      if (_initialized) await _processQueue();
 
       _log.info(
         '同步完成：删除 ${tasksToRemove.length} 个，新增 ${newTasks.length} 个',
         tag: 'Download',
       );
     } catch (e) {
-      _log.error('从硬盘同步任务失败: $e', tag: 'Download');
+      _diskRevision++;
+      _emitTasks();
+      _log.error('Download scan failed: ${e.runtimeType}', tag: 'Download');
       rethrow;
+    } finally {
+      _scanning = false;
     }
+  }
+
+  // exists() also returns false on permission errors. Require a readable
+  // parent listing before treating a missing component as a deletion.
+  Future<bool> _confirmedMissing(Directory root, File file) async {
+    var parent = root;
+    for (final part in p.split(p.relative(file.path, from: root.path))) {
+      final path = p.join(parent.path, part);
+      if (!await parent.list(followLinks: false).any((e) => p.equals(e.path, path))) return true;
+      if (await FileSystemEntity.isLink(path)) return false;
+      parent = Directory(path);
+    }
+    return false;
   }
 
   void _emitTasks() {

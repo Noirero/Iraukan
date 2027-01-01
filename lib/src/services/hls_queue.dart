@@ -306,6 +306,7 @@ class HlsQueue {
   }
 
   Future<void> add(HlsMedia offer, HlsPlaylist media) async {
+    if (DownloadPathService.moving || queue._deferredStartup) throw HlsFailure.storage;
     if (_sources == null || VpnRoute.blocked) throw HlsFailure.route;
     var task = offer.task(media, _vpn!());
     if (!_adding.add(task.id)) return;
