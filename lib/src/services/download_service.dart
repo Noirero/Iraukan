@@ -1280,7 +1280,6 @@ class DownloadService {
     Map<String, dynamic>? workMetadata,
     String? coverUrl,
   }) async {
-    await DownloadPathService.readableDirectory();
     // 检查是否已存在
     final existingTask = _findTask(workId: workId, hash: hash, fileName: fileName);
     final uri = _httpUri(downloadUrl);
@@ -1326,6 +1325,9 @@ class DownloadService {
       }
     }
 
+    // Existing pending/paused rows can refresh their URL without disk I/O.
+    // Check storage before a new transfer or cache copy can replace a row.
+    await DownloadPathService.readableDirectory();
     // EroVoice has no streaming cache. Only a verified download can complete it.
     final cachedPath = ero
         ? null
