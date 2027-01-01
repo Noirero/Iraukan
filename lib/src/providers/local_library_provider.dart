@@ -61,9 +61,9 @@ final libraryDownloadsProvider = StreamProvider.autoDispose((ref) {
         stream.onCancel = subscription.cancel;
         stream.add(queue.tasks);
       })
-      .map((tasks) => tasks.where((t) => t.status == DownloadStatus.completed).toList())
-      .distinct(listEquals)
-      .asyncMap((tasks) => libraryDownloads(queue, tasks));
+      .map((tasks) => (queue.diskRevision, tasks.where((t) => t.status == DownloadStatus.completed).toList()))
+      .distinct((a, b) => a.$1 == b.$1 && listEquals(a.$2, b.$2))
+      .asyncMap((snapshot) => libraryDownloads(queue, snapshot.$2));
 });
 
 Future<List<LibraryDownload>> libraryDownloads(DownloadService queue, List<DownloadTask> tasks) async {

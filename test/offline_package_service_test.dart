@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart' show Archive, ArchiveFile, ZipEncoder;
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -17,10 +18,12 @@ import 'package:kikoeru_flutter/src/models/work.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/providers/auth_provider.dart';
 import 'package:kikoeru_flutter/src/providers/local_library_provider.dart';
+import 'package:kikoeru_flutter/src/screens/download_path_settings_screen.dart';
 import 'package:kikoeru_flutter/src/screens/downloads_screen.dart';
 import 'package:kikoeru_flutter/src/screens/user_scripts_screen.dart';
 import 'package:kikoeru_flutter/src/screens/work_detail_screen.dart';
 import 'package:kikoeru_flutter/src/services/cache_service.dart';
+import 'package:kikoeru_flutter/src/services/download_path_service.dart';
 import 'package:kikoeru_flutter/src/services/download_service.dart';
 import 'package:kikoeru_flutter/src/services/browser_transfer.dart';
 import 'package:kikoeru_flutter/src/services/script_source.dart';
@@ -220,6 +223,207 @@ void main() {
     if (ready) service.updateSession(host: _host);
     await service.initialize();
   }
+
+  group('download location', () {
+    const hash = 'ero_voice:BJ123456:0';
+    const relative = '-42/EroVoice/a.mp3';
+    final task = _task(hash, _done, url: _cdn).copyWith(
+      id: '-42:hash:$hash', workId: -42, fileName: 'EroVoice/a.mp3', totalBytes: _mp3.length,
+    );
+
+    Future<File> put(Directory dir, String path, List<int> bytes) async {
+      final file = await File('${dir.path}/$path').create(recursive: true);
+      return file.writeAsBytes(bytes);
+    }
+
+    Future<void> restart() async {
+      await service.dispose();
+      service = DownloadService.resetForTesting(network);
+      await service.initialize();
+    }
+
+    test('ENOSPC on the second work keeps both originals playable and the queue intact', () async {
+      final other = task.copyWith(id: '-43:hash:$hash', workId: -43);
+      final a = await put(downloads, relative, _mp3);
+      final b = await put(downloads, '-43/EroVoice/a.mp3', _mp3);
+      final target = await root.createTemp();
+      await restore([task, other], ready: false);
+      final saved = StorageService.getString('download_tasks');
+      var copies = 0;
+      final result = await DownloadPathService.moveWithCopy(target.path, (file, path) async {
+        if (++copies == 2) {
+          throw const FileSystemException('copy', '', OSError('No space left on device', 28));
+        }
+        return file.copy(path);
+      });
+      expect(copies, 2);
+      expect(result, MigrationResult.failed);
+      expect(DownloadPathService.getCustomPath(), downloads.path);
+      expect(StorageService.getString('download_tasks'), saved);
+      expect(await target.list().toList(), isEmpty);
+      await restart();
+      expect(await service.getDownloadedFilePath(-42, hash), a.path);
+      expect(await service.getDownloadedFilePath(-43, hash), b.path);
+      expect(await a.readAsBytes(), _mp3);
+      expect(await b.readAsBytes(), _mp3);
+    });
+
+    test('an owned negative folder keeps its metadata, source and playable audio after restart', () async {
+      final source = await put(downloads, relative, _mp3);
+      final meta = utf8.encode('{"id":-42,"title":"Offline fixture"}');
+      await put(downloads, '-42/work_metadata.json', meta);
+      final keep = await put(downloads, 'personal/note', [1]);
+      await put(downloads, 'subtitle_library/sub.vtt', [2]);
+      await restore([task], ready: false);
+      final saved = StorageService.getString('download_tasks');
+      final target = await root.createTemp();
+      expect(await DownloadPathService.setCustomPath(target.path), MigrationResult.moved);
+      expect(StorageService.getString('download_tasks'), saved);
+      expect(await source.exists(), isFalse);
+      expect(await keep.readAsBytes(), [1]);
+      expect(await File('${target.path}/subtitle_library/sub.vtt').readAsBytes(), [2]);
+      expect(await File('${target.path}/-42/work_metadata.json').readAsBytes(), meta);
+      await restart();
+      expect(service.tasks.single.workMetadata?['title'], 'Offline fixture');
+      expect(service.tasks.single.id, task.id);
+      expect(await service.getDownloadedFilePath(-42, hash), '${target.path}/$relative');
+      expect((await libraryDownloads(service, service.tasks)).single.offline, isTrue);
+      expect(network.requests, isEmpty);
+    });
+
+    test('unregistered negative IDs and unclaimed siblings never enter staging', () async {
+      final unknown = await put(downloads, '-77/EroVoice/a.mp3', _mp3);
+      final sibling = await put(downloads, '-42/EroVoice/private.mp3', _mp3);
+      await put(downloads, relative, _mp3);
+      await restore([task], ready: false);
+      final target = await root.createTemp();
+      expect(await DownloadPathService.setCustomPath(target.path), MigrationResult.unowned);
+      expect(await unknown.exists(), isTrue);
+      await unknown.parent.parent.delete(recursive: true);
+      expect(await DownloadPathService.setCustomPath(target.path), MigrationResult.unowned);
+      expect(await sibling.exists(), isTrue);
+      expect(await target.list().toList(), isEmpty);
+      expect(DownloadPathService.getCustomPath(), downloads.path);
+    });
+
+    test('different bytes of equal length and nested roots block publication', () async {
+      final old = await put(downloads, relative, _mp3);
+      final target = await root.createTemp();
+      final other = await put(target, relative, List.filled(_mp3.length, 1));
+      await restore([task], ready: false);
+      expect(await DownloadPathService.setCustomPath(target.path), MigrationResult.conflict);
+      expect(await DownloadPathService.setCustomPath(old.parent.path), MigrationResult.overlap);
+      expect(await old.readAsBytes(), _mp3);
+      expect(await other.readAsBytes(), List.filled(_mp3.length, 1));
+      expect(DownloadPathService.getCustomPath(), downloads.path);
+    });
+
+    test('restart discards only the interrupted stage; retry reuses a verified published copy', () async {
+      final old = await put(downloads, relative, _mp3);
+      final target = await root.createTemp();
+      final published = await put(target, relative, _mp3);
+      final stage = await target.createTemp('.hiraukan-move-');
+      final partial = await put(stage, 'partial', [1]);
+      final unrelated = await put(target, '.hiraukan-move-other/keep', [2]);
+      await StorageService.setString('download_location_move', jsonEncode({
+        'stage': stage.uri.pathSegments.where((s) => s.isNotEmpty).last,
+        'source': await downloads.resolveSymbolicLinks(),
+        'target': await target.resolveSymbolicLinks(),
+        'path': target.path, 'verified': {},
+      }));
+      await restore([task], ready: false);
+      expect(await partial.exists(), isFalse);
+      expect(await unrelated.exists(), isTrue);
+      expect(await old.exists(), isTrue);
+      expect(await published.readAsBytes(), _mp3);
+      expect(await DownloadPathService.setCustomPath(target.path), MigrationResult.moved);
+      expect(await service.getDownloadedFilePath(-42, hash), published.path);
+      expect(StorageService.getString('download_location_move'), isNull);
+    });
+
+    test('restart after switching checks both copies before source cleanup', () async {
+      final old = await put(downloads, relative, _mp3);
+      final target = await root.createTemp();
+      final published = await put(target, relative, _mp3);
+      final digest = sha256.convert(utf8.encode(jsonEncode([
+        ['EroVoice', ''],
+        ['EroVoice/a.mp3', sha256.convert(_mp3).toString()],
+      ]))).toString();
+      final journal = jsonEncode({
+        'stage': '.hiraukan-move-abc123', 'source': await downloads.resolveSymbolicLinks(),
+        'target': await target.resolveSymbolicLinks(), 'path': target.path, 'verified': {'-42': digest},
+      });
+      await StorageService.setString('custom_download_path', target.path);
+      await StorageService.setString('download_location_move', journal);
+      await old.writeAsBytes([7]);
+      await restore([task], ready: false);
+      expect(await old.readAsBytes(), [7]);
+      expect(await published.readAsBytes(), _mp3);
+      await old.writeAsBytes(_mp3);
+      await StorageService.setString('download_location_move', journal);
+      await restart();
+      expect(await old.exists(), isFalse);
+      expect(await service.getDownloadedFilePath(-42, hash), published.path);
+      expect(StorageService.getString('download_location_move'), isNull);
+    });
+
+    test('unmounted startup preserves pending and completed rows until reconnect', () async {
+      final file = await put(downloads, relative, _mp3);
+      final detached = await downloads.rename('${downloads.path}-detached');
+      final rows = [task, _task('waiting', _pending)];
+      await restore(rows, ready: false);
+      expect(StorageService.getString('download_tasks'), jsonEncode(rows));
+      expect(DownloadPathService.getCustomPath(), downloads.path);
+      expect(await service.getDownloadedFilePath(-42, hash), isNull);
+      expect((await libraryDownloads(service, service.tasks)).single.offline, isFalse);
+      await expectLater(service.reloadMetadataFromDisk(), throwsA(isA<FileSystemException>()));
+      expect(await service.addTask(workId: 42, workTitle: 'Test', fileName: 'x.mp3',
+          downloadUrl: '$_host/x.mp3', hash: 'x'), EnqueueResult.unavailable);
+      expect(await downloads.exists(), isFalse);
+      expect(network.requests, isEmpty);
+      await detached.rename(downloads.path);
+      await service.reloadMetadataFromDisk();
+      expect(await service.getDownloadedFilePath(-42, hash), file.path);
+      expect(service.tasks.map((t) => t.id), rows.map((t) => t.id));
+      expect((await libraryDownloads(service, service.tasks)).single.offline, isTrue);
+    });
+
+    test('permanently missing root requires explicit reset, preserving inaccessible rows', () async {
+      await downloads.delete();
+      await restore([task], ready: false);
+      expect(await DownloadPathService.migrateToDefaultPath(), MigrationResult.unavailable);
+      expect(DownloadPathService.getCustomPath(), downloads.path);
+      expect(await DownloadPathService.migrateToDefaultPath(withoutMove: true), MigrationResult.switched);
+      await restart();
+      expect(DownloadPathService.hasCustomPath(), isFalse);
+      expect(service.tasks.single.id, task.id);
+      expect(await service.getDownloadedFilePath(-42, hash), isNull);
+      expect((await libraryDownloads(service, service.tasks)).single.offline, isFalse);
+      expect(await downloads.exists(), isFalse);
+    });
+
+    for (final id in [true, false]) {
+      testWidgets('unavailable folder offers honest recovery (${id ? "id" : "en"})', (tester) async {
+        await tester.runAsync(() async {
+          await downloads.delete();
+          await restore([task], ready: false);
+        });
+        await tester.pumpWidget(ProviderScope(child: MaterialApp(
+          locale: Locale(id ? 'id' : 'en'),
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: const DownloadPathSettingsScreen(),
+        )));
+        await tester.pumpAndSettle();
+        expect(find.text(id
+            ? 'Lokasi unduhan tidak tersedia. Sambungkan kembali penyimpanan atau pilih lokasi lain.'
+            : 'Download location unavailable. Reconnect storage or choose another location.'), findsOneWidget);
+        expect(find.text(id ? 'Coba lagi' : 'Retry'), findsOneWidget);
+        expect(find.text(id ? 'Pilih lokasi lain' : 'Choose another location'), findsOneWidget);
+        expect(find.text(id ? 'Pulihkan lokasi bawaan' : 'Restore default location'), findsOneWidget);
+      });
+    }
+  });
 
   test('Confirmed browser file follows public redirects, forgets the link and restores offline', () async {
     await StorageService.setString('server_cookie', 'private-fixture');
