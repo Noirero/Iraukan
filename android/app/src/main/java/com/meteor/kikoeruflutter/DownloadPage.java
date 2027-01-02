@@ -61,6 +61,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
     private final FrameLayout root;
     private final MethodChannel channel;
+    private final DownloadAdFilter adFilter = new DownloadAdFilter();
     private WebView tab;
     private String downloadTarget;
     private final List<ScriptHandler> scripts = new ArrayList<>();
@@ -100,6 +101,14 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 case "scripts":
                     install(call.argument("scripts"));
                     tab.reload();
+                    break;
+                case "adFilter":
+                    String site = tab == null ? null : DownloadOrigin.host(tab.getUrl());
+                    if (site == null || !site.equals(call.argument("host"))) {
+                        result.success(false);
+                        return;
+                    }
+                    adFilter.setEnabled(site, Boolean.TRUE.equals(call.argument("enabled")));
                     break;
                 case "current":
                     String current = tab == null ? null : tab.getUrl();
@@ -317,8 +326,16 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             }
 
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                return DownloadOrigin.host(request.getUrl().toString()) != null
-                        ? null : new WebResourceResponse("text/plain", "UTF-8", null);
+                String url = request.getUrl().toString();
+                String host = DownloadOrigin.host(url);
+                boolean mainFrame = request.isForMainFrame();
+                // Subresources can arrive before the UI's navigation callbacks.
+                if (mainFrame) adFilter.pageChanged(host);
+                if (host == null) return new WebResourceResponse("text/plain", "UTF-8", null);
+                if (!mainFrame && adFilter.blocks(host, url, request.getRequestHeaders())) {
+                    return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content", null, null);
+                }
+                return null;
             }
 
             @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
@@ -376,6 +393,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
     private void destroy() {
         generation++;
+        adFilter.clear();
         downloadTarget = null;
         scripts.clear();
         scriptOrigins.clear();
