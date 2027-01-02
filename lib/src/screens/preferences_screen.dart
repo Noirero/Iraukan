@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +12,8 @@ import '../models/sort_options.dart';
 import '../providers/proxy_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/proxy_config.dart';
+import '../services/vpn_controller.dart';
+import 'vpn_screen.dart';
 import '../utils/l10n_extensions.dart';
 import '../utils/snackbar_util.dart';
 import '../widgets/radio_option_group.dart';
@@ -360,10 +364,21 @@ String _getTranslationSourceDescription(
   }
 }
 
-void showProxySettingsDialog(BuildContext context) {
-  showDialog<void>(
+String networkProxyTitle(BuildContext context) => switch (Localizations.localeOf(context).languageCode) {
+  'id' => 'Proksi jaringan',
+  'en' => 'Network proxy',
+  _ => S.of(context).proxySettingsOptional,
+};
+
+String incompleteProxyNotice(BuildContext context) =>
+    Localizations.localeOf(context).languageCode == 'id'
+        ? 'Konfigurasi belum lengkap. Masukkan alamat dan port proksi HTTP yang valid.'
+        : 'Configuration incomplete. Enter a valid HTTP proxy address and port.';
+
+Future<void> showProxySettingsDialog(BuildContext context, {TextEditingController? loginCookie}) {
+  return showDialog<void>(
     context: context,
-    builder: (_) => const _ProxySettingsDialog(),
+    builder: (_) => _ProxySettingsDialog(loginCookie: loginCookie),
   );
 }
 
@@ -784,7 +799,8 @@ class _PreloadThresholdDialogState
 }
 
 class _ProxySettingsDialog extends ConsumerStatefulWidget {
-  const _ProxySettingsDialog();
+  const _ProxySettingsDialog({this.loginCookie});
+  final TextEditingController? loginCookie;
 
   @override
   ConsumerState<_ProxySettingsDialog> createState() =>
@@ -795,7 +811,6 @@ class _ProxySettingsDialogState extends ConsumerState<_ProxySettingsDialog> {
   late final TextEditingController _controller;
   late final FocusNode _focusNode;
   late ProxyMode _proxyMode;
-  String? _errorText;
 
   @override
   void initState() {
@@ -804,60 +819,66 @@ class _ProxySettingsDialogState extends ConsumerState<_ProxySettingsDialog> {
     _controller = TextEditingController(text: settings.address);
     _focusNode = FocusNode();
     _proxyMode = settings.mode;
+    VpnController.instance.addListener(_vpnChanged);
+  }
+
+  void _vpnChanged() {
+    if (VpnController.instance.wanted) _resetDraft();
+    setState(() {});
+  }
+
+  void _resetDraft() {
+    final settings = ref.read(proxySettingsProvider);
+    _proxyMode = settings.mode;
+    _controller.text = settings.address;
   }
 
   @override
   void dispose() {
+    VpnController.instance.removeListener(_vpnChanged);
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();
   }
 
-  Future<bool> _saveAddress(BuildContext context) async {
-    if (_proxyMode != ProxyMode.manual) return true;
-
-    final accepted = await ref
-        .read(proxySettingsProvider.notifier)
-        .setAddress(_controller.text);
-    if (!mounted || !context.mounted) return false;
-    if (!accepted) {
-      _errorText = S.of(context).invalidProxyAddress;
-      return false;
+  Future<bool> _applyMode() async {
+    if (VpnController.instance.wanted) return false;
+    final manual = _proxyMode == ProxyMode.manual;
+    final address = manual ? ProxyConfig.normalizeAddress(_controller.text) : null;
+    if (manual && address == null) return false;
+    if (address != null && !_focusNode.hasFocus && _controller.text != address) {
+      _controller.text = address;
     }
-
-    _errorText = null;
-    final normalizedAddress = ref.read(proxySettingsProvider).address;
-    if (!_focusNode.hasFocus && _controller.text != normalizedAddress) {
-      _controller.text = normalizedAddress;
-    }
-    return true;
+    final active = ref.read(proxySettingsProvider);
+    if (active.mode == _proxyMode && (!manual || active.address == address)) return true;
+    return ref.read(proxySettingsProvider.notifier).setMode(_proxyMode, address: address);
   }
 
   Future<void> _closeDialog() async {
     _focusNode.unfocus();
-    final accepted = await _saveAddress(context);
-    if (!mounted) return;
-    if (accepted) {
+    final accepted = VpnController.instance.wanted || await _applyMode();
+    if (mounted && accepted && ModalRoute.of(context)?.isCurrent == true) {
       Navigator.of(context).pop();
-    } else {
-      setState(() {});
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final login = widget.loginCookie != null;
+    final locked = VpnController.instance.wanted;
+    final id = Localizations.localeOf(context).languageCode == 'id';
     return ResponsiveDialog(
       maxWidth: 520,
       titlePadding: const EdgeInsets.fromLTRB(20, 14, 8, 0),
       contentPadding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
       title: Row(
         children: [
-          Icon(Icons.vpn_lock_outlined, size: 22, color: colorScheme.primary),
+          Icon(login ? Icons.tune : Icons.vpn_lock_outlined, size: 22, color: colorScheme.primary),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              S.of(context).proxySettingsOptional,
+              login ? S.of(context).loginAdvancedSettings : networkProxyTitle(context),
               style: Theme.of(
                 context,
               ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
@@ -874,6 +895,16 @@ class _ProxySettingsDialogState extends ConsumerState<_ProxySettingsDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (login && Platform.isAndroid)
+            VpnTile(onReturn: () {
+              if (mounted) setState(_resetDraft);
+            }),
+          Text(id
+              ? 'Mengatur koneksi HTTP yang didukung. Beberapa pemutar dan browser menggunakan jalur tersendiri.'
+              : 'Configures supported HTTP connections. Some players and browsers use separate network routes.'),
+          if (locked)
+            Text(vpnProxyNotice(context))
+          else
           CompactRadioOptionGroup<ProxyMode>(
             groupValue: _proxyMode,
             options: [
@@ -885,14 +916,14 @@ class _ProxySettingsDialogState extends ConsumerState<_ProxySettingsDialog> {
                 ),
             ],
             onChanged: (value) async {
-              if (_proxyMode == ProxyMode.manual) {
-                await _saveAddress(context);
-              }
-              await ref.read(proxySettingsProvider.notifier).setMode(value);
-              if (mounted) setState(() => _proxyMode = value);
+              setState(() {
+                _proxyMode = value;
+                _controller.text = ref.read(proxySettingsProvider).address;
+              });
+              await _applyMode();
             },
           ),
-          if (_proxyMode == ProxyMode.manual) ...[
+          if (!locked && _proxyMode == ProxyMode.manual) ...[
             const SizedBox(height: 8),
             TextField(
               controller: _controller,
@@ -904,23 +935,28 @@ class _ProxySettingsDialogState extends ConsumerState<_ProxySettingsDialog> {
                 labelText: S.of(context).proxyAddress,
                 hintText: '127.0.0.1:7890',
                 helperText: S.of(context).proxyAddressFormat,
-                errorText: _errorText,
+                errorText: ProxyConfig.normalizeAddress(_controller.text) == null
+                    ? incompleteProxyNotice(context) : null,
                 prefixIcon: const Icon(Icons.dns_outlined),
-              ),
-              onChanged: (_) {
-                if (_errorText != null) {
-                  setState(() => _errorText = null);
-                }
-              },
-              onSubmitted: (_) async {
-                await _saveAddress(context);
-                if (mounted) setState(() {});
-              },
+              ).copyWith(errorMaxLines: 4),
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) => _applyMode(),
               onTapOutside: (_) async {
                 _focusNode.unfocus();
-                await _saveAddress(context);
-                if (mounted) setState(() {});
+                await _applyMode();
               },
+            ),
+          ],
+          if (login) ...[
+            const SizedBox(height: 16),
+            TextField(
+              controller: widget.loginCookie,
+              decoration: settingsDialogInputDecoration(
+                context,
+                labelText: 'Cookie',
+                prefixIcon: const Icon(Icons.security_outlined),
+              ),
+              textInputAction: TextInputAction.done,
             ),
           ],
         ],

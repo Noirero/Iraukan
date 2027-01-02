@@ -5,11 +5,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:kikoeru_flutter/l10n/app_localizations.dart';
+import 'package:kikoeru_flutter/src/providers/proxy_provider.dart';
+import 'package:kikoeru_flutter/src/screens/login_screen.dart';
 import 'package:kikoeru_flutter/src/screens/preferences_screen.dart';
 import 'package:kikoeru_flutter/src/screens/settings_hub_screen.dart';
 import 'package:kikoeru_flutter/src/providers/settings_provider.dart';
 import 'package:kikoeru_flutter/src/services/proxy_config.dart';
 import 'package:kikoeru_flutter/src/services/storage_service.dart';
+import 'package:kikoeru_flutter/src/services/vpn_controller.dart';
 import 'package:kikoeru_flutter/src/widgets/responsive_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -48,7 +51,7 @@ void main() {
     await tester.scrollUntilVisible(
       find.text('Hiraukan VPN'), 300, scrollable: find.byType(Scrollable).first,
     );
-    expect(find.text('Proxy'), findsOneWidget);
+    expect(find.text('Network proxy'), findsOneWidget);
     await tester.tap(find.text('Hiraukan VPN'));
     await tester.pumpAndSettle();
     expect(find.text('Import config file (.conf)'), findsOneWidget);
@@ -62,7 +65,7 @@ void main() {
     await tester.pump();
 
     await tester.scrollUntilVisible(
-      find.text('Proxy'),
+      find.text('Network proxy'),
       300,
       scrollable: find.byType(Scrollable).first,
     );
@@ -70,23 +73,124 @@ void main() {
     expect(find.text('System proxy'), findsOneWidget);
     expect(find.text('Proxy address'), findsNothing);
 
-    await tester.tap(find.text('Proxy').first);
+    await tester.tap(find.text('Network proxy').first);
     await tester.pumpAndSettle();
     expect(find.byType(ResponsiveDialog), findsOneWidget);
+    expect(find.textContaining('Configures supported HTTP connections.'), findsOneWidget);
     expect(find.text('Manual proxy'), findsOneWidget);
 
     await tester.tap(find.text('Manual proxy'));
     await tester.pumpAndSettle();
     expect(find.text('Proxy address'), findsOneWidget);
+    expect(ProxyConfig.mode, ProxyMode.manual);
 
     await tester.tap(find.text('Direct'));
     await tester.pumpAndSettle();
     expect(find.text('Proxy address'), findsNothing);
+    expect(ProxyConfig.mode, ProxyMode.direct);
 
     await tester.tap(find.byIcon(Icons.close));
     await tester.pumpAndSettle();
     expect(find.byType(ResponsiveDialog), findsNothing);
   });
+
+  test('invalid saved manual settings block public requests until repaired', () async {
+    final uri = Uri.parse('https://public.test/');
+    for (final fields in [
+      {'proxy_mode': 'manual', 'proxy_address': ''},
+      {'proxy_mode': 'manual', 'proxy_address': 'missing-port'},
+      {'proxy_enabled': true, 'proxy_address': ''},
+    ]) {
+      SharedPreferences.setMockInitialValues(fields);
+      await ProxyConfig.init();
+      expect(ProxyConfig.mode, ProxyMode.manual);
+      expect(() => ProxyConfig.findProxyFor(uri), throwsA(isA<SocketException>()));
+    }
+    final notifier = ProxySettingsNotifier();
+    addTearDown(notifier.dispose);
+    expect(await notifier.setMode(ProxyMode.manual), isFalse);
+    expect(await notifier.setAddress('HTTP://proxy.test:8080'), isTrue);
+    for (final invalid in [' ', 'a..b:80', 'host:0x10', '[host]:80', 'user:dummy@host:80']) {
+      expect(await notifier.setAddress(invalid), isFalse);
+      await ProxyConfig.saveMode(ProxyMode.manual, invalid);
+      expect(ProxyConfig.findProxyFor(uri), 'PROXY proxy.test:8080');
+    }
+    await ProxyConfig.init();
+    expect(ProxyConfig.findProxyFor(uri), 'PROXY proxy.test:8080');
+    expect(await notifier.setMode(ProxyMode.direct), isTrue);
+    expect(ProxyConfig.findProxyFor(uri), 'DIRECT');
+    expect(await notifier.setMode(ProxyMode.system), isTrue);
+    expect(ProxyConfig.mode, ProxyMode.system);
+  });
+
+  test('VPN intent locks both mode and address including after failure', () async {
+    final vpn = VpnController.instance;
+    final before = vpn.phase;
+    addTearDown(() => vpn.phase = before);
+    ProxyConfig.mode = ProxyMode.direct;
+    final notifier = ProxySettingsNotifier();
+    addTearDown(notifier.dispose);
+    for (final phase in [VpnPhase.connecting, VpnPhase.connected, VpnPhase.failed]) {
+      vpn.phase = phase;
+      expect(await notifier.setMode(ProxyMode.manual), isFalse);
+      expect(await notifier.setMode(ProxyMode.system), isFalse);
+      expect(await notifier.setAddress('new.test:80'), isFalse);
+      expect(ProxyConfig.mode, ProxyMode.direct);
+      expect(ProxyConfig.address, '127.0.0.1:7890');
+    }
+    expect((await SharedPreferences.getInstance()).containsKey('proxy_mode'), isFalse);
+  });
+
+  for (final login in [false, true]) {
+    testWidgets('manual proxy draft only applies with a valid address (login: $login)', (tester) async {
+      ProxyConfig.address = '';
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1400, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      if (login) {
+        await tester.pumpWidget(const ProviderScope(child: MaterialApp(
+          locale: Locale('id'),
+          localizationsDelegates: S.localizationsDelegates,
+          supportedLocales: S.supportedLocales,
+          home: LoginScreen(isAddingAccount: true),
+        )));
+      } else {
+        await tester.pumpWidget(_testApp());
+      }
+      await tester.pumpAndSettle();
+      final screen = tester.element(find.byType(login ? LoginScreen : SettingsHubScreen));
+      final s = S.of(screen);
+      final open = find.text(login ? s.loginAdvancedSettings : 'Network proxy');
+      if (!login) {
+        await tester.scrollUntilVisible(open, 250, scrollable: find.byType(Scrollable).first);
+      }
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      final manual = find.text(s.proxyModeManual);
+      await tester.ensureVisible(manual);
+      await tester.tap(manual);
+      await tester.pumpAndSettle();
+      final field = find.byWidgetPredicate((w) => w is TextField && w.decoration?.labelText == s.proxyAddress);
+      final prefs = await SharedPreferences.getInstance();
+      for (final input in ['', 'bad', 'user:dummy@proxy.test:80']) {
+        await tester.enterText(field, input);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+        expect(find.text(incompleteProxyNotice(screen)), findsOneWidget);
+        expect(ProxyConfig.mode, ProxyMode.system);
+        expect(prefs.containsKey('proxy_mode'), isFalse);
+        expect(prefs.containsKey('proxy_address'), isFalse);
+      }
+      await tester.enterText(field, 'http://proxy.test:8080');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(find.text(incompleteProxyNotice(screen)), findsNothing);
+      expect(prefs.getString('proxy_mode'), 'manual');
+      expect(prefs.getString('proxy_address'), 'proxy.test:8080');
+      expect(ProxyConfig.findProxyFor(Uri.parse('https://public.test')), 'PROXY proxy.test:8080');
+    });
+  }
 
   testWidgets('preload custom threshold uses an inline editor', (tester) async {
     SharedPreferences.setMockInitialValues({

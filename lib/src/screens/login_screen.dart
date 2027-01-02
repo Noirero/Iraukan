@@ -1,23 +1,14 @@
-import 'dart:io';
-
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/auth_provider.dart';
-import '../providers/proxy_provider.dart';
 import '../services/kikoeru_api_service.dart';
 import '../services/hiraukan_update.dart';
 import '../utils/server_utils.dart';
 import '../utils/snackbar_util.dart';
-import '../utils/l10n_extensions.dart';
 import '../../l10n/app_localizations.dart';
-import '../services/proxy_config.dart';
-import '../services/vpn_controller.dart';
-import 'vpn_screen.dart';
-import '../widgets/responsive_dialog.dart';
-import '../widgets/radio_option_group.dart';
-import '../widgets/settings_option_dialog.dart';
+import 'preferences_screen.dart';
 import '../widgets/scrollable_appbar.dart';
 import '../widgets/confirmation_dialog.dart';
 import 'main_screen.dart';
@@ -71,13 +62,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _usernameController = TextEditingController();
   final _passwordController = TextEditingController();
   final _serverCookieController = TextEditingController();
-  final _proxyController = TextEditingController();
-  final _proxyFocusNode = FocusNode();
 
   bool _isLogin = true; // true for login, false for register
   bool _obscurePassword = true;
   bool _isLoading = false;
-  String? _proxyErrorText;
   late final List<String> _hostOptions;
   String _hostValue = '';
   final Map<String, _LatencyResult> _latencyResults = {};
@@ -89,8 +77,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
     final defaultHost = _normalizedHostString(KikoeruApiService.remoteHost);
     _hostValue = defaultHost;
-    _proxyController.text = ref.read(proxySettingsProvider).address;
-    _proxyFocusNode.addListener(_handleProxyFocusChanged);
   }
 
   @override
@@ -98,10 +84,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     _usernameController.dispose();
     _passwordController.dispose();
     _serverCookieController.dispose();
-    _proxyController.dispose();
-    _proxyFocusNode
-      ..removeListener(_handleProxyFocusChanged)
-      ..dispose();
     super.dispose();
   }
 
@@ -109,8 +91,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     if (!_formKey.currentState!.validate()) {
       return;
     }
-
-    if (!await _saveProxyAddress() || !mounted) return;
 
     setState(() => _isLoading = true);
 
@@ -201,11 +181,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     );
 
     // 用户取消了操作
-    if (!confirmed) {
+    if (!confirmed || !mounted) {
       return;
     }
-
-    if (!await _saveProxyAddress() || !mounted) return;
 
     setState(() => _isLoading = true);
 
@@ -284,160 +262,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     _hostOptions = options;
   }
 
-  Future<void> _showAdvancedSettings() async {
-    var proxyMode = ref.read(proxySettingsProvider).mode;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          Future<void> closeDialog() async {
-            _proxyFocusNode.unfocus();
-            final accepted = await _saveProxyAddress();
-            if (!dialogContext.mounted) return;
-            if (accepted) {
-              Navigator.of(dialogContext).pop();
-            } else {
-              setDialogState(() {});
-            }
-          }
-
-          final colorScheme = Theme.of(context).colorScheme;
-
-          return ResponsiveDialog(
-            maxWidth: 520,
-            titlePadding: const EdgeInsets.fromLTRB(20, 14, 8, 0),
-            contentPadding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            title: Row(
-              children: [
-                Icon(Icons.tune, size: 22, color: colorScheme.primary),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    S.of(context).loginAdvancedSettings,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  onPressed: closeDialog,
-                  icon: const Icon(Icons.close),
-                  tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
-                ),
-              ],
-            ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (Platform.isAndroid) VpnTile(onReturn: () {
-                  if (dialogContext.mounted) {
-                    setDialogState(() => proxyMode = ref.read(proxySettingsProvider).mode);
-                  }
-                }),
-                if (VpnController.instance.wanted)
-                  Text(vpnProxyNotice(context))
-                else
-                CompactRadioOptionGroup<ProxyMode>(
-                  groupValue: proxyMode,
-                  options: [
-                    for (final mode in ProxyMode.values)
-                      RadioOption(
-                        value: mode,
-                        title: Text(mode.localizedName(context)),
-                        subtitle: Text(mode.localizedDescription(context)),
-                      ),
-                  ],
-                  onChanged: (value) async {
-                    if (proxyMode == ProxyMode.manual) {
-                      await _saveProxyAddress();
-                    }
-                    if (!mounted || !dialogContext.mounted) return;
-                    await ref
-                        .read(proxySettingsProvider.notifier)
-                        .setMode(value);
-                    if (!dialogContext.mounted) return;
-                    setDialogState(() => proxyMode = value);
-                  },
-                ),
-                if (proxyMode == ProxyMode.manual) ...[
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _proxyController,
-                    focusNode: _proxyFocusNode,
-                    keyboardType: TextInputType.url,
-                    textInputAction: TextInputAction.done,
-                    decoration: settingsDialogInputDecoration(
-                      context,
-                      labelText: S.of(context).proxyAddress,
-                      hintText: '127.0.0.1:7890',
-                      helperText: S.of(context).proxyAddressFormat,
-                      errorText: _proxyErrorText,
-                      prefixIcon: const Icon(Icons.dns_outlined),
-                    ),
-                    onChanged: (_) {
-                      if (_proxyErrorText == null) return;
-                      setState(() => _proxyErrorText = null);
-                      setDialogState(() {});
-                    },
-                    onSubmitted: (_) async {
-                      await _saveProxyAddress();
-                      if (!dialogContext.mounted) return;
-                      setDialogState(() {});
-                    },
-                    onTapOutside: (_) async {
-                      _proxyFocusNode.unfocus();
-                      await _saveProxyAddress();
-                      if (!dialogContext.mounted) return;
-                      setDialogState(() {});
-                    },
-                  ),
-                ],
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _serverCookieController,
-                  decoration: settingsDialogInputDecoration(
-                    context,
-                    labelText: 'Cookie',
-                    prefixIcon: const Icon(Icons.security_outlined),
-                  ),
-                  textInputAction: TextInputAction.done,
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-    if (!mounted) return;
-    await _saveProxyAddress();
-  }
-
-  void _handleProxyFocusChanged() {
-    if (!_proxyFocusNode.hasFocus) {
-      _saveProxyAddress();
-    }
-  }
-
-  Future<bool> _saveProxyAddress() async {
-    if (ref.read(proxySettingsProvider).mode != ProxyMode.manual) return true;
-    final accepted = await ref
-        .read(proxySettingsProvider.notifier)
-        .setAddress(_proxyController.text);
-    if (!mounted) return accepted;
-    if (!accepted) {
-      setState(() => _proxyErrorText = S.of(context).invalidProxyAddress);
-      return false;
-    }
-    final normalized = ref.read(proxySettingsProvider).address;
-    if (!_proxyFocusNode.hasFocus && _proxyController.text != normalized) {
-      _proxyController.text = normalized;
-    }
-    if (_proxyErrorText != null) {
-      setState(() => _proxyErrorText = null);
-    }
-    return true;
-  }
+  Future<void> _showAdvancedSettings() =>
+      showProxySettingsDialog(context, loginCookie: _serverCookieController);
 
   Widget _buildHostLatencyActions(BuildContext context) {
     final normalized = _normalizedHostString(_hostValue);

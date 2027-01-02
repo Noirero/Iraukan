@@ -161,7 +161,7 @@ class _SettingsHubScreenState extends ConsumerState<SettingsHubScreen> {
     }
     final proxy = ref.watch(proxySettingsProvider);
     item(
-      s.proxySettingsOptional,
+      networkProxyTitle(context),
       'proxy proksi manual system langsung direct',
       ListenableBuilder(
         listenable: VpnController.instance,
@@ -169,8 +169,9 @@ class _SettingsHubScreenState extends ConsumerState<SettingsHubScreen> {
           final locked = android && VpnController.instance.wanted;
           return SettingsListTile(
             icon: Icons.vpn_lock_outlined,
-            title: s.proxySettingsOptional,
-            subtitle: locked ? vpnProxyNotice(context) : proxy.mode.localizedName(context),
+            title: networkProxyTitle(context),
+            subtitle: locked ? vpnProxyNotice(context)
+                : proxy.incomplete ? incompleteProxyNotice(context) : proxy.mode.localizedName(context),
             enabled: !locked,
             onTap: locked ? null : () => showProxySettingsDialog(context),
           );
