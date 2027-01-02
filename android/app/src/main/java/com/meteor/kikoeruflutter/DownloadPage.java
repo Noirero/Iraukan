@@ -328,8 +328,11 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
                 String host = DownloadOrigin.host(url);
+                boolean mainFrame = request.isForMainFrame();
+                // Subresources can arrive before the UI's navigation callbacks.
+                if (mainFrame) adFilter.pageChanged(host);
                 if (host == null) return new WebResourceResponse("text/plain", "UTF-8", null);
-                if (!request.isForMainFrame() && adFilter.blocks(host, url)) {
+                if (!mainFrame && adFilter.blocks(host, url, request.getRequestHeaders())) {
                     return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content", null, null);
                 }
                 return null;
@@ -340,20 +343,14 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 downloadTarget = null;
                 popupReported = false;
                 reported.clear();
-                String host = DownloadOrigin.host(url);
-                adFilter.pageChanged(host);
-                if (host == null) {
+                if (DownloadOrigin.host(url) == null) {
                     view.stopLoading();
                     channel.invokeMethod("blocked", null);
                 }
             }
 
             @Override public void onPageCommitVisible(WebView view, String url) {
-                if (view == tab) {
-                    String host = DownloadOrigin.host(url);
-                    adFilter.pageChanged(host);
-                    channel.invokeMethod("host", host);
-                }
+                if (view == tab) channel.invokeMethod("host", DownloadOrigin.host(url));
             }
 
             @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {

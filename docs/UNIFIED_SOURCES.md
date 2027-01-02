@@ -101,7 +101,8 @@ loaded page. The local rules match only documented third-party
 [AdSense](https://support.google.com/adsense/answer/9190028) and
 [Google Publisher Tag](https://developers.google.com/publisher-tag/guides/general-best-practices)
 script endpoints. No external filter list is bundled or fetched. Main pages
-and file downloads are exempt. The filter does not cover same-site ads or
+and file downloads are exempt. Requests without a referrer matching the
+top-level site are left alone. The filter does not cover same-site ads or
 all requests and redirects made by WebView.
 
 The same browser has an optional **User Scripts** menu.

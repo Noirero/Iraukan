@@ -121,14 +121,6 @@ public class DownloadPageTest {
                 tab[0] = page[0].createTab();
                 WebViewClient browser = tab[0].getWebViewClient();
                 tab[0].setWebViewClient(new WebViewClient() {
-                    @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
-                        browser.onPageStarted(view, url, icon);
-                    }
-
-                    @Override public void onPageCommitVisible(WebView view, String url) {
-                        browser.onPageCommitVisible(view, url);
-                    }
-
                     @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                         WebResourceResponse filtered = browser.shouldInterceptRequest(view, request);
                         if (filtered != null) return filtered;
@@ -136,8 +128,9 @@ public class DownloadPageTest {
                         if (url.startsWith(ads + "?")) return response("application/javascript", "window.adRan=true;");
                         if (url.equals(file)) return response("text/html", "<title>Fixture file</title>");
                         if (url.startsWith(first + "?") || url.startsWith(second + "?")) {
+                            String policy = url.endsWith("no-referrer") ? " referrerpolicy='no-referrer'" : "";
                             return response("text/html", "<!doctype html><title>Fixture page</title>"
-                                    + "<script src='" + ads + "?" + request.getUrl().getQuery() + "'></script>"
+                                    + "<script src='" + ads + "?" + request.getUrl().getQuery() + "'" + policy + "></script>"
                                     + "<a id='download' href='" + file + "'>Download</a>");
                         }
                         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, null);
@@ -147,6 +140,7 @@ public class DownloadPageTest {
             visit(runner, tab[0], first + "?visit=1", "\"Fixture page:true\"");
             assertTrue(filter(runner, page[0], "ouo.press", true));
             visit(runner, tab[0], first + "?visit=2", "\"Fixture page:false\"");
+            visit(runner, tab[0], first + "?visit=no-referrer", "\"Fixture page:true\"");
             assertFalse(filter(runner, page[0], "ouo.io", false));
             visit(runner, tab[0], second + "?visit=3", "\"Fixture page:true\"");
             visit(runner, tab[0], first + "?visit=4", "\"Fixture page:false\"");
@@ -167,20 +161,23 @@ public class DownloadPageTest {
         String site = "ouo.press";
         String ad = "pagead2.googlesyndication.com";
         String tag = "/tag/js/gpt.js";
+        Map<String, String> fromSite = Map.of("referer", "https://ouo.press/");
         filter.pageChanged(site);
-        assertFalse(filter.blocks(ad, "https://" + ad + tag));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag, fromSite));
         filter.setEnabled(site, true);
-        assertTrue(filter.blocks(ad, "https://" + ad + tag));
-        assertTrue(filter.blocks("securepubads.g.doubleclick.net", "https://securepubads.g.doubleclick.net" + tag));
-        assertFalse(filter.blocks(ad, "https://" + ad + "/album.zip?path=" + tag));
-        assertFalse(filter.blocks(ad, "https://" + ad + tag + ".zip"));
-        assertFalse(filter.blocks(ad + ".files.test", "https://" + ad + ".files.test" + tag));
+        assertTrue(filter.blocks(ad, "https://" + ad + tag, fromSite));
+        assertTrue(filter.blocks("securepubads.g.doubleclick.net", "https://securepubads.g.doubleclick.net" + tag, fromSite));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag, Map.of()));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag, Map.of("Referer", "https://ouo.io/")));
+        assertFalse(filter.blocks(ad, "https://" + ad + "/album.zip?path=" + tag, fromSite));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag + ".zip", fromSite));
+        assertFalse(filter.blocks(ad + ".files.test", "https://" + ad + ".files.test" + tag, fromSite));
         filter.pageChanged(ad);
         filter.setEnabled(ad, true);
-        assertFalse(filter.blocks(ad, "https://" + ad + tag));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag, Map.of("Referer", "https://" + ad + "/")));
         filter.clear();
         filter.pageChanged(site);
-        assertFalse(filter.blocks(ad, "https://" + ad + tag));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag, fromSite));
     }
 
     private static WebResourceResponse response(String type, String body) {

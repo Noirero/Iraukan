@@ -1,6 +1,7 @@
 package com.meteor.kikoeruflutter;
 
 import java.net.URI;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -19,7 +20,7 @@ final class DownloadAdFilter {
         else enabledSites.remove(host);
     }
 
-    boolean blocks(String host, String url) {
+    boolean blocks(String host, String url, Map<String, String> headers) {
         String site = pageHost;
         if (site == null || site.equals(host) || !enabledSites.contains(site)) return false;
 
@@ -28,8 +29,17 @@ final class DownloadAdFilter {
         boolean adsense = host.equals("pagead2.googlesyndication.com");
         if (!adsense && !host.equals("securepubads.g.doubleclick.net")) return false;
         String path = URI.create(url).getRawPath();
-        return "/tag/js/gpt.js".equals(path)
-                || (adsense && "/pagead/js/adsbygoogle.js".equals(path));
+        if (!"/tag/js/gpt.js".equals(path)
+                && !(adsense && "/pagead/js/adsbygoogle.js".equals(path))) return false;
+
+        // Redirects and referrer policies can hide the originating host.
+        // Leave the request alone when it can't be scoped to this site.
+        for (Map.Entry<String, String> header : headers.entrySet()) {
+            if ("Referer".equalsIgnoreCase(header.getKey())) {
+                return site.equals(DownloadOrigin.host(header.getValue()));
+            }
+        }
+        return false;
     }
 
     void clear() {
