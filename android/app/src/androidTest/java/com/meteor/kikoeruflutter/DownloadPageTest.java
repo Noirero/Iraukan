@@ -4,17 +4,23 @@ import static org.junit.Assert.*;
 
 import android.app.Instrumentation;
 import android.webkit.CookieManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.ProxyController;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
@@ -99,6 +105,120 @@ public class DownloadPageTest {
                 "https://api.asmr.one/", "https://api.asmr-200.com/", "https://localhost/", "https://host.test:1234/"}) {
             assertNull(bad, DownloadOrigin.host(bad));
         }
+    }
+
+    @Test public void siteAdFilterSkipsOnlyReviewedSubresourcesAndCanBeTurnedOff() throws Exception {
+        Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        DownloadPage[] page = new DownloadPage[1];
+        WebView[] tab = new WebView[1];
+        String ads = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js";
+        String file = "https://files.test/album.zip";
+        String first = "https://ouo.press/fixture";
+        String second = "https://ouo.io/fixture";
+        try {
+            runner.runOnMainSync(() -> {
+                page[0] = new DownloadPage(runner.getTargetContext(), new MethodChannel(MESSENGER, "ads"));
+                tab[0] = page[0].createTab();
+                WebViewClient browser = tab[0].getWebViewClient();
+                tab[0].setWebViewClient(new WebViewClient() {
+                    @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                        browser.onPageStarted(view, url, icon);
+                    }
+
+                    @Override public void onPageCommitVisible(WebView view, String url) {
+                        browser.onPageCommitVisible(view, url);
+                    }
+
+                    @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                        WebResourceResponse filtered = browser.shouldInterceptRequest(view, request);
+                        if (filtered != null) return filtered;
+                        String url = request.getUrl().toString();
+                        if (url.startsWith(ads + "?")) return response("application/javascript", "window.adRan=true;");
+                        if (url.equals(file)) return response("text/html", "<title>Fixture file</title>");
+                        if (url.startsWith(first + "?") || url.startsWith(second + "?")) {
+                            return response("text/html", "<!doctype html><title>Fixture page</title>"
+                                    + "<script src='" + ads + "?" + request.getUrl().getQuery() + "'></script>"
+                                    + "<a id='download' href='" + file + "'>Download</a>");
+                        }
+                        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, null);
+                    }
+                });
+            });
+            visit(runner, tab[0], first + "?visit=1", "\"Fixture page:true\"");
+            assertTrue(filter(runner, page[0], "ouo.press", true));
+            visit(runner, tab[0], first + "?visit=2", "\"Fixture page:false\"");
+            assertFalse(filter(runner, page[0], "ouo.io", false));
+            visit(runner, tab[0], second + "?visit=3", "\"Fixture page:true\"");
+            visit(runner, tab[0], first + "?visit=4", "\"Fixture page:false\"");
+            runner.runOnMainSync(() -> tab[0].evaluateJavascript("document.getElementById('download').click()", null));
+            waitForState(runner, tab[0], file, "\"Fixture file:false\"");
+            visit(runner, tab[0], first + "?visit=5", "\"Fixture page:false\"");
+            assertTrue(filter(runner, page[0], "ouo.press", false));
+            visit(runner, tab[0], first + "?visit=6", "\"Fixture page:true\"");
+        } finally {
+            runner.runOnMainSync(() -> {
+                if (page[0] != null) page[0].dispose();
+            });
+        }
+    }
+
+    @Test public void adRulesMatchExactThirdPartyScriptEndpoints() {
+        DownloadAdFilter filter = new DownloadAdFilter();
+        String site = "ouo.press";
+        String ad = "pagead2.googlesyndication.com";
+        String tag = "/tag/js/gpt.js";
+        filter.pageChanged(site);
+        assertFalse(filter.blocks(ad, "https://" + ad + tag));
+        filter.setEnabled(site, true);
+        assertTrue(filter.blocks(ad, "https://" + ad + tag));
+        assertTrue(filter.blocks("securepubads.g.doubleclick.net", "https://securepubads.g.doubleclick.net" + tag));
+        assertFalse(filter.blocks(ad, "https://" + ad + "/album.zip?path=" + tag));
+        assertFalse(filter.blocks(ad, "https://" + ad + tag + ".zip"));
+        assertFalse(filter.blocks(ad + ".files.test", "https://" + ad + ".files.test" + tag));
+        filter.pageChanged(ad);
+        filter.setEnabled(ad, true);
+        assertFalse(filter.blocks(ad, "https://" + ad + tag));
+        filter.clear();
+        filter.pageChanged(site);
+        assertFalse(filter.blocks(ad, "https://" + ad + tag));
+    }
+
+    private static WebResourceResponse response(String type, String body) {
+        return new WebResourceResponse(type, "UTF-8", 200, "OK", Map.of("Cache-Control", "no-store"),
+                new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static boolean filter(Instrumentation runner, DownloadPage page, String host, boolean enabled)
+            throws Exception {
+        CompletableFuture<Boolean> applied = new CompletableFuture<>();
+        runner.runOnMainSync(() -> page.onMethodCall(new MethodCall("adFilter", Map.of("host", host, "enabled", enabled)),
+                new MethodChannel.Result() {
+                    public void success(Object result) { applied.complete(Boolean.TRUE.equals(result)); }
+                    public void error(String code, String message, Object details) { applied.complete(false); }
+                    public void notImplemented() { applied.complete(false); }
+                }));
+        return applied.get(5, TimeUnit.SECONDS);
+    }
+
+    private static void visit(Instrumentation runner, WebView tab, String url, String expected) throws Exception {
+        runner.runOnMainSync(() -> tab.loadUrl(url));
+        waitForState(runner, tab, url, expected);
+    }
+
+    private static void waitForState(Instrumentation runner, WebView tab, String url, String expected) throws Exception {
+        long until = android.os.SystemClock.elapsedRealtime() + 15000;
+        String actual;
+        do {
+            CompletableFuture<String> state = new CompletableFuture<>();
+            runner.runOnMainSync(() -> tab.evaluateJavascript(
+                    "location.href === " + org.json.JSONObject.quote(url)
+                            + " && document.readyState === 'complete' ? document.title + ':' + !!window.adRan : null",
+                    state::complete));
+            actual = state.get(5, TimeUnit.SECONDS);
+            if (actual != null && !"null".equals(actual)) break;
+            Thread.sleep(30);
+        } while (android.os.SystemClock.elapsedRealtime() < until);
+        assertEquals(expected, actual);
     }
 
     @Test public void clearingTheTabRemovesOnlyItsProfileCookies() throws Exception {

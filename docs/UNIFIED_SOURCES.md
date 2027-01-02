@@ -94,7 +94,17 @@ The tree previews local JPEG/PNG/WebP/GIF/BMP (up to 16 MiB) and UTF-8
 TXT/MD/SRT/VTT/LRC (up to 2 MiB). Unsupported bonuses, system icons and
 `desktop.ini` are skipped. Original files stay in place.
 
-The isolated Android link browser has an optional **User Scripts** menu.
+The isolated Android link browser offers **Block ads in the download browser**.
+It starts off, applies only to the selected site for the lifetime of the tab,
+and can be turned off from the same menu. Reload to apply a change to a
+loaded page. The local rules match only documented third-party
+[AdSense](https://support.google.com/adsense/answer/9190028) and
+[Google Publisher Tag](https://developers.google.com/publisher-tag/guides/general-best-practices)
+script endpoints. No external filter list is bundled or fetched. Main pages
+and file downloads are exempt. The filter does not cover same-site ads or
+all requests and redirects made by WebView.
+
+The same browser has an optional **User Scripts** menu.
 Create a script, paste shared code or a link, pick a `.user.js` file, or
 preview a direct HTTPS `.user.js` URL or GreasyFork script page. A page
 resolves via the public JSON API to the same ID on `update.greasyfork.org`.

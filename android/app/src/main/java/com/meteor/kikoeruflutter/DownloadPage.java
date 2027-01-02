@@ -61,6 +61,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
     private final FrameLayout root;
     private final MethodChannel channel;
+    private final DownloadAdFilter adFilter = new DownloadAdFilter();
     private WebView tab;
     private String downloadTarget;
     private final List<ScriptHandler> scripts = new ArrayList<>();
@@ -100,6 +101,14 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 case "scripts":
                     install(call.argument("scripts"));
                     tab.reload();
+                    break;
+                case "adFilter":
+                    String site = tab == null ? null : DownloadOrigin.host(tab.getUrl());
+                    if (site == null || !site.equals(call.argument("host"))) {
+                        result.success(false);
+                        return;
+                    }
+                    adFilter.setEnabled(site, Boolean.TRUE.equals(call.argument("enabled")));
                     break;
                 case "current":
                     String current = tab == null ? null : tab.getUrl();
@@ -317,8 +326,13 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
             }
 
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                return DownloadOrigin.host(request.getUrl().toString()) != null
-                        ? null : new WebResourceResponse("text/plain", "UTF-8", null);
+                String url = request.getUrl().toString();
+                String host = DownloadOrigin.host(url);
+                if (host == null) return new WebResourceResponse("text/plain", "UTF-8", null);
+                if (!request.isForMainFrame() && adFilter.blocks(host, url)) {
+                    return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content", null, null);
+                }
+                return null;
             }
 
             @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
@@ -326,14 +340,20 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
                 downloadTarget = null;
                 popupReported = false;
                 reported.clear();
-                if (DownloadOrigin.host(url) == null) {
+                String host = DownloadOrigin.host(url);
+                adFilter.pageChanged(host);
+                if (host == null) {
                     view.stopLoading();
                     channel.invokeMethod("blocked", null);
                 }
             }
 
             @Override public void onPageCommitVisible(WebView view, String url) {
-                if (view == tab) channel.invokeMethod("host", DownloadOrigin.host(url));
+                if (view == tab) {
+                    String host = DownloadOrigin.host(url);
+                    adFilter.pageChanged(host);
+                    channel.invokeMethod("host", host);
+                }
             }
 
             @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
@@ -376,6 +396,7 @@ final class DownloadPage implements PlatformView, MethodChannel.MethodCallHandle
 
     private void destroy() {
         generation++;
+        adFilter.clear();
         downloadTarget = null;
         scripts.clear();
         scriptOrigins.clear();

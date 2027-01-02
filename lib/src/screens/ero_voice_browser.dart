@@ -170,6 +170,8 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
   List<UserScript> _scripts = [];
   bool _scriptsReady = false;
   bool _canScript = true;
+  final _filteredSites = <String>{};
+  bool _changingFilter = false;
   late Uri _location = Uri.parse(widget.url);
   late VpnPhase _phase = VpnController.instance.phase;
   String? _network;
@@ -273,6 +275,27 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
     if (!mounted) return;
     final ok = await _send('scripts', {'scripts': _rules});
     if (mounted) setState(() => _unavailable = !ok);
+  }
+
+  Future<void> _toggleAdFilter() async {
+    if (_changingFilter || _clearing || _unavailable) return;
+    final host = _host;
+    final enabled = !_filteredSites.contains(host);
+    setState(() => _changingFilter = true);
+    final ok = await _send('adFilter', {'host': host, 'enabled': enabled});
+    if (!mounted) return;
+    setState(() {
+      _changingFilter = false;
+      if (ok && enabled) _filteredSites.add(host);
+      if (ok && !enabled) _filteredSites.remove(host);
+    });
+    if (!ok) {
+      _message(_t('Setelan iklan tidak dapat diubah. Coba setelah halaman selesai dimuat.',
+          'Could not change ad blocking. Try again after the page loads.'));
+    } else if (_host == host) {
+      _message(_t('Muat ulang halaman untuk menerapkan setelan iklan.',
+          'Reload the page to apply the ad setting.'));
+    }
   }
 
   Future<void> _copy() async {
@@ -544,12 +567,27 @@ class _EroVoiceBrowserState extends State<EroVoiceBrowser> {
                         if (mounted && !ok) _message(_t('Tidak ada halaman berikutnya.', 'No next page.'));
                       });
                     case 'scripts': _changeScripts();
+                    case 'ads': _toggleAdFilter();
                   }
                 },
                 itemBuilder: (_) => [
                   PopupMenuItem(value: 'copy', child: Text(_t('Salin tautan', 'Copy link'))),
                   PopupMenuItem(value: 'forward', child: Text(_t('Maju', 'Forward'))),
                   PopupMenuItem(value: 'scripts', child: Text(_t('Script pengguna', 'User Scripts'))),
+                  CheckedPopupMenuItem<String>(
+                    value: 'ads',
+                    checked: _filteredSites.contains(_host),
+                    enabled: !_changingFilter,
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(_t('Blokir iklan di browser unduhan',
+                          'Block ads in the download browser')),
+                      subtitle: Text('$_host\n${_t(
+                        'Mengurangi iklan pihak ketiga. Beberapa halaman mungkin tidak bekerja dengan benar.',
+                        'Reduces third-party ads. Some pages may not work correctly.',
+                      )}'),
+                    ),
+                  ),
                   PopupMenuItem(
                     value: 'clear',
                     child: Text(_t('Hapus sesi browser', 'Clear browser session')),
